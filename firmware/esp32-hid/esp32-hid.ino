@@ -30,9 +30,18 @@
 
 static const char* VERSION = "1";
 static const uint16_t PORT = 7777;
+static const int PACE_VERSION = 3;
+static const int HOME_REPORTS = 40;
+// Pointer pacing: every report of a move is one vector of length <= step,
+// interval ms apart; iOS accelerates by report speed, so a constant speed
+// keeps travel proportional to units. Over USB reports arrive on time (10
+// units / 8 ms). Over Bluetooth they are delivered per connection event and
+// would arrive in bursts, so BLE uses the Android bridge's 20 units / 40 ms.
+unsigned long lastCommand = 0;
 
 // Report 1: boot keyboard (modifiers, reserved, 6 keys).
 // Report 2: mouse (3 buttons, dx, dy, wheel), relative, -127..127.
+// Report 3: consumer control.
 static const uint8_t REPORT_MAP[] = {
   0x05,0x01,0x09,0x06,0xA1,0x01,0x85,0x01,
   0x05,0x07,0x19,0xE0,0x29,0xE7,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x08,0x81,0x02,
@@ -44,6 +53,9 @@ static const uint8_t REPORT_MAP[] = {
   0x95,0x01,0x75,0x05,0x81,0x01,
   0x05,0x01,0x09,0x30,0x09,0x31,0x09,0x38,0x15,0x81,0x25,0x7F,0x75,0x08,0x95,0x03,0x81,0x06,
   0xC0,0xC0,
+  // Report 3: consumer control, one 16-bit usage (AC Home 0x0223).
+  0x05,0x0C,0x09,0x01,0xA1,0x01,0x85,0x03,0x15,0x00,0x26,0xFF,0x03,
+  0x19,0x00,0x2A,0xFF,0x03,0x75,0x10,0x95,0x01,0x81,0x00,0xC0,
 };
 
 // ---- USB HID -------------------------------------------------------------
@@ -67,6 +79,7 @@ BridgeUsb usbDev;
 NimBLEHIDDevice* bleHid = nullptr;
 NimBLECharacteristic* bleKeyboard = nullptr;
 NimBLECharacteristic* bleMouse = nullptr;
+NimBLECharacteristic* bleConsumer = nullptr;
 volatile bool bleConnected = false;
 String blePeer = "-";
 
@@ -95,6 +108,7 @@ void setupBle() {
   bleHid->setReportMap((uint8_t*)REPORT_MAP, sizeof(REPORT_MAP));
   bleKeyboard = bleHid->getInputReport(1);
   bleMouse = bleHid->getInputReport(2);
+  bleConsumer = bleHid->getInputReport(3);
   bleHid->setBatteryLevel(100);
   bleHid->startServices();
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
@@ -107,12 +121,14 @@ void setupBle() {
 // ---- Reports -------------------------------------------------------------
 
 bool usbReady() { return usbHid.ready(); }
+int paceStep() { return usbReady() ? 10 : 20; }
+int paceInterval() { return usbReady() ? 8 : 40; }
 
 // Prefer USB when the iPhone has mounted it; else BLE when connected.
 bool sendReport(uint8_t id, const uint8_t* data, size_t len) {
   if (usbReady()) return usbDev.send(id, data, len);
   if (bleConnected) {
-    NimBLECharacteristic* c = id == 1 ? bleKeyboard : bleMouse;
+    NimBLECharacteristic* c = id == 1 ? bleKeyboard : id == 2 ? bleMouse : bleConsumer;
     c->setValue(data, len);
     return c->notify();
   }
@@ -174,6 +190,7 @@ int words(const String& line, String* out, int max) {
 }
 
 String handle(const String& line) {
+  lastCommand = millis();
   String a[6];
   int n = words(line, a, 6);
   if (n == 0) return "err empty";
@@ -184,21 +201,46 @@ String handle(const String& line) {
   if (c == "pair" || c == "connect")
     return usbReady() || bleConnected ? "ok" : "err pair from the iPhone: Settings > Bluetooth > iPhone Use HID (or plug the board into the iPhone)";
   if (c == "disconnect") return "err not supported";
-  if (c == "move" && n >= 3) {
-    int dx = a[1].toInt(), dy = a[2].toInt();
-    int step = n > 3 ? constrain(a[3].toInt(), 1, 127) : 127;
-    int delayMs = n > 4 ? constrain(a[4].toInt(), 0, 200) : 8;
-    int reports = 0;
-    while (dx != 0 || dy != 0) {
-      int sx = clampi(dx, step), sy = clampi(dy, step);
-      if (!mouse(sx, sy, 0)) return String("err send failed after ") + reports + " reports";
-      dx -= sx; dy -= sy; reports++;
-      if (delayMs > 0) delay(delayMs);
-    }
-    return String("ok ") + reports;
+  if (c == "ping") return "ok";
+  if (c == "pace") return String("ok ") + PACE_VERSION;
+  if (c == "home") {
+    // Into the top-left corner: left first, then up along the left edge
+    // (riding the top edge from the right can open Control Center).
+    for (int i = 0; i < HOME_REPORTS; i++) { mouse(-127, 0, 0); delay(2); }
+    for (int i = 0; i < HOME_REPORTS; i++) { mouse(0, -127, 0); delay(2); }
+    return "ok";
   }
-  if (c == "buttons" && n >= 2) { buttons = a[1].toInt() & 7; return mouse(0, 0, 0) ? "ok" : "err send failed"; }
-  if (c == "wheel" && n >= 2) return mouse(0, 0, clampi(a[1].toInt(), 127)) ? "ok" : "err send failed";
+  if (c == "move" && n >= 3) {
+    // move DX DY [SPEED [INTERVAL]]: reports of one vector, the rounding
+    // carried so the sum is exact.
+    long dx = a[1].toInt(), dy = a[2].toInt();
+    int step = n > 3 ? constrain(a[3].toInt(), 1, 40) : paceStep();
+    int interval = n > 4 ? constrain(a[4].toInt(), 2, 100) : paceInterval();
+    long reports = (long)ceil(hypot((double)dx, (double)dy) / step);
+    for (long i = 0; i < reports; i++) {
+      int sx = (int)(lround((double)dx * (i + 1) / reports) - lround((double)dx * i / reports));
+      int sy = (int)(lround((double)dy * (i + 1) / reports) - lround((double)dy * i / reports));
+      if (!mouse(sx, sy, 0)) return String("err send failed after ") + i + " reports";
+      delay(interval);
+    }
+    return "ok";
+  }
+  if (c == "press") { buttons |= 1; return mouse(0, 0, 0) ? "ok" : "err send failed"; }
+  if (c == "release") { buttons = 0; return mouse(0, 0, 0) ? "ok" : "err send failed"; }
+  if (c == "click") {
+    buttons |= 1;
+    bool ok = mouse(0, 0, 0);
+    delay(60);
+    buttons = 0;
+    return ok & mouse(0, 0, 0) ? "ok" : "err send failed";
+  }
+  if (c == "scroll" && n >= 2) return mouse(0, 0, clampi(a[1].toInt(), 127)) ? "ok" : "err send failed";
+  if (c == "homescreen") {
+    uint8_t home[2] = {0x23, 0x02}, none[2] = {0, 0};
+    bool ok = sendReport(3, home, 2);
+    delay(40);
+    return ok & sendReport(3, none, 2) ? "ok" : "err send failed";
+  }
   if (c == "key" && n >= 3) {
     uint8_t r[8] = {0};
     r[0] = a[1].toInt();
@@ -306,8 +348,21 @@ void setup() {
   tcp.begin();
 }
 
+// An idle Bluetooth link slows its connection events; the first reports after
+// a pause then arrive as a burst that iOS accelerates. For a while after each
+// command, an empty mouse report every 30 ms keeps it active (BLE only).
+unsigned long lastKeepalive = 0;
+
+void keepalive() {
+  unsigned long now = millis();
+  if (!bleConnected || usbHid.ready() || now - lastCommand > 30000 || now - lastKeepalive < 30) return;
+  lastKeepalive = now;
+  mouse(0, 0, 0);
+}
+
 void loop() {
   pollSerial();
   pollTcp();
+  keepalive();
   delay(1);
 }

@@ -4,7 +4,8 @@ Firmware that makes an ESP32-S3 a keyboard and relative mouse for an iPhone,
 driven from the Mac over Wi-Fi with the same line protocol as the Android
 bridge (`docs/hid-input.md`).
 
-Status: **not yet verified on hardware.** The Android bridge is.
+Status: **compiles (Arduino core 3.3.12, NimBLE-Arduino 2.5.2); not yet verified
+on hardware.** The Android bridge is.
 
 ## How it reaches the iPhone
 
@@ -24,13 +25,19 @@ XIAO ESP32S3. The classic ESP32 has no native USB; ESP32-C3 has no USB OTG.
 ## Build and flash
 
 ```bash
-arduino-cli core install esp32:esp32@3.3.0     # Arduino core for ESP32 3.x
-arduino-cli lib install "NimBLE-Arduino@2.3.0"
-arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=default,CDCOnBoot=cdc firmware/esp32-hid
-arduino-cli upload  --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=default,CDCOnBoot=cdc -p /dev/cu.usbmodem* firmware/esp32-hid
+arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+arduino-cli core update-index
+arduino-cli core install esp32:esp32@3.3.12
+arduino-cli lib install "NimBLE-Arduino@2.5.2"
+arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=default firmware/esp32-hid
+arduino-cli upload  --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=default -p /dev/cu.usbmodem* firmware/esp32-hid
 ```
 
-(Use `esp32:esp32:esp32s3` for a generic ESP32-S3 dev module.)
+`USBMode=default` is USB-OTG (TinyUSB), which the USB keyboard and mouse
+need. On an Apple-silicon Mac the Arduino build tools need Rosetta
+(`softwareupdate --install-rosetta`).
+
+(Use `esp32:esp32:esp32s3:USBMode=default` for a generic ESP32-S3 dev module.)
 
 ## Configure
 
