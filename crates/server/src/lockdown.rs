@@ -248,6 +248,17 @@ pub async fn passcode_protected(udid: &str) -> Result<bool> {
         .context("PasswordProtected had no boolean value")
 }
 
+/// The phone's Bluetooth address (`aa:bb:cc:dd:ee:ff`), which a Bluetooth
+/// HID bridge pairs with (see `crate::hid`).
+pub async fn bluetooth_address(udid: &str) -> Result<String> {
+    let reply = session_value(udid, None, "BluetoothAddress").await?;
+    reply
+        .get("Value")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .context("BluetoothAddress had no string value")
+}
+
 /// The phone's region setting (`com.apple.international` `Locale`, such as
 /// `ja_JP` or `zh_CN`) as a lowercase two-letter code: `jp`, `cn`. `None`
 /// when the locale names no region.

@@ -1,0 +1,313 @@
+// iPhone Use HID bridge for ESP32-S3.
+//
+// The board is a keyboard + relative mouse for an iPhone (AssistiveTouch
+// pointer) in one of two ways, chosen at run time:
+//   * USB HID when its native USB port is plugged into the iPhone
+//     (USB-C directly; Lightning through the camera adapter);
+//   * BLE HID otherwise: pair it from the iPhone's Bluetooth settings as
+//     "iPhone Use HID", and power the board from any USB charger.
+// The Mac sends commands over Wi-Fi (TCP 7777), the same line protocol as the
+// Android bridge (docs/hid-input.md). Every TCP client must first send
+// `auth <token>`; the token is generated on first boot and shown, with the IP,
+// by the serial command `info`.
+//
+// Serial commands (115200 baud, when the board is plugged into the Mac):
+//   wifi <ssid> <password>   save Wi-Fi credentials and connect
+//   token <new-token>        replace the token
+//   info                     IP address, token, HID state
+//
+// Build: Arduino core for ESP32 3.x, board "ESP32S3 Dev Module" (or XIAO
+// ESP32S3), USB Mode "USB-OTG (TinyUSB)", USB CDC On Boot "Enabled";
+// library NimBLE-Arduino 2.x. See README.md.
+
+#include <Arduino.h>
+#include <Preferences.h>
+#include <WiFi.h>
+#include "USB.h"
+#include "USBHID.h"
+#include <NimBLEDevice.h>
+#include <NimBLEHIDDevice.h>
+
+static const char* VERSION = "1";
+static const uint16_t PORT = 7777;
+
+// Report 1: boot keyboard (modifiers, reserved, 6 keys).
+// Report 2: mouse (3 buttons, dx, dy, wheel), relative, -127..127.
+static const uint8_t REPORT_MAP[] = {
+  0x05,0x01,0x09,0x06,0xA1,0x01,0x85,0x01,
+  0x05,0x07,0x19,0xE0,0x29,0xE7,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x08,0x81,0x02,
+  0x95,0x01,0x75,0x08,0x81,0x01,
+  0x95,0x06,0x75,0x08,0x15,0x00,0x25,0x65,0x05,0x07,0x19,0x00,0x29,0x65,0x81,0x00,
+  0xC0,
+  0x05,0x01,0x09,0x02,0xA1,0x01,0x85,0x02,0x09,0x01,0xA1,0x00,
+  0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,0x95,0x03,0x75,0x01,0x81,0x02,
+  0x95,0x01,0x75,0x05,0x81,0x01,
+  0x05,0x01,0x09,0x30,0x09,0x31,0x09,0x38,0x15,0x81,0x25,0x7F,0x75,0x08,0x95,0x03,0x81,0x06,
+  0xC0,0xC0,
+};
+
+// ---- USB HID -------------------------------------------------------------
+
+USBHID usbHid;
+
+class BridgeUsb : public USBHIDDevice {
+ public:
+  BridgeUsb() { usbHid.addDevice(this, sizeof(REPORT_MAP)); }
+  uint16_t _onGetDescriptor(uint8_t* dst) override {
+    memcpy(dst, REPORT_MAP, sizeof(REPORT_MAP));
+    return sizeof(REPORT_MAP);
+  }
+  bool send(uint8_t id, const uint8_t* data, size_t len) { return usbHid.SendReport(id, data, len); }
+};
+
+BridgeUsb usbDev;
+
+// ---- BLE HID -------------------------------------------------------------
+
+NimBLEHIDDevice* bleHid = nullptr;
+NimBLECharacteristic* bleKeyboard = nullptr;
+NimBLECharacteristic* bleMouse = nullptr;
+volatile bool bleConnected = false;
+String blePeer = "-";
+
+class ServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer* server, NimBLEConnInfo& info) override {
+    bleConnected = true;
+    blePeer = String(info.getAddress().toString().c_str());
+  }
+  void onDisconnect(NimBLEServer* server, NimBLEConnInfo& info, int reason) override {
+    bleConnected = false;
+    blePeer = "-";
+    NimBLEDevice::startAdvertising();
+  }
+};
+
+void setupBle() {
+  NimBLEDevice::init("iPhone Use HID");
+  NimBLEDevice::setSecurityAuth(true, false, true);  // bond, no MITM (no display), secure connections
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+  NimBLEServer* server = NimBLEDevice::createServer();
+  server->setCallbacks(new ServerCallbacks());
+  bleHid = new NimBLEHIDDevice(server);
+  bleHid->setManufacturer("iphone-use");
+  bleHid->setPnp(0x02, 0x303A, 0x4001, 0x0100);
+  bleHid->setHidInfo(0x00, 0x01);
+  bleHid->setReportMap((uint8_t*)REPORT_MAP, sizeof(REPORT_MAP));
+  bleKeyboard = bleHid->getInputReport(1);
+  bleMouse = bleHid->getInputReport(2);
+  bleHid->setBatteryLevel(100);
+  bleHid->startServices();
+  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  adv->setAppearance(0x03C0);  // generic HID
+  adv->addServiceUUID(bleHid->getHidService()->getUUID());
+  adv->setName("iPhone Use HID");
+  adv->start();
+}
+
+// ---- Reports -------------------------------------------------------------
+
+bool usbReady() { return usbHid.ready(); }
+
+// Prefer USB when the iPhone has mounted it; else BLE when connected.
+bool sendReport(uint8_t id, const uint8_t* data, size_t len) {
+  if (usbReady()) return usbDev.send(id, data, len);
+  if (bleConnected) {
+    NimBLECharacteristic* c = id == 1 ? bleKeyboard : bleMouse;
+    c->setValue(data, len);
+    return c->notify();
+  }
+  return false;
+}
+
+uint8_t buttons = 0;
+
+bool mouse(int dx, int dy, int wheel) {
+  uint8_t r[4] = {buttons, (uint8_t)(int8_t)dx, (uint8_t)(int8_t)dy, (uint8_t)(int8_t)wheel};
+  return sendReport(2, r, sizeof(r));
+}
+
+int clampi(int v, int lim) { return v < -lim ? -lim : (v > lim ? lim : v); }
+
+String hostName() {
+  if (usbReady()) return "usb";
+  if (bleConnected) return blePeer;
+  return "-";
+}
+
+// ---- Settings ------------------------------------------------------------
+
+Preferences prefs;
+String token;
+
+void loadToken() {
+  token = prefs.getString("token", "");
+  if (token.length() < 8) {
+    char buf[33];
+    for (int i = 0; i < 16; i++) sprintf(buf + 2 * i, "%02x", (uint8_t)esp_random());
+    token = String(buf);
+    prefs.putString("token", token);
+  }
+}
+
+void connectWifi() {
+  String ssid = prefs.getString("ssid", "");
+  if (ssid.isEmpty()) return;
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname("iphone-use-hid");
+  WiFi.begin(ssid.c_str(), prefs.getString("pass", "").c_str());
+}
+
+// ---- Commands ------------------------------------------------------------
+
+// Split on spaces: up to 6 words.
+int words(const String& line, String* out, int max) {
+  int n = 0, i = 0, len = line.length();
+  while (i < len && n < max) {
+    while (i < len && line[i] == ' ') i++;
+    if (i >= len) break;
+    int j = i;
+    while (j < len && line[j] != ' ') j++;
+    out[n++] = line.substring(i, j);
+    i = j;
+  }
+  return n;
+}
+
+String handle(const String& line) {
+  String a[6];
+  int n = words(line, a, 6);
+  if (n == 0) return "err empty";
+  const String& c = a[0];
+  if (c == "hello") return String("ok iphone-use-hid ") + VERSION + " esp32";
+  if (c == "status")
+    return String("ok registered=1 host=") + hostName() + " usb=" + (usbReady() ? 1 : 0) + " ble=" + (bleConnected ? 1 : 0);
+  if (c == "pair" || c == "connect")
+    return usbReady() || bleConnected ? "ok" : "err pair from the iPhone: Settings > Bluetooth > iPhone Use HID (or plug the board into the iPhone)";
+  if (c == "disconnect") return "err not supported";
+  if (c == "move" && n >= 3) {
+    int dx = a[1].toInt(), dy = a[2].toInt();
+    int step = n > 3 ? constrain(a[3].toInt(), 1, 127) : 127;
+    int delayMs = n > 4 ? constrain(a[4].toInt(), 0, 200) : 8;
+    int reports = 0;
+    while (dx != 0 || dy != 0) {
+      int sx = clampi(dx, step), sy = clampi(dy, step);
+      if (!mouse(sx, sy, 0)) return String("err send failed after ") + reports + " reports";
+      dx -= sx; dy -= sy; reports++;
+      if (delayMs > 0) delay(delayMs);
+    }
+    return String("ok ") + reports;
+  }
+  if (c == "buttons" && n >= 2) { buttons = a[1].toInt() & 7; return mouse(0, 0, 0) ? "ok" : "err send failed"; }
+  if (c == "wheel" && n >= 2) return mouse(0, 0, clampi(a[1].toInt(), 127)) ? "ok" : "err send failed";
+  if (c == "key" && n >= 3) {
+    uint8_t r[8] = {0};
+    r[0] = a[1].toInt();
+    r[2] = a[2].toInt();
+    int hold = n > 3 ? constrain(a[3].toInt(), 0, 2000) : 20;
+    bool ok = sendReport(1, r, 8);
+    delay(hold);
+    uint8_t up[8] = {0};
+    ok &= sendReport(1, up, 8);
+    return ok ? "ok" : "err send failed";
+  }
+  return "err unknown command";
+}
+
+String handleSerial(const String& line) {
+  String a[3];
+  int n = words(line, a, 3);
+  if (n >= 2 && a[0] == "wifi") {
+    prefs.putString("ssid", a[1]);
+    prefs.putString("pass", n > 2 ? a[2] : "");
+    connectWifi();
+    return "ok saved; connecting";
+  }
+  if (n >= 2 && a[0] == "token") {
+    if (a[1].length() < 8) return "err token must be at least 8 characters";
+    token = a[1];
+    prefs.putString("token", token);
+    return "ok";
+  }
+  if (n >= 1 && a[0] == "info")
+    return String("ok ip=") + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("-")) +
+           " port=" + PORT + " token=" + token + " host=" + hostName();
+  return handle(line);
+}
+
+// ---- TCP -----------------------------------------------------------------
+
+WiFiServer tcp(PORT);
+WiFiClient client;
+bool clientAuthed = false;
+String clientLine, serialLine;
+
+void pollTcp() {
+  if (!client || !client.connected()) {
+    WiFiClient next = tcp.accept();
+    if (next) {
+      client = next;
+      client.setNoDelay(true);
+      clientAuthed = false;
+      clientLine = "";
+    }
+    return;
+  }
+  while (client.available()) {
+    char ch = client.read();
+    if (ch == '\r') continue;
+    if (ch != '\n') {
+      if (clientLine.length() < 200) clientLine += ch;
+      continue;
+    }
+    String line = clientLine;
+    clientLine = "";
+    line.trim();
+    if (line.isEmpty()) continue;
+    String reply;
+    if (line == "hello") {
+      reply = handle(line) + (clientAuthed ? "" : " auth");
+    } else if (line.startsWith("auth ")) {
+      clientAuthed = line.substring(5) == token;
+      reply = clientAuthed ? "ok" : "err bad token";
+    } else if (!clientAuthed) {
+      reply = "err auth first";
+    } else {
+      reply = handle(line);
+    }
+    client.print(reply + "\n");
+  }
+}
+
+void pollSerial() {
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch == '\r') continue;
+    if (ch != '\n') {
+      if (serialLine.length() < 200) serialLine += ch;
+      continue;
+    }
+    String line = serialLine;
+    serialLine = "";
+    line.trim();
+    if (!line.isEmpty()) Serial.println(handleSerial(line));
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  prefs.begin("iphone-use", false);
+  loadToken();
+  usbHid.begin();
+  USB.productName("iPhone Use HID");
+  USB.manufacturerName("iphone-use");
+  USB.begin();
+  setupBle();
+  connectWifi();
+  tcp.begin();
+}
+
+void loop() {
+  pollSerial();
+  pollTcp();
+  delay(1);
+}
