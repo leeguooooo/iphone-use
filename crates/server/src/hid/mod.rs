@@ -17,6 +17,7 @@
 //! iPhone Agent by Henry Yuan (MIT, `LICENSE-esp32-iphone-agent`). Frames come
 //! from the daemon's screenshot route for now.
 
+pub mod backend;
 pub mod cli;
 pub mod config;
 pub mod keys;

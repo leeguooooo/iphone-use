@@ -271,7 +271,7 @@ async fn setup_android(
 
 /// Connect to the configured bridge; for Android, re-create the forward first
 /// (adb drops it when the phone reconnects).
-async fn open_link(bridge: &Bridge) -> Result<Link> {
+pub(crate) async fn open_link(bridge: &Bridge) -> Result<Link> {
     match bridge {
         Bridge::Android { serial, local_port } => {
             let mut c = adb(serial.as_deref());
@@ -421,6 +421,11 @@ async fn run(args: Args) -> Result<()> {
             }
             for _ in 0..30 {
                 let status = link.status().await?;
+                // One ESP32 can be paired with several iPhones: refuse to
+                // save this phone's address for a board connected to another.
+                if let Some(peer) = status.peer().filter(|p| !p.eq_ignore_ascii_case(&addr)) {
+                    bail!("the bridge is connected to another iPhone ({peer}, this one is {addr}): connect it from this iPhone's Bluetooth Devices list");
+                }
                 if let Some(host) = status.host {
                     cfg.iphone_bluetooth = Some(addr);
                     config::save(&instance, &cfg)?;

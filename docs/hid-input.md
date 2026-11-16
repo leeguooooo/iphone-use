@@ -21,6 +21,25 @@ For now the pointer is aimed with the daemon's screenshots, so the device
 runner must be serving while `hid` gestures run. Keys and typing need no
 screenshots.
 
+## With the device runner: no AssistiveTouch needed
+
+When the runner is serving, the daemon uses the bridge only as a keyboard,
+for what the runner cannot do, so the phone needs no setting changed:
+
+- `{"type":"shortcut","name":"switcher"}` (MCP `phone_shortcut switcher`)
+  opens the App Switcher with two Home key presses about 150 ms apart; the
+  runner then reads the cards and taps one. Without a bridge it is refused
+  with `needs_hardware_bridge`.
+- When the runner's Home press fails, Home is pressed through the bridge
+  (the reply says `"via":"hardware"`).
+
+`/agent/status` names the configured bridge in `hardware` (`android`,
+`esp32-serial`, `esp32-wifi`, or null). One ESP32 can be paired with several
+iPhones, so before each press the daemon checks that the board is connected
+to this phone's Bluetooth address (saved by `hid connect`), and refuses with
+`hardware_bridge_not_linked` otherwise. Pointer gestures (`hid tap`, `drag`)
+still need AssistiveTouch.
+
 ## Android bridge
 
 ```bash
@@ -143,7 +162,7 @@ but `hello` only after `auth <token>`.
 |---|---|
 | `hello` | `ok iphone-use-hid <version> <android\|esp32>[ auth]` (`auth`: send the token first) |
 | `auth <token>` | network bridges only |
-| `status` | `ok registered=0\|1 host=<bluetooth address\|usb\|->` …; the ESP32 adds `usb=0\|1 ble=0\|1 usbbus=off\|connected\|asleep\|mounted` |
+| `status` | `ok registered=0\|1 host=<bluetooth address\|usb\|->` …; the ESP32 adds `usb=0\|1 ble=0\|1 id=<phone identity address\|-> usbbus=off\|connected\|asleep\|mounted` |
 | `ping`, `pace` | liveness; pacing version (3) |
 | `home` | push the pointer into the top-left corner |
 | `move <dx> <dy> [speed [interval-ms]]` | relative move, every report one vector of at most `speed` units |
@@ -151,6 +170,7 @@ but `hello` only after `auth <token>`.
 | `scroll <amount>` | wheel |
 | `key <modifiers> <usage> [hold-ms]` | one keyboard key (USB HID usage ids) |
 | `homescreen` | the consumer-control Home key |
-| `consumer <usage> [hold-ms]` | Android: any consumer-control usage (`0x223` Home); hold `-1` keeps it down until `consumer 0` |
+| `consumer <usage> [hold-ms]` | any consumer-control usage (`0x223` Home); hold `-1` keeps it down until `consumer 0` |
+| `reboot` | ESP32: restart the board (after the reply) |
 | `pair <addr>`, `connect <addr>`, `disconnect` | Android: Bluetooth pairing and connection to the iPhone |
 | `interval <ms>` | Android: report interval for this session |

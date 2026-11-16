@@ -77,7 +77,11 @@ iphone-use hid calibrate --instance <name>
 ```
 
 `iphone-use hid status` shows the board's view:
-`registered=1 host=<peer> usb=0|1 ble=0|1 usbbus=off|connected|asleep|mounted`.
+`registered=1 host=<peer> usb=0|1 ble=0|1 id=<phone> usbbus=off|connected|asleep|mounted`.
+`host` is the phone's private Bluetooth address, which changes per
+connection; `id` is its identity address, the same as the phone's Bluetooth
+address, which the daemon matches to tell paired iPhones apart. `reboot`
+restarts the board.
 
 ## Pacing over BLE
 

@@ -143,8 +143,8 @@ pub enum InputMsg {
     Text { text: String },
     /// Device-native named key press.
     Key { name: String },
-    /// Supported shortcuts: `home | spotlight | save_screenshot | volume_up | volume_down`. App Switcher is not
-    /// available through runner and must not be advertised as supported.
+    /// Supported shortcuts: `home | spotlight | switcher | save_screenshot | volume_up | volume_down`.
+    /// `switcher` (App Switcher) goes through the phone's hardware bridge; the runner cannot open it.
     Shortcut { name: String },
     /// Begin a long-press at normalized coordinates.  Pair with an `Up` event
     /// to release.

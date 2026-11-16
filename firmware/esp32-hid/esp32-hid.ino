@@ -42,6 +42,7 @@ static const int HOME_REPORTS = 40;
 // units / 8 ms). Over Bluetooth they are delivered per connection event and
 // would arrive in bursts, so BLE uses the Android bridge's 20 units / 40 ms.
 unsigned long lastCommand = 0;
+unsigned long rebootAt = 0;
 
 // Report 1: boot keyboard (modifiers, reserved, 6 keys).
 // Report 2: mouse (3 buttons, dx, dy, wheel), relative, -127..127.
@@ -94,6 +95,13 @@ bool bleLinked() { return bleServer && bleServer->getConnectedCount() > 0; }
 String blePeerAddr() {
   if (!bleLinked()) return "-";
   return String(bleServer->getPeerInfo(0).getAddress().toString().c_str());
+}
+
+// The bonded phone's identity address: the same for every connection, unlike
+// the private address above, so the Mac can tell which iPhone is connected.
+String blePeerId() {
+  if (!bleLinked()) return "-";
+  return String(bleServer->getPeerInfo(0).getIdAddress().toString().c_str());
 }
 
 class ServerCallbacks : public NimBLEServerCallbacks {
@@ -216,7 +224,7 @@ String handle(const String& line) {
   const String& c = a[0];
   if (c == "hello") return String("ok iphone-use-hid ") + VERSION + " esp32";
   if (c == "status")
-    return String("ok registered=1 host=") + hostName() + " usb=" + (usbReady() ? 1 : 0) + " ble=" + (bleConnected ? 1 : 0) +
+    return String("ok registered=1 host=") + hostName() + " usb=" + (usbReady() ? 1 : 0) + " ble=" + (bleConnected ? 1 : 0) + " id=" + blePeerId() +
            " usbbus=" + (!tud_connected() ? "off" : !tud_mounted() ? "connected" : tud_suspended() ? "asleep" : "mounted");
   if (c == "pair" || c == "connect")
     return usbReady() || bleConnected ? "ok" : "err pair from the iPhone: Settings > Accessibility > Touch > AssistiveTouch > Devices > Bluetooth Devices > IU HID (or plug the board into the iPhone)";
@@ -265,6 +273,20 @@ String handle(const String& line) {
     bool ok = sendReport(3, home, 2);
     delay(40);
     return ok & sendReport(3, none, 2) ? "ok" : "err send failed";
+  }
+  if (c == "consumer" && n >= 2) {
+    // consumer USAGE [HOLD_MS]: one consumer-control usage (0x223 = Home).
+    int usage = strtol(a[1].c_str(), nullptr, 0) & 0x3FF;
+    uint8_t r[2] = {(uint8_t)usage, (uint8_t)(usage >> 8)}, none[2] = {0, 0};
+    bool ok = sendReport(3, r, 2);
+    int hold = n > 2 ? a[2].toInt() : 40;  // -1: leave it down until "consumer 0"
+    if (usage == 0 || hold < 0) return ok ? "ok" : "err send failed";
+    delay(min(hold, 2000));
+    return ok & sendReport(3, none, 2) ? "ok" : "err send failed";
+  }
+  if (c == "reboot") {
+    rebootAt = millis() + 200;  // after the reply has gone out
+    return "ok";
   }
   if (c == "key" && n >= 3) {
     uint8_t r[8] = {0};
@@ -394,5 +416,6 @@ void loop() {
   pollSerial();
   pollTcp();
   keepalive();
+  if (rebootAt && millis() > rebootAt) ESP.restart();
   delay(1);
 }

@@ -22,7 +22,35 @@ pub struct BridgeStatus {
     pub registered: bool,
     /// Bluetooth address of the connected host, if any. USB bridges report `usb`.
     pub host: Option<String>,
+    /// The ESP32's links: plugged into the phone over USB, connected over BLE.
+    /// `None` from a bridge that does not report them (Android).
+    pub usb: Option<bool>,
+    pub ble: Option<bool>,
+    /// The connected phone's Bluetooth identity address (ESP32 over BLE),
+    /// stable across connections unlike `host`.
+    pub peer_id: Option<String>,
     pub raw: String,
+}
+
+impl BridgeStatus {
+    /// Whether the bridge has a phone to send to.
+    pub fn linked(&self) -> bool {
+        match (self.usb, self.ble) {
+            (None, None) => self.host.is_some(),
+            (usb, ble) => usb == Some(true) || ble == Some(true),
+        }
+    }
+
+    /// The connected phone's Bluetooth address, when the bridge knows it:
+    /// the ESP32's BLE identity address, or the Android bridge's host.
+    pub fn peer(&self) -> Option<&str> {
+        if self.usb == Some(true) {
+            return None;
+        }
+        self.peer_id
+            .as_deref()
+            .or(self.host.as_deref().filter(|_| self.ble.is_none()))
+    }
 }
 
 impl Link {
@@ -105,9 +133,13 @@ impl Link {
                 .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
                 .map(str::to_owned)
         };
+        let flag = |key: &str| field(key).map(|v| v == "1");
         Ok(BridgeStatus {
             registered: field("registered").as_deref() == Some("1"),
             host: field("host").filter(|h| h != "-"),
+            usb: flag("usb"),
+            ble: flag("ble"),
+            peer_id: field("id").filter(|h| h != "-"),
             raw,
         })
     }
@@ -142,6 +174,17 @@ fn open_serial(path: &str) -> Result<std::fs::File> {
         .custom_flags(libc::O_NOCTTY)
         .open(path)?;
     let fd = file.as_raw_fd();
+    // One command at a time: the CLI and each instance's daemon may share the
+    // board, and their replies would interleave.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    // SAFETY: flock on a descriptor owned by `file`.
+    while unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "{path} is busy: another iphone-use process is using the board"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     // SAFETY: fd is an open descriptor owned by `file`; termios is plain data.
     unsafe {
         let mut t: libc::termios = std::mem::zeroed();
