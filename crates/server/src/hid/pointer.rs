@@ -21,21 +21,27 @@ use std::time::{Duration, Instant};
 const REST: Duration = Duration::from_millis(250);
 /// Gestures between re-homing.
 const REHOME_EVERY: u32 = 10;
+/// Mouse units stepped out of the corner after `home`: the origin.
+const HOME_STEP: i64 = 8;
 /// Rest before lifting, so iOS adds no momentum.
 const HOLD: Duration = Duration::from_millis(250);
 /// Stay still after a click, so iOS sees a finished tap.
 const TAP_GAP: Duration = Duration::from_millis(150);
-/// Mouse units the pointer is wiggled by to find it on screen.
+/// Mouse units the pointer is wiggled by to find it on screen, before the
+/// units per screen are known (see `nudge`).
 const NUDGE: i64 = 12;
 /// A bigger miss (screen fraction) is corrected before pressing.
 const AIM_TOLERANCE: f64 = 0.008;
 /// Bigger misses are still corrected, but not learned from.
 const MAX_MISS: f64 = 0.06;
+/// Measure-and-correct rounds before pressing.
+const AIM_ROUNDS: u32 = 3;
 /// Distances from the corner at which calibration looks for the pointer. The
-/// units per screen depend on the bridge's pacing (≈300 for the Android
-/// bridge, ≈1100 for USB), so it walks out and keeps the first and the last
-/// stop that are still well inside the screen.
-const CALIBRATION_STOPS: [i64; 5] = [60, 120, 200, 320, 480];
+/// units per screen depend on the bridge and the phone (≈100 for an ESP32
+/// over BLE on an iPhone 14, ≈230 for the Android bridge on an iPhone 13,
+/// ≈1100 for USB), so it walks out from a small first stop and keeps the
+/// first and the last stop that are still well inside the screen.
+const CALIBRATION_STOPS: [i64; 7] = [15, 30, 60, 120, 200, 320, 480];
 /// Screenshot size (longest side): the 12-unit nudge must move the pointer
 /// several pixels.
 const FRAME_SIDE: u32 = 1000;
@@ -116,6 +122,12 @@ impl Pointer {
         // iOS's acceleration carries over from the slam into the corner: a move
         // right after it went much further than the same move later.
         tokio::time::sleep(REST * 2).await;
+        // Pressed into the corner the pointer is half off screen, and its first
+        // move out is not like the others (on an iPhone 14 over BLE, 6 units
+        // went 0.04 of the width and 15 went 0.39). A fixed step out is the
+        // origin instead; the calibration's offset absorbs it.
+        self.move_xy(HOME_STEP, HOME_STEP).await?;
+        tokio::time::sleep(REST).await;
         self.pos = Some((0, 0));
         self.moves = 0;
         Ok(())
@@ -207,8 +219,9 @@ impl Pointer {
         }
         let w = ((ub - ua) as f64 / (b.x - a.x)).round() as i64;
         let h = ((ub - ua) as f64 / (b.y - a.y)).round() as i64;
-        // A stale frame gives a huge span; a real one is a few hundred to a few thousand units.
-        if !(100..=5000).contains(&w) || !(100..=5000).contains(&h) {
+        // A stale frame gives a huge span; a real one is 55 (an ESP32 over BLE
+        // on an iPhone 14: 7 pt per unit) to a few thousand units.
+        if !(40..=5000).contains(&w) || !(40..=5000).contains(&h) {
             bail!("calibration: implausible span {w} x {h} (a stale frame?): try again");
         }
         let mut cal = Calibration {
@@ -231,26 +244,47 @@ impl Pointer {
     /// Wiggle the pointer and find it anywhere on screen (the span may still
     /// be unknown): before, nudged, back.
     async fn find_pointer(&mut self) -> Result<Option<Point>> {
+        // iOS hides an idle pointer after two seconds ("Auto-Hide Pointer"):
+        // a one-unit wiggle shows it again for the first frame.
+        self.cmd("move 1 0").await?;
+        self.cmd("move -1 0").await?;
         let before = self
             .settled(Duration::from_millis(800), Duration::from_secs(3))
             .await?;
-        self.cmd(&format!("move {NUDGE} 0")).await?;
+        let nudge = self.nudge();
+        self.cmd(&format!("move {nudge} 0")).await?;
         let after = self
             .settled(Duration::from_millis(150), Duration::from_millis(800))
             .await?;
-        self.cmd(&format!("move -{NUDGE} 0")).await?;
+        self.cmd(&format!("move -{nudge} 0")).await?;
         let back = self
             .settled(Duration::from_millis(150), Duration::from_millis(800))
             .await?;
+        // How far the nudge moved it, as a fraction of the width, once known.
+        let shift = match &self.cal {
+            Some(cal) if cal.w > 0 => nudge as f64 / cal.w as f64,
+            _ => 0.025,
+        };
         let pt = locate_back(
             &before,
             &after,
             Some(&back),
             Point::new(0.5, 0.5),
-            0.025,
+            shift,
             Point::new(0.5, 0.5),
         );
         Ok(pt.filter(|p| p.x > 0.03 && p.x < 0.97 && p.y > 0.03 && p.y < 0.97))
+    }
+
+    /// The wiggle that finds the pointer: about a tenth of the width once
+    /// calibrated, clearly more than the pointer is wide so its two spots
+    /// are apart, and not so far (12 units is a seventh of the width on an
+    /// ESP32 over BLE) that the wiggle back misses the start.
+    fn nudge(&self) -> i64 {
+        match &self.cal {
+            Some(cal) => (cal.w / 10).clamp(6, NUDGE),
+            None => NUDGE,
+        }
     }
 
     // ---- pointing ------------------------------------------------------
@@ -273,9 +307,10 @@ impl Pointer {
             a = 1.0;
         }
         let b = mf - a * mc;
-        // After `home` the pointer rests a little off the corner (x ≈ 0.12 on an
-        // iPhone 13), so the offset is real: allow up to 0.2.
-        if b.abs() < 0.2 {
+        // After `home` the pointer rests off the corner (x ≈ 0.12 on an iPhone
+        // 13; 0.24 on an iPhone 14 over BLE, with the step out), so the offset
+        // is real: allow up to 0.35.
+        if b.abs() < 0.35 {
             (t - b) / a
         } else {
             t
@@ -305,40 +340,71 @@ impl Pointer {
     }
 
     /// Find the real pointer on screen, fix a miss, and learn the error for
-    /// later moves.
+    /// later moves. iOS's acceleration is not linear (the first move after
+    /// `home` goes further, and small corrections go less far per unit), so
+    /// a big miss takes a second or third round.
     async fn aim(&mut self, p: Point) -> Result<()> {
-        let Some(found) = self.measure(p).await? else {
-            self.log(format!("aim ({:.3}, {:.3}): pointer not found", p.x, p.y));
-            return Ok(());
-        };
-        self.log(format!(
-            "aim ({:.3}, {:.3}): found ({:.3}, {:.3})",
-            p.x, p.y, found.x, found.y
-        ));
-        if (found.x - p.x).abs().max((found.y - p.y).abs()) <= MAX_MISS {
-            let (fx, fy) = (self.fix(p.x, false), self.fix(p.y, true));
-            if let Some(cal) = &mut self.cal {
-                remember(&mut cal.seen_x, [fx, found.x]);
-                remember(&mut cal.seen_y, [fy, found.y]);
-            }
-        }
-        if (found.x - p.x).abs() <= AIM_TOLERANCE && (found.y - p.y).abs() <= AIM_TOLERANCE {
-            return Ok(());
-        }
         let cal = self.cal()?;
-        let mx = ((p.x - found.x) * cal.w as f64).round() as i64;
-        let my = ((p.y - found.y) * cal.h as f64).round() as i64;
-        self.move_xy(mx, my).await?;
-        if let Some((x, y)) = self.pos {
-            self.pos = Some((x + mx, y + my));
+        // Screen fraction per unit for a correction: the calibration's at
+        // first, then what the last correction really did (a short move goes
+        // less far per unit than the long ones calibration measured).
+        let (mut gx, mut gy) = (1.0 / cal.w as f64, 1.0 / cal.h as f64);
+        let mut last: Option<(i64, i64, Point)> = None;
+        for round in 0..AIM_ROUNDS {
+            let Some(found) = self.measure(p).await? else {
+                self.log(format!("aim ({:.3}, {:.3}): pointer not found", p.x, p.y));
+                return Ok(());
+            };
+            self.log(format!(
+                "aim ({:.3}, {:.3}): found ({:.3}, {:.3})",
+                p.x, p.y, found.x, found.y
+            ));
+            if round == 0 && (found.x - p.x).abs().max((found.y - p.y).abs()) <= MAX_MISS {
+                let (fx, fy) = (self.fix(p.x, false), self.fix(p.y, true));
+                if let Some(cal) = &mut self.cal {
+                    remember(&mut cal.seen_x, [fx, found.x]);
+                    remember(&mut cal.seen_y, [fy, found.y]);
+                }
+            }
+            if (found.x - p.x).abs() <= AIM_TOLERANCE && (found.y - p.y).abs() <= AIM_TOLERANCE {
+                return Ok(());
+            }
+            if let Some((mx, my, was)) = last {
+                gx = Self::learned_gain(gx, (found.x - was.x) / mx as f64);
+                gy = Self::learned_gain(gy, (found.y - was.y) / my as f64);
+            }
+            let mx = ((p.x - found.x) / gx).round() as i64;
+            let my = ((p.y - found.y) / gy).round() as i64;
+            if mx == 0 && my == 0 {
+                return Ok(()); // closer than one unit
+            }
+            self.move_xy(mx, my).await?;
+            if let Some((x, y)) = self.pos {
+                self.pos = Some((x + mx, y + my));
+            }
+            last = Some((mx, my, found));
         }
         Ok(())
+    }
+
+    /// Trust what a correction did, within reason: a `measured` gain (screen
+    /// fraction per unit) replaces `prev` unless it is not a number (no move
+    /// on that axis) or wildly off (a frame that caught the pointer mid-way).
+    fn learned_gain(prev: f64, measured: f64) -> f64 {
+        if measured.is_finite() && measured > prev * 0.25 && measured < prev * 4.0 {
+            measured
+        } else {
+            prev
+        }
     }
 
     /// Wiggle the pointer and find it, near the target first, then anywhere.
     async fn measure(&mut self, p: Point) -> Result<Option<Point>> {
         let w = self.cal()?.w;
-        let nudge = if p.x >= 0.9 { -NUDGE } else { NUDGE }; // stay clear of the screen edge
+        let nudge = self.nudge();
+        let nudge = if p.x >= 0.9 { -nudge } else { nudge }; // stay clear of the screen edge
+        self.cmd("move 1 0").await?; // show an auto-hidden pointer
+        self.cmd("move -1 0").await?;
         let before = self
             .settled(Duration::from_millis(400), Duration::from_millis(1500))
             .await?;
@@ -348,7 +414,10 @@ impl Pointer {
             .await?;
         self.cmd(&format!("move {} 0", -nudge)).await?;
         let shift = nudge as f64 / w as f64;
-        if let Some(pt) = locate_back(&before, &after, None, p, shift, Point::new(0.12, 0.08)) {
+        // The window around the target must hold both spots of the nudge,
+        // or the one inside would be taken for a merged spot.
+        let reach = Point::new(0.12 + shift.abs(), 0.08);
+        if let Some(pt) = locate_back(&before, &after, None, p, shift, reach) {
             return Ok(Some(pt));
         }
         Ok(locate_back(

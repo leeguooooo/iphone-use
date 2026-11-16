@@ -237,6 +237,16 @@ public class HidService extends Service {
                 Thread.sleep(40);
                 return ok & send(3, new byte[]{0, 0}) ? "ok" : "err send failed";
             }
+            case "consumer": {
+                // consumer USAGE [HOLD_MS]: press one consumer-control usage;
+                // HOLD_MS -1 leaves it down until "consumer 0".
+                int usage = Integer.decode(a[1]) & 0x3FF;
+                boolean ok = send(3, new byte[]{(byte) usage, (byte) (usage >> 8)});
+                int hold = a.length > 2 ? Math.min(2000, Integer.parseInt(a[2])) : 40;
+                if (usage == 0 || hold < 0) return ok ? "ok" : "err send failed";
+                Thread.sleep(hold);
+                return ok & send(3, new byte[]{0, 0}) ? "ok" : "err send failed";
+            }
             case "buttons":
                 buttons = Integer.parseInt(a[1]) & 7;
                 return mouse(0, 0, 0) ? "ok" : "err send failed";

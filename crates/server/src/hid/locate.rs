@@ -50,7 +50,8 @@ impl Point {
 const CHANGE: i32 = 30;
 
 /// Find the pointer in `before`, given it moved right by `shift` (fraction of
-/// the width) in `after` and, when `back` is given, moved back where it was.
+/// the width; negative: left) in `after` and, when `back` is given, moved
+/// back where it was.
 ///
 /// Only the pointer moved, so the changed pixels within `reach` of `near` are
 /// the pointer at both spots; their centroid sits `shift / 2` right of the
@@ -99,17 +100,27 @@ pub fn locate_back(
             pts.push((x, y));
         }
     }
-    let pts = biggest_blob(&pts, (w / 80).max(4));
-    let n = pts.len();
+    let spots = blobs(&pts, (w / 80).max(4));
+    let Some(first) = spots.first() else {
+        return None;
+    };
     let area = (right - left) * (bottom - top);
-    if n < 15 || n > area / 4 {
+    if first.len() < 15 || first.len() > area / 4 {
         return None; // nothing moved, or more than a pointer
     }
-    let (mut sx, mut sy) = (0usize, 0usize);
+    // A nudge longer than the pointer is wide leaves two separate spots of
+    // about the same size: the one the nudge moved away from (left for a
+    // nudge to the right) is where the pointer was. A shorter nudge leaves
+    // one merged spot whose centre is `shift / 2` along the nudge from it.
+    let (spot, back_by) = match spots.get(1) {
+        Some(second) if second.len() * 5 >= first.len() * 2 => {
+            let second_first = (centroid(second).0 < centroid(first).0) == (shift >= 0.0);
+            (if second_first { second } else { first }, 0.0)
+        }
+        _ => (first, shift / 2.0),
+    };
     let (mut min_x, mut max_x, mut min_y, mut max_y) = (w, 0, h, 0);
-    for &(x, y) in &pts {
-        sx += x;
-        sy += y;
+    for &(x, y) in spot {
         min_x = min_x.min(x);
         max_x = max_x.max(x);
         min_y = min_y.min(y);
@@ -118,22 +129,28 @@ pub fn locate_back(
     if (max_x - min_x) as f64 > 0.15 * fw || (max_y - min_y) as f64 > 0.07 * fh {
         return None; // not one compact spot
     }
-    let cx = sx as f64 / n as f64;
-    let cy = sy as f64 / n as f64;
-    Some(Point::new(cx / fw - shift / 2.0, cy / fh))
+    let (cx, cy) = centroid(spot);
+    Some(Point::new(cx / fw - back_by, cy / fh))
 }
 
-/// The changed pixels of the largest spot: pixels in cells of size `cell`,
-/// cells touching (8-way) form one spot. The pointer is a filled disc; a
-/// clock's hand or a badge elsewhere is a separate, thinner one.
-fn biggest_blob(pts: &[(usize, usize)], cell: usize) -> Vec<(usize, usize)> {
+fn centroid(pts: &[(usize, usize)]) -> (f64, f64) {
+    let n = pts.len().max(1) as f64;
+    let sx: usize = pts.iter().map(|p| p.0).sum();
+    let sy: usize = pts.iter().map(|p| p.1).sum();
+    (sx as f64 / n, sy as f64 / n)
+}
+
+/// The changed pixels grouped into spots, largest first: pixels in cells of
+/// size `cell`, cells touching (8-way) form one spot. The pointer is a filled
+/// disc; a clock's hand or a badge elsewhere is a separate, thinner one.
+fn blobs(pts: &[(usize, usize)], cell: usize) -> Vec<Vec<(usize, usize)>> {
     use std::collections::{HashMap, HashSet};
     let mut cells: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
     for (i, &(x, y)) in pts.iter().enumerate() {
         cells.entry((x / cell, y / cell)).or_default().push(i);
     }
     let mut seen = HashSet::new();
-    let mut best: Vec<usize> = Vec::new();
+    let mut found: Vec<Vec<usize>> = Vec::new();
     let mut keys: Vec<_> = cells.keys().copied().collect();
     keys.sort_unstable();
     for k in keys {
@@ -157,11 +174,13 @@ fn biggest_blob(pts: &[(usize, usize)], cell: usize) -> Vec<(usize, usize)> {
                 }
             }
         }
-        if blob.len() > best.len() {
-            best = blob;
-        }
+        found.push(blob);
     }
-    best.into_iter().map(|i| pts[i]).collect()
+    found.sort_by(|a, b| b.len().cmp(&a.len()));
+    found
+        .into_iter()
+        .map(|blob| blob.into_iter().map(|i| pts[i]).collect())
+        .collect()
 }
 
 /// More than `frac` of a coarse grid of pixels differ clearly: a new screen,
@@ -217,6 +236,48 @@ mod tests {
         .expect("pointer");
         assert!(
             (p.x - 100.0 / 400.0).abs() < 0.005 && (p.y - 0.5).abs() < 0.005,
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn finds_the_pointer_from_a_nudge_longer_than_it_is_wide() {
+        // On an ESP32 over BLE a 12-unit nudge is a fifth of the width: two
+        // separate spots, the pointer was at the left one.
+        let before = frame(400, 800, &[(100.0, 400.0)]);
+        let after = frame(400, 800, &[(180.0, 400.0)]);
+        let p = locate_back(
+            &before,
+            &after,
+            Some(&before.clone()),
+            Point::new(0.5, 0.5),
+            0.025,
+            Point::new(0.5, 0.5),
+        )
+        .expect("pointer");
+        assert!(
+            (p.x - 100.0 / 400.0).abs() < 0.005 && (p.y - 0.5).abs() < 0.005,
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn a_nudge_to_the_left_leaves_the_pointer_at_the_right_spot() {
+        // Near the right edge the nudge goes left: the pointer was at the
+        // right one of the two spots.
+        let before = frame(400, 800, &[(360.0, 400.0)]);
+        let after = frame(400, 800, &[(280.0, 400.0)]);
+        let p = locate_back(
+            &before,
+            &after,
+            None,
+            Point::new(0.9, 0.5),
+            -0.2,
+            Point::new(0.32, 0.08),
+        )
+        .expect("pointer");
+        assert!(
+            (p.x - 360.0 / 400.0).abs() < 0.005 && (p.y - 0.5).abs() < 0.005,
             "{p:?}"
         );
     }

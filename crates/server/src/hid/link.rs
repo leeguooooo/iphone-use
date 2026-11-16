@@ -2,15 +2,18 @@
 //! starts with `ok` or `err`.
 
 use anyhow::{bail, Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 /// Per-command deadline. A long `move` runs on the bridge (reports paced a
 /// few ms apart), so this is generous.
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
+
 pub struct Link {
-    reader: BufReader<TcpStream>,
+    reader: BufReader<Box<dyn Duplex>>,
 }
 
 /// The parsed `status` reply.
@@ -32,6 +35,17 @@ impl Link {
                 .with_context(|| format!("connect to the HID bridge at {addr} timed out"))?
                 .with_context(|| format!("connect to the HID bridge at {addr}"))?;
         stream.set_nodelay(true).ok();
+        Link::start(Box::new(stream), addr, token).await
+    }
+
+    /// A bridge on a serial port: the ESP32's USB-to-serial port plugged into
+    /// this Mac. Opening the port does not reset the board.
+    pub async fn serial(path: &str) -> Result<Link> {
+        let file = open_serial(path).with_context(|| format!("open serial port {path}"))?;
+        Link::start(Box::new(tokio::fs::File::from_std(file)), path, None).await
+    }
+
+    async fn start(stream: Box<dyn Duplex>, addr: &str, token: Option<&str>) -> Result<Link> {
         let mut link = Link {
             reader: BufReader::new(stream),
         };
@@ -54,15 +68,21 @@ impl Link {
     pub async fn raw(&mut self, line: &str) -> Result<String> {
         anyhow::ensure!(!line.contains('\n'), "a command is one line");
         let exchange = async {
-            self.reader
-                .get_mut()
-                .write_all(format!("{line}\n").as_bytes())
-                .await?;
-            let mut reply = String::new();
-            if self.reader.read_line(&mut reply).await? == 0 {
-                bail!("the HID bridge closed the connection");
+            let out = self.reader.get_mut();
+            out.write_all(format!("{line}\n").as_bytes()).await?;
+            out.flush().await?;
+            // A serial console also carries the board's boot log: skip
+            // anything that is not a reply.
+            loop {
+                let mut reply = String::new();
+                if self.reader.read_line(&mut reply).await? == 0 {
+                    bail!("the HID bridge closed the connection");
+                }
+                let reply = reply.trim();
+                if reply.starts_with("ok") || reply.starts_with("err") {
+                    return Ok(reply.to_string());
+                }
             }
-            Ok(reply.trim().to_string())
         };
         tokio::time::timeout(COMMAND_TIMEOUT, exchange)
             .await
@@ -109,6 +129,37 @@ impl Link {
             .await
             .map(drop)
     }
+}
+
+/// Open a tty raw at 115200 baud, without hanging up (resetting the board)
+/// on close.
+fn open_serial(path: &str) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(path)?;
+    let fd = file.as_raw_fd();
+    // SAFETY: fd is an open descriptor owned by `file`; termios is plain data.
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut t) != 0 {
+            return Err(std::io::Error::last_os_error()).context("not a serial port");
+        }
+        libc::cfmakeraw(&mut t);
+        libc::cfsetspeed(&mut t, libc::B115200);
+        t.c_cflag |= libc::CLOCAL | libc::CREAD;
+        t.c_cflag &= !libc::HUPCL;
+        t.c_cc[libc::VMIN] = 1;
+        t.c_cc[libc::VTIME] = 0;
+        if libc::tcsetattr(fd, libc::TCSANOW, &t) != 0 {
+            return Err(std::io::Error::last_os_error()).context("configure the serial port");
+        }
+        libc::tcflush(fd, libc::TCIFLUSH);
+    }
+    Ok(file)
 }
 
 #[cfg(test)]

@@ -4,14 +4,17 @@
 // pointer) in one of two ways, chosen at run time:
 //   * USB HID when its native USB port is plugged into the iPhone
 //     (USB-C directly; Lightning through the camera adapter);
-//   * BLE HID otherwise: pair it from the iPhone's Bluetooth settings as
-//     "iPhone Use HID", and power the board from any USB charger.
-// The Mac sends commands over Wi-Fi (TCP 7777), the same line protocol as the
+//   * BLE HID otherwise: pair it from the iPhone as "IU HID" (Settings >
+//     Accessibility > Touch > AssistiveTouch > Devices > Bluetooth Devices;
+//     the main Bluetooth list does not offer it), and power the board from
+//     any USB charger.
+// The Mac sends commands over its serial port (115200 baud, the board's
+// USB-to-UART port) or over Wi-Fi (TCP 7777), the same line protocol as the
 // Android bridge (docs/hid-input.md). Every TCP client must first send
 // `auth <token>`; the token is generated on first boot and shown, with the IP,
 // by the serial command `info`.
 //
-// Serial commands (115200 baud, when the board is plugged into the Mac):
+// Serial-only commands:
 //   wifi <ssid> <password>   save Wi-Fi credentials and connect
 //   token <new-token>        replace the token
 //   info                     IP address, token, HID state
@@ -25,6 +28,7 @@
 #include <WiFi.h>
 #include "USB.h"
 #include "USBHID.h"
+#include "tusb.h"
 #include <NimBLEDevice.h>
 #include <NimBLEHIDDevice.h>
 
@@ -80,28 +84,31 @@ NimBLEHIDDevice* bleHid = nullptr;
 NimBLECharacteristic* bleKeyboard = nullptr;
 NimBLECharacteristic* bleMouse = nullptr;
 NimBLECharacteristic* bleConsumer = nullptr;
-volatile bool bleConnected = false;
-String blePeer = "-";
+NimBLEServer* bleServer = nullptr;
+
+// Ask the stack, not a flag: iOS may open a new connection after pairing
+// before it drops the old one.
+bool bleLinked() { return bleServer && bleServer->getConnectedCount() > 0; }
+#define bleConnected bleLinked()
+
+String blePeerAddr() {
+  if (!bleLinked()) return "-";
+  return String(bleServer->getPeerInfo(0).getAddress().toString().c_str());
+}
 
 class ServerCallbacks : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer* server, NimBLEConnInfo& info) override {
-    bleConnected = true;
-    blePeer = String(info.getAddress().toString().c_str());
-  }
   void onDisconnect(NimBLEServer* server, NimBLEConnInfo& info, int reason) override {
-    bleConnected = false;
-    blePeer = "-";
-    NimBLEDevice::startAdvertising();
+    if (server->getConnectedCount() == 0) NimBLEDevice::startAdvertising();
   }
 };
 
 void setupBle() {
-  NimBLEDevice::init("iPhone Use HID");
+  NimBLEDevice::init("IU HID");
   NimBLEDevice::setSecurityAuth(true, false, true);  // bond, no MITM (no display), secure connections
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
-  NimBLEServer* server = NimBLEDevice::createServer();
-  server->setCallbacks(new ServerCallbacks());
-  bleHid = new NimBLEHIDDevice(server);
+  bleServer = NimBLEDevice::createServer();
+  bleServer->setCallbacks(new ServerCallbacks());
+  bleHid = new NimBLEHIDDevice(bleServer);
   bleHid->setManufacturer("iphone-use");
   bleHid->setPnp(0x02, 0x303A, 0x4001, 0x0100);
   bleHid->setHidInfo(0x00, 0x01);
@@ -112,17 +119,31 @@ void setupBle() {
   bleHid->setBatteryLevel(100);
   bleHid->startServices();
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-  adv->setAppearance(0x03C0);  // generic HID
+  adv->setAppearance(0x03C2);  // mouse: iOS does not list a generic HID device
   adv->addServiceUUID(bleHid->getHidService()->getUUID());
-  adv->setName("iPhone Use HID");
+  adv->setName("IU HID");
   adv->start();
 }
 
 // ---- Reports -------------------------------------------------------------
 
-bool usbReady() { return usbHid.ready(); }
-int paceStep() { return usbReady() ? 10 : 20; }
-int paceInterval() { return usbReady() ? 8 : 40; }
+// A locked or sleeping iPhone suspends USB; reports sent then can stall. Ask
+// it to wake up first, and give up quickly if it does not (from
+// esp32-iphone-agent).
+bool usbReady() {
+  if (tud_mounted() && tud_suspended()) {
+    tud_remote_wakeup();
+    for (int i = 0; i < 50 && tud_suspended(); i++) delay(10);
+  }
+  return tud_mounted() && !tud_suspended() && usbHid.ready();
+}
+// BLE: 8 units per report, 20 ms apart. iOS scales a BLE mouse by the
+// distance of each report, not by their timing (measured on an iPhone 14,
+// iOS 27.2: 4-unit reports 3.7 pt/unit, 8: 4.2, 10: 4.5, 15: 7, 20: 5–7 and
+// erratic; the same at 20 ms and 40 ms), so small reports keep the mapping
+// linear and the interval only sets the speed.
+int paceStep() { return usbReady() ? 10 : 8; }
+int paceInterval() { return usbReady() ? 8 : 20; }
 
 // Prefer USB when the iPhone has mounted it; else BLE when connected.
 bool sendReport(uint8_t id, const uint8_t* data, size_t len) {
@@ -146,7 +167,7 @@ int clampi(int v, int lim) { return v < -lim ? -lim : (v > lim ? lim : v); }
 
 String hostName() {
   if (usbReady()) return "usb";
-  if (bleConnected) return blePeer;
+  if (bleConnected) return blePeerAddr();
   return "-";
 }
 
@@ -168,8 +189,6 @@ void loadToken() {
 void connectWifi() {
   String ssid = prefs.getString("ssid", "");
   if (ssid.isEmpty()) return;
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname("iphone-use-hid");
   WiFi.begin(ssid.c_str(), prefs.getString("pass", "").c_str());
 }
 
@@ -197,9 +216,10 @@ String handle(const String& line) {
   const String& c = a[0];
   if (c == "hello") return String("ok iphone-use-hid ") + VERSION + " esp32";
   if (c == "status")
-    return String("ok registered=1 host=") + hostName() + " usb=" + (usbReady() ? 1 : 0) + " ble=" + (bleConnected ? 1 : 0);
+    return String("ok registered=1 host=") + hostName() + " usb=" + (usbReady() ? 1 : 0) + " ble=" + (bleConnected ? 1 : 0) +
+           " usbbus=" + (!tud_connected() ? "off" : !tud_mounted() ? "connected" : tud_suspended() ? "asleep" : "mounted");
   if (c == "pair" || c == "connect")
-    return usbReady() || bleConnected ? "ok" : "err pair from the iPhone: Settings > Bluetooth > iPhone Use HID (or plug the board into the iPhone)";
+    return usbReady() || bleConnected ? "ok" : "err pair from the iPhone: Settings > Accessibility > Touch > AssistiveTouch > Devices > Bluetooth Devices > IU HID (or plug the board into the iPhone)";
   if (c == "disconnect") return "err not supported";
   if (c == "ping") return "ok";
   if (c == "pace") return String("ok ") + PACE_VERSION;
@@ -217,6 +237,11 @@ String handle(const String& line) {
     int step = n > 3 ? constrain(a[3].toInt(), 1, 40) : paceStep();
     int interval = n > 4 ? constrain(a[4].toInt(), 2, 100) : paceInterval();
     long reports = (long)ceil(hypot((double)dx, (double)dy) / step);
+    // iOS accelerates by the time since the previous report: an empty report
+    // one interval ahead gives the first vector the same speed as the rest
+    // (without it the first report went half as far again, at random).
+    if (!mouse(0, 0, 0)) return "err send failed";
+    delay(interval);
     for (long i = 0; i < reports; i++) {
       int sx = (int)(lround((double)dx * (i + 1) / reports) - lround((double)dx * i / reports));
       int sy = (int)(lround((double)dy * (i + 1) / reports) - lround((double)dy * i / reports));
@@ -340,10 +365,15 @@ void setup() {
   prefs.begin("iphone-use", false);
   loadToken();
   usbHid.begin();
-  USB.productName("iPhone Use HID");
+  USB.productName("IU HID");
   USB.manufacturerName("iphone-use");
+  // A Lightning camera adapter refuses devices that ask for more than 100 mA.
+  USB.usbPower(100);
   USB.begin();
   setupBle();
+  // The TCP server needs the network stack up even before Wi-Fi is configured.
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname("iphone-use-hid");
   connectWifi();
   tcp.begin();
 }

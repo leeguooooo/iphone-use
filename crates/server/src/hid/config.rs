@@ -20,6 +20,8 @@ pub enum Bridge {
         #[serde(default)]
         token: Option<String>,
     },
+    /// The ESP32 on a serial port of this Mac (its USB-to-serial port).
+    Serial { path: String },
 }
 
 /// The pointer calibration: mouse units to cross the full screen width and

@@ -49,12 +49,17 @@ enum Cmd {
         #[arg(long, default_value_t = ANDROID_PORT)]
         port: u16,
     },
-    /// Use an ESP32 running firmware/esp32-hid, reachable at HOST[:PORT].
+    /// Use an ESP32 running firmware/esp32-hid: at HOST[:PORT] on Wi-Fi, or
+    /// on a serial port of this Mac (`--serial /dev/cu.usbmodem…`).
     Esp32 {
-        addr: String,
-        /// The board's token (serial command `info`).
-        #[arg(long)]
-        token: String,
+        #[arg(required_unless_present = "serial")]
+        addr: Option<String>,
+        /// The board's token (serial command `info`); Wi-Fi only.
+        #[arg(long, required_unless_present = "serial")]
+        token: Option<String>,
+        /// The board's USB-to-serial port on this Mac.
+        #[arg(long, conflicts_with = "addr")]
+        serial: Option<String>,
     },
     /// Bridge and pointer state.
     Status,
@@ -279,6 +284,7 @@ async fn open_link(bridge: &Bridge) -> Result<Link> {
             Link::connect(&format!("127.0.0.1:{local_port}"), None).await
         }
         Bridge::Tcp { addr, token } => Link::connect(addr, token.as_deref()).await,
+        Bridge::Serial { path } => Link::serial(path).await,
     }
 }
 
@@ -317,15 +323,19 @@ async fn run(args: Args) -> Result<()> {
             no_install,
             port,
         } => Some(setup_android(serial.clone(), apk.clone(), *no_install, *port).await?),
-        Cmd::Esp32 { addr, token } => {
+        Cmd::Esp32 {
+            serial: Some(path), ..
+        } => Some(Bridge::Serial { path: path.clone() }),
+        Cmd::Esp32 { addr, token, .. } => {
+            let addr = addr.clone().context("pass HOST or --serial")?;
             let addr = if addr.contains(':') {
-                addr.clone()
+                addr
             } else {
                 format!("{addr}:{ANDROID_PORT}")
             };
             Some(Bridge::Tcp {
                 addr,
-                token: Some(token.clone()),
+                token: token.clone(),
             })
         }
         _ => None,
@@ -374,6 +384,7 @@ async fn run(args: Args) -> Result<()> {
                     serial.as_deref().unwrap_or("default device")
                 ),
                 Bridge::Tcp { addr, .. } => println!("bridge: network {addr}"),
+                Bridge::Serial { path } => println!("bridge: serial {path}"),
             }
             println!("bridge status: {}", status.raw);
             println!(
