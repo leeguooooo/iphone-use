@@ -74,6 +74,10 @@ enum Cmd {
     Connect {
         #[arg(long)]
         bluetooth: Option<String>,
+        /// The ESP32 is connected to another iPhone: let go of it so this
+        /// one can connect.
+        #[arg(long)]
+        take: bool,
     },
     /// Measure the mouse units per screen and save them.
     Calibrate,
@@ -271,6 +275,10 @@ async fn setup_android(
 
 /// Connect to the configured bridge; for Android, re-create the forward first
 /// (adb drops it when the phone reconnects).
+/// How long `hid connect` waits for the phone, and how long a handed-off
+/// phone is kept away from the board.
+const HANDOFF: Duration = Duration::from_secs(90);
+
 pub(crate) async fn open_link(bridge: &Bridge) -> Result<Link> {
     match bridge {
         Bridge::Android { serial, local_port } => {
@@ -413,28 +421,48 @@ async fn run(args: Args) -> Result<()> {
             println!("pairing with {addr}: confirm the same code on the iPhone and on the bridge, then run `iphone-use hid connect`");
             return Ok(());
         }
-        Cmd::Connect { bluetooth } => {
+        Cmd::Connect { bluetooth, take } => {
             let addr =
                 phone_bluetooth(&client, bluetooth.clone(), cfg.iphone_bluetooth.clone()).await?;
-            if link.status().await?.host.is_none() {
-                link.cmd(&format!("connect {addr}")).await?;
-            }
-            for _ in 0..30 {
-                let status = link.status().await?;
-                // One ESP32 can be paired with several iPhones: refuse to
-                // save this phone's address for a board connected to another.
-                if let Some(peer) = status.peer().filter(|p| !p.eq_ignore_ascii_case(&addr)) {
-                    bail!("the bridge is connected to another iPhone ({peer}, this one is {addr}): connect it from this iPhone's Bluetooth Devices list");
+            const TAP: &str = "on this iPhone open Settings › Accessibility › Touch › AssistiveTouch › Devices › Bluetooth Devices and tap IU HID";
+            let status = link.status().await?;
+            // One ESP32 can be paired with several iPhones: never save this
+            // phone's address for a board connected to another.
+            if let Some(peer) = status.peer().filter(|p| !p.eq_ignore_ascii_case(&addr)) {
+                if !*take {
+                    bail!("the bridge is connected to another iPhone ({peer}, this one is {addr}): run again with --take to move it to this iPhone");
                 }
-                if let Some(host) = status.host {
-                    cfg.iphone_bluetooth = Some(addr);
-                    config::save(&instance, &cfg)?;
-                    println!("connected to {host}");
-                    return Ok(());
+                // It turns the other phone away for a while: a bonded
+                // iPhone reconnects within a second.
+                link.cmd(&format!("handoff {}", HANDOFF.as_secs()))
+                    .await
+                    .context(
+                        "the bridge cannot let go of the other iPhone (update its firmware)",
+                    )?;
+                println!("the bridge let go of {peer}; {TAP}");
+            } else if status.host.is_none() && link.cmd(&format!("connect {addr}")).await.is_err() {
+                // The ESP32 does not connect out: the phone connects to it.
+                println!("waiting for this iPhone: {TAP}");
+            }
+            let deadline = tokio::time::Instant::now() + HANDOFF;
+            while tokio::time::Instant::now() < deadline {
+                let status = link.status().await?;
+                match status.peer() {
+                    Some(peer) if !peer.eq_ignore_ascii_case(&addr) && !*take => bail!(
+                        "the bridge is connected to another iPhone ({peer}, this one is {addr}): run again with --take to move it to this iPhone"
+                    ),
+                    Some(peer) if !peer.eq_ignore_ascii_case(&addr) => {}
+                    _ if status.linked() => {
+                        cfg.iphone_bluetooth = Some(addr);
+                        config::save(&instance, &cfg)?;
+                        println!("connected to {}", status.host.as_deref().unwrap_or("usb"));
+                        return Ok(());
+                    }
+                    _ => {}
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            bail!("not connected after 15 s: pair first (`iphone-use hid pair`), and keep Bluetooth on");
+            bail!("this iPhone did not connect within {} s: pair it first (`iphone-use hid pair`, or {TAP}), and keep Bluetooth on", HANDOFF.as_secs());
         }
         Cmd::Move { dx, dy } => return link.move_by(*dx, *dy).await,
         Cmd::Scroll { amount } => return link.scroll(*amount).await,

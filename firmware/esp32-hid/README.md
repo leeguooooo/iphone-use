@@ -77,11 +77,19 @@ iphone-use hid calibrate --instance <name>
 ```
 
 `iphone-use hid status` shows the board's view:
-`registered=1 host=<peer> usb=0|1 ble=0|1 id=<phone> usbbus=off|connected|asleep|mounted`.
+`registered=1 host=<peer> usb=0|1 ble=0|1 id=<phone> links=<n> usbbus=off|connected|asleep|mounted`.
 `host` is the phone's private Bluetooth address, which changes per
 connection; `id` is its identity address, the same as the phone's Bluetooth
-address, which the daemon matches to tell paired iPhones apart. `reboot`
-restarts the board.
+address, which the daemon matches to tell paired iPhones apart. `links` is
+the number of Bluetooth connections. `reboot` restarts the board.
+
+The board serves one iPhone at a time and stops advertising while one is
+connected, and a paired iPhone reconnects within a second of a disconnect.
+To move it to another paired iPhone, `handoff [secs]` drops the connected
+phone and turns it away for that long (default 60 s); the other iPhone then
+connects from AssistiveTouch › Devices › Bluetooth Devices. `iphone-use hid
+connect --take` does this. If that iPhone says the connection failed, forget
+IU HID there and pair again.
 
 ## Pacing over BLE
 

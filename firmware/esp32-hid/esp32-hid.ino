@@ -104,7 +104,27 @@ String blePeerId() {
   return String(bleServer->getPeerInfo(0).getIdAddress().toString().c_str());
 }
 
+// `handoff`: the phone given up and until when it may not come back. A bonded
+// iPhone reconnects within a second of a disconnect, so the board turns it
+// away for a while to let another paired iPhone connect.
+String handedOff = "";
+unsigned long handedOffUntil = 0;
+
+bool turnedAway(NimBLEServer* server, NimBLEConnInfo& info) {
+  if (handedOff.length() == 0 || (long)(millis() - handedOffUntil) >= 0) return false;
+  if (String(info.getIdAddress().toString().c_str()) != handedOff) return false;
+  server->disconnect(info.getConnHandle());
+  return true;
+}
+
 class ServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer* server, NimBLEConnInfo& info) override {
+    if (!turnedAway(server, info)) return;
+    NimBLEDevice::startAdvertising();
+  }
+  // The identity of a bonded phone using a private address is known once
+  // the link is encrypted.
+  void onAuthenticationComplete(NimBLEConnInfo& info) override { turnedAway(bleServer, info); }
   void onDisconnect(NimBLEServer* server, NimBLEConnInfo& info, int reason) override {
     if (server->getConnectedCount() == 0) NimBLEDevice::startAdvertising();
   }
@@ -224,11 +244,21 @@ String handle(const String& line) {
   const String& c = a[0];
   if (c == "hello") return String("ok iphone-use-hid ") + VERSION + " esp32";
   if (c == "status")
-    return String("ok registered=1 host=") + hostName() + " usb=" + (usbReady() ? 1 : 0) + " ble=" + (bleConnected ? 1 : 0) + " id=" + blePeerId() +
+    return String("ok registered=1 host=") + hostName() + " usb=" + (usbReady() ? 1 : 0) + " ble=" + (bleConnected ? 1 : 0) + " id=" + blePeerId() + " links=" + (bleServer ? bleServer->getConnectedCount() : 0) +
            " usbbus=" + (!tud_connected() ? "off" : !tud_mounted() ? "connected" : tud_suspended() ? "asleep" : "mounted");
   if (c == "pair" || c == "connect")
     return usbReady() || bleConnected ? "ok" : "err pair from the iPhone: Settings > Accessibility > Touch > AssistiveTouch > Devices > Bluetooth Devices > IU HID (or plug the board into the iPhone)";
   if (c == "disconnect") return "err not supported";
+  if (c == "handoff") {
+    // handoff [SECS]: drop the connected iPhone and keep it away for SECS
+    // (default 60) so another paired iPhone can connect.
+    if (!bleConnected) return "err no iPhone is connected over Bluetooth";
+    String id = blePeerId();
+    handedOff = id;
+    handedOffUntil = millis() + 1000UL * (n > 1 ? constrain(a[1].toInt(), 5, 600) : 60);
+    for (auto handle : bleServer->getPeerDevices()) bleServer->disconnect(handle);
+    return String("ok ") + id;
+  }
   if (c == "ping") return "ok";
   if (c == "pace") return String("ok ") + PACE_VERSION;
   if (c == "home") {

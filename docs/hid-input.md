@@ -11,7 +11,7 @@ Two bridges speak the same protocol:
 | Bridge | Reaches the iPhone over | The Mac reaches it over | Status |
 |---|---|---|---|
 | Android phone (Android 9+) with `apps/android-hid` | Bluetooth (HID device profile) | adb (USB or Wi-Fi debugging) | verified on an iPhone 13, iOS 27 |
-| ESP32-S3 with `firmware/esp32-hid` | USB when plugged into the iPhone, else Bluetooth LE | its serial port, or Wi-Fi with a token | Bluetooth LE verified on an iPhone 14, iOS 27.2; USB needs a USB-C iPhone or the camera adapter |
+| ESP32-S3 with `firmware/esp32-hid` | USB when plugged into the iPhone, else Bluetooth LE | its serial port, or Wi-Fi with a token | Bluetooth LE verified on an iPhone 14 (iOS 27.2) and an iPhone 13 (iOS 27); USB needs a USB-C iPhone or the camera adapter |
 
 An Android emulator cannot be a bridge (its Bluetooth is simulated), and a Mac
 cannot either: macOS does not let an app present itself as a Bluetooth
@@ -37,7 +37,8 @@ for what the runner cannot do, so the phone needs no setting changed:
 `esp32-serial`, `esp32-wifi`, or null). One ESP32 can be paired with several
 iPhones, so before each press the daemon checks that the board is connected
 to this phone's Bluetooth address (saved by `hid connect`), and refuses with
-`hardware_bridge_not_linked` otherwise. Pointer gestures (`hid tap`, `drag`)
+`hardware_bridge_not_linked` otherwise. `hid connect --take` moves the board
+from the iPhone it is connected to over to this one. Pointer gestures (`hid tap`, `drag`)
 still need AssistiveTouch.
 
 ## Android bridge
@@ -162,7 +163,7 @@ but `hello` only after `auth <token>`.
 |---|---|
 | `hello` | `ok iphone-use-hid <version> <android\|esp32>[ auth]` (`auth`: send the token first) |
 | `auth <token>` | network bridges only |
-| `status` | `ok registered=0\|1 host=<bluetooth address\|usb\|->` …; the ESP32 adds `usb=0\|1 ble=0\|1 id=<phone identity address\|-> usbbus=off\|connected\|asleep\|mounted` |
+| `status` | `ok registered=0\|1 host=<bluetooth address\|usb\|->` …; the ESP32 adds `usb=0\|1 ble=0\|1 id=<phone identity address\|-> links=<n> usbbus=off\|connected\|asleep\|mounted` |
 | `ping`, `pace` | liveness; pacing version (3) |
 | `home` | push the pointer into the top-left corner |
 | `move <dx> <dy> [speed [interval-ms]]` | relative move, every report one vector of at most `speed` units |
@@ -172,5 +173,6 @@ but `hello` only after `auth <token>`.
 | `homescreen` | the consumer-control Home key |
 | `consumer <usage> [hold-ms]` | any consumer-control usage (`0x223` Home); hold `-1` keeps it down until `consumer 0` |
 | `reboot` | ESP32: restart the board (after the reply) |
+| `handoff [secs]` | ESP32: drop the connected iPhone and turn it away for `secs` (default 60) so another paired iPhone can connect; replies with the dropped phone's identity address |
 | `pair <addr>`, `connect <addr>`, `disconnect` | Android: Bluetooth pairing and connection to the iPhone |
 | `interval <ms>` | Android: report interval for this session |
