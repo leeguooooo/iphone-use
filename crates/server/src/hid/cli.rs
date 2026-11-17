@@ -439,7 +439,7 @@ async fn run(args: Args) -> Result<()> {
                     .context(
                         "the bridge cannot let go of the other iPhone (update its firmware)",
                     )?;
-                println!("the bridge let go of {peer}; {TAP}");
+                println!("the bridge let go of {peer}; a paired iPhone connects by itself within seconds (if not, {TAP})");
             } else if status.host.is_none() && link.cmd(&format!("connect {addr}")).await.is_err() {
                 // The ESP32 does not connect out: the phone connects to it.
                 println!("waiting for this iPhone: {TAP}");

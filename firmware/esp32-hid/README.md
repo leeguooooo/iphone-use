@@ -77,7 +77,7 @@ iphone-use hid calibrate --instance <name>
 ```
 
 `iphone-use hid status` shows the board's view:
-`registered=1 host=<peer> usb=0|1 ble=0|1 id=<phone> links=<n> usbbus=off|connected|asleep|mounted`.
+`registered=1 host=<peer> usb=0|1 ble=0|1 id=<phone> links=<n> bonds=<ids> overflows=<n> usbbus=off|connected|asleep|mounted`.
 `host` is the phone's private Bluetooth address, which changes per
 connection; `id` is its identity address, the same as the phone's Bluetooth
 address, which the daemon matches to tell paired iPhones apart. `links` is
@@ -87,9 +87,16 @@ The board serves one iPhone at a time and stops advertising while one is
 connected, and a paired iPhone reconnects within a second of a disconnect.
 To move it to another paired iPhone, `handoff [secs]` drops the connected
 phone and turns it away for that long (default 60 s); the other iPhone then
-connects from AssistiveTouch › Devices › Bluetooth Devices. `iphone-use hid
-connect --take` does this. If that iPhone says the connection failed, forget
-IU HID there and pair again.
+reconnects by itself within a few seconds (or tap IU HID in AssistiveTouch ›
+Devices › Bluetooth Devices). `iphone-use hid connect --take` does this.
+
+`status` also lists the bonded phones (`bonds=`). The stack keeps each bonded
+phone's notification subscriptions in a table of 8; one iPhone fills about
+five, and on overflow the stack's default unpaired the other phone, so each
+new pairing wiped the last one (that phone then said "Connection
+Unsuccessful" and had to be forgotten and paired again). The firmware drops
+the other phones' subscriptions instead and keeps their keys; a phone
+subscribes again when it connects. `overflows=` counts these.
 
 ## Pacing over BLE
 

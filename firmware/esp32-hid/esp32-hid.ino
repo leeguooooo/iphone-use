@@ -31,6 +31,7 @@
 #include "tusb.h"
 #include <NimBLEDevice.h>
 #include <NimBLEHIDDevice.h>
+#include "nimble/nimble/host/include/host/ble_hs.h"  // ble_store_util_*
 
 static const char* VERSION = "1";
 static const uint16_t PORT = 7777;
@@ -117,6 +118,46 @@ bool turnedAway(NimBLEServer* server, NimBLEConnInfo& info) {
   return true;
 }
 
+// Bonded phones' identity addresses, comma-separated. The stack keeps only a
+// few (CONFIG_BT_NIMBLE_MAX_BONDS) and drops the oldest for a new one.
+String bleBonds() {
+  String out = "";
+  for (int i = 0; i < NimBLEDevice::getNumBonds(); i++) {
+    if (i) out += ",";
+    out += NimBLEDevice::getBondedAddress(i).toString().c_str();
+  }
+  return out.length() ? out : "-";
+}
+
+// The stack stores, per bonded phone, its keys and its notification
+// subscriptions (CCCDs), at most 8 subscriptions in all. One iPhone takes
+// about five, so a second phone overflows the table, and the stack's default
+// answer is to unpair the other phone: each new pairing wiped the last one.
+// Drop the other phones' subscriptions instead and keep their keys; a phone
+// subscribes again when it connects.
+int storeOverflows = 0;
+
+class DeviceCallbacks : public NimBLEDeviceCallbacks {
+  int onStoreStatus(struct ble_store_status_event* event, void* arg) override {
+    if (event->event_code != BLE_STORE_EVENT_OVERFLOW) return 0;
+    storeOverflows++;
+    if (event->overflow.obj_type != BLE_STORE_OBJ_TYPE_CCCD)
+      return NimBLEDeviceCallbacks::onStoreStatus(event, arg);
+    const ble_addr_t& keep = event->overflow.value->cccd.peer_addr;
+    ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
+    int count = 0;
+    if (ble_store_util_bonded_peers(peers, &count, MYNEWT_VAL(BLE_STORE_MAX_BONDS)) != 0) return 1;
+    bool freed = false;
+    for (int i = 0; i < count; i++) {
+      if (ble_addr_cmp(&peers[i], &keep) == 0) continue;
+      union ble_store_key key = {};
+      key.cccd.peer_addr = peers[i];
+      freed |= ble_store_util_delete_all(BLE_STORE_OBJ_TYPE_CCCD, &key) == 0;
+    }
+    return freed ? 0 : NimBLEDeviceCallbacks::onStoreStatus(event, arg);
+  }
+};
+
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* server, NimBLEConnInfo& info) override {
     if (!turnedAway(server, info)) return;
@@ -132,6 +173,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 
 void setupBle() {
   NimBLEDevice::init("IU HID");
+  NimBLEDevice::setDeviceCallbacks(new DeviceCallbacks());
   NimBLEDevice::setSecurityAuth(true, false, true);  // bond, no MITM (no display), secure connections
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
   bleServer = NimBLEDevice::createServer();
@@ -244,7 +286,7 @@ String handle(const String& line) {
   const String& c = a[0];
   if (c == "hello") return String("ok iphone-use-hid ") + VERSION + " esp32";
   if (c == "status")
-    return String("ok registered=1 host=") + hostName() + " usb=" + (usbReady() ? 1 : 0) + " ble=" + (bleConnected ? 1 : 0) + " id=" + blePeerId() + " links=" + (bleServer ? bleServer->getConnectedCount() : 0) +
+    return String("ok registered=1 host=") + hostName() + " usb=" + (usbReady() ? 1 : 0) + " ble=" + (bleConnected ? 1 : 0) + " id=" + blePeerId() + " links=" + (bleServer ? bleServer->getConnectedCount() : 0) + " bonds=" + bleBonds() + " overflows=" + storeOverflows +
            " usbbus=" + (!tud_connected() ? "off" : !tud_mounted() ? "connected" : tud_suspended() ? "asleep" : "mounted");
   if (c == "pair" || c == "connect")
     return usbReady() || bleConnected ? "ok" : "err pair from the iPhone: Settings > Accessibility > Touch > AssistiveTouch > Devices > Bluetooth Devices > IU HID (or plug the board into the iPhone)";

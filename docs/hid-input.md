@@ -163,7 +163,7 @@ but `hello` only after `auth <token>`.
 |---|---|
 | `hello` | `ok iphone-use-hid <version> <android\|esp32>[ auth]` (`auth`: send the token first) |
 | `auth <token>` | network bridges only |
-| `status` | `ok registered=0\|1 host=<bluetooth address\|usb\|->` …; the ESP32 adds `usb=0\|1 ble=0\|1 id=<phone identity address\|-> links=<n> usbbus=off\|connected\|asleep\|mounted` |
+| `status` | `ok registered=0\|1 host=<bluetooth address\|usb\|->` …; the ESP32 adds `usb=0\|1 ble=0\|1 id=<phone identity address\|-> links=<n> bonds=<identity addresses> overflows=<n> usbbus=off\|connected\|asleep\|mounted` |
 | `ping`, `pace` | liveness; pacing version (3) |
 | `home` | push the pointer into the top-left corner |
 | `move <dx> <dy> [speed [interval-ms]]` | relative move, every report one vector of at most `speed` units |
@@ -173,6 +173,6 @@ but `hello` only after `auth <token>`.
 | `homescreen` | the consumer-control Home key |
 | `consumer <usage> [hold-ms]` | any consumer-control usage (`0x223` Home); hold `-1` keeps it down until `consumer 0` |
 | `reboot` | ESP32: restart the board (after the reply) |
-| `handoff [secs]` | ESP32: drop the connected iPhone and turn it away for `secs` (default 60) so another paired iPhone can connect; replies with the dropped phone's identity address |
+| `handoff [secs]` | ESP32: drop the connected iPhone and turn it away for `secs` (default 60) so another paired iPhone can connect (it does within seconds); replies with the dropped phone's identity address |
 | `pair <addr>`, `connect <addr>`, `disconnect` | Android: Bluetooth pairing and connection to the iPhone |
 | `interval <ms>` | Android: report interval for this session |
