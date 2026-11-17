@@ -10745,7 +10745,16 @@ async fn hardware_home_fallback(
 ) -> Option<RunnerControlOutcome> {
     let instance = &crate::instance::current().name;
     crate::hid::backend::configured(instance)?;
-    match crate::hid::backend::press(instance, crate::hid::backend::Press::Home).await {
+    let pressed = crate::hid::backend::press(instance, crate::hid::backend::Press::Home).await;
+    home_fallback_outcome(error, pressed, detail)
+}
+
+fn home_fallback_outcome(
+    error: &anyhow::Error,
+    pressed: Result<(), crate::hid::backend::Refusal>,
+    detail: &mut Option<serde_json::Value>,
+) -> Option<RunnerControlOutcome> {
+    match pressed {
         Ok(()) => {
             tracing::warn!("runner home failed ({error:#}); pressed Home through the hardware bridge");
             *detail = Some(serde_json::json!({"via": "hardware", "runner_error": format!("{error:#}")}));
@@ -10755,6 +10764,31 @@ async fn hardware_home_fallback(
             tracing::warn!("runner home failed ({error:#}); hardware bridge did not press either: {refusal}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod hardware_home_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn a_bridge_press_stands_in_for_the_runner_and_says_so() {
+        let runner = anyhow::anyhow!("pressButton home: 500");
+        let mut detail = None;
+        let outcome = home_fallback_outcome(&runner, Ok(()), &mut detail);
+        assert!(matches!(outcome, Some(RunnerControlOutcome::Applied)));
+        let detail = detail.expect("detail");
+        assert_eq!(detail["via"], "hardware");
+        assert!(detail["runner_error"].as_str().unwrap().contains("pressButton home"));
+    }
+
+    #[test]
+    fn a_refused_bridge_leaves_the_runner_error_standing() {
+        let runner = anyhow::anyhow!("pressButton home: 500");
+        let mut detail = None;
+        let refused = Err(crate::hid::backend::Refusal::NotLinked("another iPhone".into()));
+        assert!(home_fallback_outcome(&runner, refused, &mut detail).is_none());
+        assert!(detail.is_none());
     }
 }
 

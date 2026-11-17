@@ -186,6 +186,102 @@ mod tests {
         assert!(check_target(&s, Some("aa:bb:cc:dd:ee:ff")).is_err());
     }
 
+    /// A bridge on TCP that answers like the ESP32 firmware and records each
+    /// line it got with when it got it. `drop_after` closes the connection
+    /// after that many `homescreen` lines, as a board unplugged mid-press.
+    async fn fake_bridge(
+        status: &'static str,
+        drop_after: Option<usize>,
+    ) -> (
+        HidConfig,
+        tokio::task::JoinHandle<Vec<(String, std::time::Instant)>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let mut got = Vec::new();
+            let mut homes = 0;
+            while let Ok(Some(line)) = lines.next_line().await {
+                got.push((line.clone(), std::time::Instant::now()));
+                if line == "homescreen" {
+                    homes += 1;
+                    if drop_after == Some(homes) {
+                        break;
+                    }
+                }
+                let reply = match line.as_str() {
+                    "hello" => "ok iphone-use-hid 3 esp32".to_string(),
+                    "status" => format!("ok {status}"),
+                    _ => "ok".to_string(),
+                };
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            got
+        });
+        let cfg = HidConfig {
+            bridge: config::Bridge::Tcp { addr, token: None },
+            iphone_bluetooth: Some("64:6d:2f:cc:be:e4".into()),
+            calibration: None,
+        };
+        (cfg, task)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    const LINKED: &str = "registered=1 host=52:ce:00:11:22:33 usb=0 ble=1 id=64:6D:2F:CC:BE:E4";
+
+    #[test]
+    fn the_app_switcher_is_two_home_presses_close_together() {
+        runtime().block_on(async {
+            let (cfg, bridge) = fake_bridge(LINKED, None).await;
+            press_with(&cfg, Press::AppSwitcher).await.unwrap();
+            let got = bridge.await.unwrap();
+            let homes: Vec<_> = got.iter().filter(|(l, _)| l == "homescreen").collect();
+            assert_eq!(homes.len(), 2, "{got:?}");
+            let gap = homes[1].1 - homes[0].1;
+            // Close enough to open the App Switcher (150 ms works, 1 s does not).
+            assert!(
+                gap >= DOUBLE_HOME_GAP && gap < Duration::from_millis(400),
+                "{gap:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn nothing_is_pressed_on_a_board_linked_to_another_phone() {
+        runtime().block_on(async {
+            let other = "registered=1 host=52:ce:00:11:22:33 usb=0 ble=1 id=aa:bb:cc:dd:ee:ff";
+            let (cfg, bridge) = fake_bridge(other, None).await;
+            let refusal = press_with(&cfg, Press::Home).await.unwrap_err();
+            assert!(matches!(refusal, Refusal::NotLinked(_)), "{refusal}");
+            let got = bridge.await.unwrap();
+            assert!(got.iter().all(|(l, _)| l != "homescreen"), "{got:?}");
+        });
+    }
+
+    #[test]
+    fn a_board_lost_between_the_presses_is_a_send_failure() {
+        runtime().block_on(async {
+            let (cfg, bridge) = fake_bridge(LINKED, Some(1)).await;
+            let refusal = press_with(&cfg, Press::AppSwitcher).await.unwrap_err();
+            // The first Home may have happened: not "nothing was sent".
+            assert!(matches!(refusal, Refusal::SendFailed(_)), "{refusal}");
+            bridge.await.unwrap();
+        });
+    }
+
     #[test]
     fn old_firmware_without_an_identity_is_refused() {
         let s = status("registered=1 host=7a:1c:f3:ae:4a:0c usb=0 ble=1 usbbus=off");

@@ -169,7 +169,7 @@
       </div>
       <ul>
         <li>它过不了锁屏密码和 Face ID，需要有人解锁手机。</li>
-        <li>App 切换器和控制中心是 runner 够不到的系统手势。系统弹窗要用专门的动作应答，点按无效。</li>
+        <li>App 切换器和控制中心是 runner 够不到的系统手势。接了硬件桥（ESP32 板子或一台安卓手机当键盘）的手机可以打开 App 切换器，不用开辅助触控；控制中心仍然打不开。系统弹窗要用专门的动作应答，点按无效。</li>
         <li><code>force_press</code> 需要 3D Touch；从 XR / 11 起的 iPhone 上会在碰屏幕之前被拒绝，改用长按（<code>menu</code>）。</li>
         <li>结果不确定的操作会标成 <code>retry_safe:false</code>：agent 要先重新读屏，再决定下一步。</li>
       </ul>
