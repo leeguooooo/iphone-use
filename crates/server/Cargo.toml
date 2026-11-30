@@ -81,6 +81,9 @@ ab_glyph = "0.2"
 plist = "1.7"
 unicode-segmentation = "1.13.3"
 
+# Local public/private suffix boundaries for browser credential matching.
+psl = "2.1.267"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 browser-session = { path = "../browser-session", features = ["desktop"] }
 objc2-core-foundation = "0.3.2"

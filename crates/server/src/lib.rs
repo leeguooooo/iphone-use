@@ -72,3 +72,5 @@ pub mod observation;
 pub mod image_assertion;
 
 mod login_code;
+
+mod login_web;

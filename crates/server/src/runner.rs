@@ -2573,6 +2573,19 @@ impl RunnerClient {
         Ok(self.rows_from_tree(&tree,true))
     }
 
+    /// Browser credential evidence preserves native ancestry: an explicit
+    /// depth disables frontier re-rooting and visibility is read natively.
+    pub async fn browser_snapshot(&mut self)->Result<ElementSnapshot> {
+        let response=self.http.get(format!("{}/source?format=json&max_depth=64&max_nodes=20000&extension_calls=0",self.base))
+            .send_signed(&self.auth).await?;
+        let coverage=SnapshotCoverage::from_headers(response.headers());
+        let mut tree=ensure_runner_success(response,"GET browser source").await?;
+        anyhow::ensure!(tree.is_object(),"browser source did not return a native tree");
+        tree["_ipu_tree_coverage"]=coverage.as_str().into();
+        self.lite_source=false;
+        Ok(ElementSnapshot {rows:self.rows_from_tree(&tree,false),coverage})
+    }
+
     /// Flatten a tree read and remember it (window size, last tree).
     fn rows_from_tree(&mut self, tree: &serde_json::Value, lite: bool) -> Vec<ElementRow> {
         let mut rows = Vec::new();
@@ -3462,6 +3475,12 @@ fn unsupported_element_read(operation: &str, capability: &str) -> anyhow::Error 
 #[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
 #[serde(into = "ElementRowJson")]
 pub struct ElementRow {
+    /// Internal provenance: inherited through omitted native WebView containers.
+    /// Browser-origin selection must never treat page controls as browser chrome.
+    pub web_content: bool,
+    /// Internal native bar ancestry; omitted bars still establish chrome context.
+    pub browser_chrome: bool,
+
     /// Internal AX modal ancestry from this tree only. Node ordinals identify
     /// Menu/MenuItem/Alert/Sheet/Popover layers even when their unlabeled
     /// containers are omitted from the wire. Never serialized or action refs.
@@ -3805,7 +3824,7 @@ fn flatten_tree_with(
     options: FlattenOptions,
 ) {
     let mut ordinal = 0;
-    flatten_node(node, depth, out, options, None, &[], &mut ordinal);
+    flatten_node(node, depth, out, options, None, &[], &mut ordinal, false, false);
 }
 
 /// One node of [`flatten_tree_with`]. `overlay` is the system overlay an
@@ -3820,6 +3839,8 @@ fn flatten_node(
     overlay: Option<&'static str>,
     modal_path: &[(usize, &'static str)],
     ordinal: &mut usize,
+    web_content: bool,
+    browser_chrome: bool,
 ) {
     let node_ordinal = *ordinal;
     *ordinal += 1;
@@ -3836,6 +3857,8 @@ fn flatten_node(
         .unwrap_or("")
         .trim_start_matches("XCUIElementType")
         .to_string();
+    let web_content=web_content||kind=="WebView";
+    let browser_chrome=browser_chrome||matches!(kind.as_str(),"NavigationBar"|"Toolbar");
     let modal_kind = match kind.as_str() {
         "Menu" => Some("Menu"), "MenuItem" => Some("MenuItem"),
         "Alert" => Some("Alert"), "Sheet" => Some("Sheet"), "Popover" => Some("Popover"), _ => None,
@@ -3922,6 +3945,8 @@ fn flatten_node(
         let value_truncated = (kind != "SecureTextField").then(||runner_bool(node,"value_truncated").filter(|flag|*flag)).flatten();
         out.push(ElementRow {
             modal_path: Some(layers.clone()),
+            web_content,
+            browser_chrome,
             kind,
             label,
             identifier: accessibility_identifier(node),
@@ -3945,7 +3970,7 @@ fn flatten_node(
     }
     if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
         for c in children {
-            flatten_node(c, depth + 1, out, options, overlay, &layers, ordinal);
+            flatten_node(c, depth + 1, out, options, overlay, &layers, ordinal, web_content, browser_chrome);
         }
     }
 }
@@ -4319,6 +4344,24 @@ fn only_springboard_or_spotlight(bundles: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_provenance_survives_omitted_containers_and_stays_internal() {
+        let control=serde_json::json!({"type":"XCUIElementTypeButton","label":"URL","value":"example.com",
+            "rect":{"x":20,"y":40,"width":350,"height":44}});
+        let tree=serde_json::json!({"type":"XCUIElementTypeApplication","label":"Safari",
+            "rect":{"x":0,"y":0,"width":390,"height":844},"children":[
+            {"type":"XCUIElementTypeWebView","children":[{"type":"XCUIElementTypeToolbar","children":[control.clone()]}]},
+            {"type":"XCUIElementTypeToolbar","children":[control]}]});
+        let mut rows=Vec::new();flatten_tree(&tree,0,&mut rows);
+        let controls:Vec<_>=rows.iter().filter(|row|row.label=="URL").collect();
+        assert_eq!(controls.len(),2);
+        assert!(controls[0].web_content&&controls[0].browser_chrome);
+        assert!(!controls[1].web_content&&controls[1].browser_chrome);
+        assert_eq!(crate::login_web::location(&rows).unwrap().host(),"example.com");
+        let wire=serde_json::to_string(&rows).unwrap();
+        assert!(!wire.contains("web_content")&&!wire.contains("browser_chrome"));
+    }
+
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
