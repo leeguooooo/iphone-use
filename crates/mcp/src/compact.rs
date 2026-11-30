@@ -733,6 +733,34 @@ pub fn flow_run(summary: &Value) -> Option<String> {
 /// observation and timing left to the structured copy), and the screen the
 /// batch ended on when the daemon observed one. `None` when the body is not a
 /// failed batch, so the caller keeps the raw JSON.
+/// Bounded state-check evidence remains visible when structured output is off
+/// or slim; never print values, labels or identifiers from this diagnostic.
+pub fn target_state_diagnostics(json: &Value) -> Option<String> {
+    let diagnostic = json.get("target_diagnostics")?;
+    let candidates = diagnostic.get("candidates")?.as_array()?;
+    let mut lines = vec!["target check (current tree indexes; read fresh elements before acting):".to_string()];
+    for candidate in candidates.iter().take(12) {
+        let Some(index) = candidate.get("index").and_then(Value::as_u64) else { continue; };
+        let kind: String = candidate.get("kind").and_then(Value::as_str).unwrap_or("").chars().take(40).collect();
+        let rect = candidate.get("rect").and_then(Value::as_array).filter(|rect| rect.len()==4)
+            .and_then(|rect| rect.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
+            .filter(|rect| rect.iter().all(|number| number.is_finite()));
+        let bounds = rect.map(|rect| format!(" rect=[{:.1},{:.1},{:.1},{:.1}]",rect[0],rect[1],rect[2],rect[3])).unwrap_or_default();
+        let checks = candidate.get("unproven").and_then(Value::as_array).map(|checks| checks.iter().take(4).filter_map(|check| {
+            let field=check.get("field").and_then(Value::as_str)?;
+            if !matches!(field,"value"|"focused"|"enabled"|"visible") {return None;}
+            let expected=check.get("expected").and_then(Value::as_bool).map(|value|value.to_string()).unwrap_or_else(||"requested".into());
+            let reason: String=check.get("reason").and_then(Value::as_str).unwrap_or("unavailable").chars().take(40).collect();
+            Some(format!("{field}={expected}: {reason}"))
+        }).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+        lines.push(format!("  #{index} [{kind}]{bounds} {}",if checks.is_empty() {"matches"} else {&checks}));
+    }
+    if let Some(omitted) = diagnostic.get("omitted").and_then(Value::as_u64).filter(|n|*n>0) {
+        lines.push(format!("  {omitted} more candidates omitted"));
+    }
+    Some(lines.join("\n"))
+}
+
 pub fn failed_batch(json: &Value) -> Option<String> {
     if json.get("ok") != Some(&Value::Bool(false)) {
         return None;
@@ -777,6 +805,8 @@ pub fn failed_batch(json: &Value) -> Option<String> {
             .collect::<Vec<_>>();
         if !facts.is_empty() { out.push(format!("app lifecycle: {}", facts.join(" · "))); }
     }
+
+    if let Some(diagnostics) = target_state_diagnostics(json) { out.push(diagnostics); }
 
     // A long text that stopped part-way: how far it got is the whole point.
     // `remaining_text` itself stays in the structured content.

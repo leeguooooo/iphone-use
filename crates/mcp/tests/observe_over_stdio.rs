@@ -812,3 +812,28 @@ fn snapshot_value_reference_is_forwarded_without_control_in_every_output_mode() 
         assert_eq!(payload,serde_json::json!({"element":17,"snapshot":"original-token","max_utf16":128}));
     }
 }
+
+#[test]
+fn target_state_predicates_and_last_candidate_survive_all_output_modes() {
+    for batch in [false,true] {
+        for mode in ["full","slim","off"] {
+            let diagnostics=serde_json::json!({"candidate_count":12,"omitted":0,"action_refs":false,
+                "candidates":(0..12).map(|index|serde_json::json!({"index":index*2,"kind":"Button","rect":[20,index,80,40],
+                    "unproven":[{"field":"value","predicate":"equals_requested","reason":"value_truncated"},
+                        {"field":"focused","expected":true,"predicate":"equals","reason":"state_unavailable"}]})).collect::<Vec<_>>()});
+            let mut body=serde_json::json!({"ok":false,"error":"target_state_unproven","outcome":"not_sent","retry_safe":true,"target_diagnostics":diagnostics});
+            if batch {body["steps"]=serde_json::json!([]);body["failed_step"]=0.into();body["applied_actions"]=0.into();body["requested_steps"]=1.into();}
+            let daemon=ScriptedDaemon::start("409 Conflict",body.to_string().into_bytes());
+            let mut child=McpChild::start_with(&daemon.url,mode);
+            let (tool,params)=if batch {("phone_run_steps",serde_json::json!({"steps":[{"kind":"tap_locator","locator":{"label":"Done","value":"PRIVATE_REQUESTED"}}]}))}
+                else {("phone_tap",serde_json::json!({"x":0.5,"y":0.5}))};
+            let reply=child.call_tool(2,tool,params);
+            let text=reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert_eq!(reply["result"]["isError"],true,"{reply}");
+            assert!(text.contains("#22 [Button] rect=[20.0,11.0,80.0,40.0]"),"{reply}");
+            assert!(text.contains("value=requested: value_truncated")&&text.contains("focused=true: state_unavailable"),"{reply}");
+            assert!(!reply.to_string().contains("PRIVATE_REQUESTED"));
+            assert_eq!(daemon.requests.lock().unwrap().len(),1);
+        }
+    }
+}

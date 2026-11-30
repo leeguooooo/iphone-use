@@ -938,6 +938,20 @@ where they stopped.
 
 ## Gestures and controls
 
+A locator refused with `target_state_unproven` includes `target_diagnostics`:
+at most 12 candidate rows, their current full-tree `index` and point `rect`,
+and each unavailable predicate (`value`, `focused`, `enabled`, `visible`).
+Boolean predicates include the requested state. Value predicates say
+`equals_requested` with `value_truncated`, `value_unavailable` or `secure_value`;
+neither requested nor observed value contents are echoed. `candidate_count`
+and `omitted` report the full candidate count and any diagnostic limit.
+Known mismatches are excluded; proven matches remain alongside uncertain
+candidates because uniqueness is unproven. These indexes are diagnostics,
+not action references: get a fresh `phone_elements` snapshot before an indexed
+action. No additional tree read or input is sent to build this diagnostic.
+Ownership/privacy changes withhold it, retaining earlier batch action receipts.
+Compact MCP summaries retain the predicates and positions in every output mode.
+
 - **Optional checkout coordinate guard**: start the daemon with
   `IPHONE_USE_CHECKOUT_TAP_GUARD=1` (default off; exposed in `guard`). Before
   each raw `tap` in `/agent/input` or `/agent/actions`, a fresh tree checks
