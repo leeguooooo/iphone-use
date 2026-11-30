@@ -728,8 +728,12 @@ is no longer cached). The action result and the observation are separate facts:
   most 3000, and every wait and pause in one batch together at most 60000 ms.
   A longer wait is several batches.
 - Password fields (`SecureTextField`) refuse free typing with
-  `secure_field_use_set_value`. Send `set_value` with the field's element and
-  snapshot. When a web view ignores the direct write and the field stays empty,
+  `secure_field_use_set_value`. In MCP, use `phone_login` for an existing-account
+  login from the user's vault. For signup, change-password or other non-login
+  password entry, call `phone_hold` with `secs=120, private=true`, let the user enter it,
+  and resume after the private hold ends. `set_value` is HTTP-only, not a
+  `phone_run_steps` kind or an MCP tool. HTTP clients can send `POST /agent/input`
+  with `type: "set_value"`, the field's element and snapshot. When a web view ignores the direct write and the field stays empty,
   `set_value` taps the field and types the value in itself; a field still empty
   after that answers `409 value_not_applied`. A password's text never reads back
   (a web field shows eight dots for any length), so `ok:true` means "not empty":
