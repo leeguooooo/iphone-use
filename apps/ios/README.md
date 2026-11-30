@@ -1,5 +1,20 @@
 # Phone Use Remote — iOS remote
 
+## App Store phone-to-phone limits
+
+Installing only the App Store app on two iPhones does not enable direct pairing
+and control across other apps. The current pairing screen connects to an
+already-provisioned iphone-use control service. The single-app developer setup
+below still needs a computer for initial preparation; it is not proof of a
+pure App Store deployment.
+
+Public screen-sharing APIs can support a separate viewing feature (ScreenCaptureKit
+on iOS 27+, ReplayKit broadcast extensions on earlier supported systems). This
+repository has not implemented or accepted that phone-to-phone viewing path.
+No public cross-app input route was established in the current API review.
+See [the capability review](../../docs/research/2026-11-app-store-phone-to-phone.md)
+for official sources, constraints and the remaining two-phone acceptance work.
+
 ## Single-app integration (device acceptance in progress)
 
 The formal product installs one `com.leeguoo.iphone-use.remote` application. Its
