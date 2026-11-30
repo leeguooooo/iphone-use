@@ -608,7 +608,16 @@ Chinese keyboard cannot swallow it). Every step is an ordinary daemon action
 with your owner lease, so the daemon's trail — and `phone_flow_draft` — works
 on a Jev run too.
 
-Keys: `TYPESAFE_API_KEY` or `~/.config/typesafe/key`; for typing
+Keys: `TYPESAFE_API_KEY` or `~/.config/typesafe/key`. `TYPESAFE_MODEL` defaults
+to `jev-latest`. Set `TYPESAFE_BASE_URL` to use a Jev-compatible gateway or
+reverse proxy; the default is `https://api.typesafe.ai/v1`. Supply the full
+versioned base (for example `https://gateway.example/team/v1`); the client
+appends `/systemone` without guessing or adding `/v1`. Surrounding whitespace
+and trailing slashes are removed; an unset or empty value uses the default.
+Use the selected gateway's key and model name. Set these variables in the CLI
+or MCP server process environment. `jev --help` and `jev run --help` list them.
+
+For typing,
 `TEXT_MODEL_API_KEY` or `~/.config/openrouter/key` (`TEXT_MODEL`, default
 `inception/mercury-2.5`; `TEXT_MODEL_BASE_URL`). The report has `status`
 (`done`, `blocked`, `max_steps`, `error`), `history` and a timing split

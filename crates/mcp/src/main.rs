@@ -22,6 +22,8 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use iphone_use_mcp::{client, compat, contrib, flow, http, jev, registry, schedule, server, suite};
 
+const JEV_MODEL_ENV: &str = "Model environment:\n  TYPESAFE_API_KEY     Jev provider/gateway key (or ~/.config/typesafe/key)\n  TYPESAFE_BASE_URL    Versioned Jev-compatible base, default https://api.typesafe.ai/v1\n                      Include /v1 or your gateway prefix; /systemone is appended.\n                      Whitespace/trailing slashes are trimmed; empty uses the default.\n  TYPESAFE_MODEL       Jev model name, default jev-latest\n  TEXT_MODEL_API_KEY   Separate text-generation key (or ~/.config/openrouter/key)\n  TEXT_MODEL_BASE_URL  Separate text-generation base\n  TEXT_MODEL           Text-generation model name";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "iphone-use-mcp",
@@ -94,6 +96,7 @@ enum Command {
     /// Fast phone agent: TypeSafe's Jev picks each step from the screen's
     /// element table (needs TYPESAFE_API_KEY or ~/.config/typesafe/key; text
     /// fields also TEXT_MODEL_API_KEY or ~/.config/openrouter/key).
+    #[command(after_help = JEV_MODEL_ENV)]
     Jev {
         #[command(subcommand)]
         command: JevCommand,
@@ -152,6 +155,7 @@ enum ScheduleCommand {
 #[derive(Debug, Subcommand)]
 enum JevCommand {
     /// Pursue one goal on the phone until DONE, BLOCKED or --max-steps.
+    #[command(after_help = JEV_MODEL_ENV)]
     Run {
         /// What to achieve, in plain language.
         #[arg(long)]
