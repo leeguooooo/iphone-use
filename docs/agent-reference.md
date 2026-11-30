@@ -744,6 +744,19 @@ is no longer cached). The action result and the observation are separate facts:
   iPhone 17 Pro Max, iOS 27.2, so `{label:"."}` found nothing), and the keyboard
   is blank in screenshots while a password field has focus. If a key must be
   tapped, tap its element by index from a fresh snapshot.
+- Bound plain-field typing re-reads the original field up to four times,
+  separated by 100 ms, after sending keys exactly once. A complete value equal
+  to or ending with the requested text verifies the field, including replacing
+  selected text without length growth. Focus may advance after typing, but
+  readback must still resolve the same bound field in the same foreground app.
+  Wrong or unavailable values remain an unknown outcome; no text is replayed.
+  Length growth alone does not verify autocorrected or otherwise changed text.
+  An updated Runner reports `verification.status: "verified"` and
+  `verification.verified: true` when every chunk matched; multi-chunk input also
+  checks the whole requested suffix on the original field after the final
+  chunk. An older Runner's
+  acknowledgement is explicitly `unverified`; rebuild the Runner for readback
+  proof. Verification covers the field value, not form submission or saving.
 - Typing waits for an arriving on-screen keyboard to settle before the first key
   (keys sent while it slides in can reach the field and insert nothing). One that
   never settles within 2.5 s answers `keyboard_not_ready` with nothing sent: send

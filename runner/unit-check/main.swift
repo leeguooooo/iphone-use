@@ -1194,7 +1194,10 @@ do {
 do {
   check(TypedTextCheck.landed(typed: "hello", before: "", after: "hello"), "all typed text landed")
   check(TypedTextCheck.landed(typed: " world", before: "hello", after: "hello world"), "appended to existing text")
-  check(TypedTextCheck.landed(typed: "teh ", before: "", after: "the "), "autocorrect keeps the length")
+  check(!TypedTextCheck.landed(typed: "teh ", before: "", after: "the "), "length alone does not verify autocorrected content")
+  check(TypedTextCheck.landed(typed: "123456", before: "999999", after: "123456"), "same-length selection replacement is verified")
+  check(TypedTextCheck.landed(typed: "123456", before: "prefix999999", after: "prefix123456"), "replaced suffix is verified without length growth")
+  check(!TypedTextCheck.landed(typed: "hello", before: "", after: "xxxxx"), "same-length wrong content is not verified")
   check(!TypedTextCheck.landed(typed: "ab.c12x", before: "", after: "ab"), "leading keys only: short")
   check(!TypedTextCheck.landed(typed: "hello", before: "x", after: "x"), "nothing landed")
   check(TypedTextCheck.landed(typed: "", before: "x", after: "x"), "nothing to type")

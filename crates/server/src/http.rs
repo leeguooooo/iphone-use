@@ -11764,6 +11764,7 @@ async fn type_text_chunked(
         }
     }
     let mut confirmed = 0;
+    let mut all_verified = !text.is_empty();
     for piece in split(text, CHUNK_CHARS) {
         if dispatch_allowed.is_some_and(|allowed| !allowed()) {
             return if confirmed == 0 && !clear {
@@ -11821,8 +11822,9 @@ async fn type_text_chunked(
                 w.keys_to_target(piece, token, chunk_timeout(n).min(left))
                     .await
             }
-            None => w.keys_with_timeout(piece, chunk_timeout(n).min(left)).await,
+            None => w.keys_with_timeout(piece, chunk_timeout(n).min(left)).await.map(|()| None),
         };
+        if let Ok(verified) = &result { all_verified &= *verified == Some(true); }
         if let Err(error) = result {
             let not_sent = crate::runner::runner_http_error(&error)
                 .is_some_and(crate::runner::RunnerHttpError::nothing_sent);
@@ -11840,6 +11842,30 @@ async fn type_text_chunked(
         }
         confirmed += n;
     }
+    // Chunk-local matches do not establish that earlier chunks survived:
+    // a field can auto-select/replace between bursts. Verify the full suffix.
+    if all_verified && char_count(text) > CHUNK_CHARS {
+        let limit = 65536;
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now())
+            .min(std::time::Duration::from_secs(2));
+        let full = match target.as_deref() {
+            Some(token) => tokio::time::timeout(budget, w.read_element_value(token, limit)).await,
+            None => unreachable!("unbound keys never carry readback proof"),
+        };
+        let matches = matches!(full, Ok(Ok(ref value)) if core::value_read::valid_contract(value, limit)
+            && value["complete"] == true && value["value"].as_str().is_some_and(|value| value.ends_with(text)));
+        if !matches {
+            return runner_failure_outcome(w, actionable,
+                &anyhow::anyhow!("text_readback_unproven: whole original field value could not verify all chunks; text outcome unknown; do not replay"),
+                "text readback", detail);
+        }
+    }
+    detail.get_or_insert_with(|| serde_json::json!({}))["verification"] = serde_json::json!({
+        "status": if all_verified { "verified" } else { "unverified" },
+        "verified": all_verified, "scope": "element_value",
+        "reason": if all_verified { "typed_value" } else { "runner_readback_unavailable" },
+        "application_commit": "not_verified"
+    });
     actionable.store(true, Ordering::Release);
     RunnerControlOutcome::Applied
 }
@@ -32062,6 +32088,62 @@ mod tests {
             assert_eq!(outcome, RunnerControlOutcome::NotSent);
             assert_eq!(mutations.load(std::sync::atomic::Ordering::SeqCst), 0);
             runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn typed_value_verification_requires_proof_from_every_bound_chunk() {
+        block(async {
+            use tower::ServiceExt;
+            for (batch, proof) in [false, true].into_iter().flat_map(|batch| (0..4).map(move |proof| (batch, proof))) {
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let seen = calls.clone();
+                let runner = MockRunner::start(move |request| {
+                    if request.starts_with("POST /session ") {
+                        return r#"{"value":{"sessionId":"SESSION","capabilities":{"ipu:guardedInput":true,"ipu:inputContinuation":true,"ipu:valueRead":true}}}"#.into();
+                    }
+                    if request.contains("/wda/input-target") { return r#"{"value":{"token":"original-field"}}"#.into(); }
+                    if request.contains("/element/original-field/value") {
+                        let text = "1".repeat(if proof == 3 { 50 } else { 450 });
+                        return serde_json::json!({"value":{"value":text,"source":"ax_value_attribute",
+                            "utf16_length":text.len(),"returned_utf16_length":text.len(),"limit_utf16":65536,
+                            "complete":true,"truncated":false}}).to_string();
+                    }
+                    if request.contains("/wda/keys") {
+                        assert!(request.contains("original-field"));
+                        let index = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return if proof == 0 || proof == 3 || (proof == 2 && index == 0) {
+                            r#"{"value":{"verified":true}}"#.into()
+                        } else { r#"{"value":null}"#.into() };
+                    }
+                    healthy_runner_responder(request)
+                });
+                let state = readiness_state_with_runner(runner.base());
+                state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
+                let action = serde_json::json!({"type":"text","text":"1".repeat(450)});
+                let (path, body) = if batch {
+                    ("/agent/actions", serde_json::json!({"steps":[{"kind":"action","action":action}]}))
+                } else { ("/agent/input", action) };
+                let response = router(state).oneshot(axum::http::Request::builder().method("POST").uri(path)
+                    .header("x-phone-control", "1").header("x-phone-owner", "text-proof-test")
+                    .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), if proof == 3 { StatusCode::BAD_GATEWAY } else { StatusCode::OK });
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if proof == 3 {
+                    assert_eq!(value["outcome"], "unknown", "{value}");
+                    assert_ne!(value["retry_safe"], true);
+                    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+                    continue;
+                }
+                let receipt = if batch { &value["steps"][0] } else { &value };
+                let verified = proof == 0;
+                assert_eq!(receipt["verification"]["verified"], verified, "{value}");
+                assert_eq!(receipt["verification"]["status"], if verified { "verified" } else { "unverified" });
+                assert_eq!(receipt["action_evidence"]["postcondition"]["status"], if verified { "verified" } else { "unverified" }, "{value}");
+                assert!(!receipt["verification"].to_string().contains(&"1".repeat(450)));
+                assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3, "every chunk sent once");
+            }
         });
     }
 

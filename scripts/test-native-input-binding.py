@@ -144,7 +144,13 @@ final class RunnerTests {
   // Polling and optional AX state transport have dedicated element-evidence tests.
   func actionNode(_ id:String, editing:Bool) throws -> UINode { try freshNode(id) }
   func editableEvidence(_ node:UINode) -> Bool? { node.editableState }
-  func fullElementValue(_ id:String, limit:Int) throws -> [String:Any] { fullValue }
+  var readbackValues: [[String:Any]] = []
+  var valueReadIDs: [String] = []
+  func fullElementValue(_ id:String, limit:Int) throws -> [String:Any] {
+    valueReadIDs.append(id)
+    if sends > 0 && !readbackValues.isEmpty { return readbackValues.removeFirst() }
+    return fullValue
+  }
   func waitForKeyboard(timeout: TimeInterval = 2.5) -> KeyboardSettle.Verdict { keyboardWaits += 1; return keyboard }
   func typeIntoFocus(_ text:String, frequency:UInt, mapKeys:Bool = true, targetPID:Int32?) throws -> String {
     precondition(targetPID == 42); sends += 1; lastMapKeys = mapKeys
@@ -207,8 +213,10 @@ for reason in 0..<3 {
 }
 do {
   let r = RunnerTests();let t = try token(r);r.afterSend = {r.node.isFocused = false}
-  refused({_ = try r.boundKeys("once",token:t,frequency:60)},status:500,"postflight outcome unknown")
-  check(r.sends == 1 && r.inputBinding == nil,"postflight never replays or retains binding")
+  let response = try r.boundKeys("once",token:t,frequency:60)
+  check((response.value as? [String:Bool])?["verified"] == true,"focus may advance after the original field accepted input")
+  refused({_ = try r.boundKeys("twice",token:t,frequency:60)},status:400,"advanced focus blocks further typing")
+  check(r.sends == 1,"focus advance never retypes or sends to the next field")
 }
 do {
   let r = RunnerTests();let t = try token(r)
@@ -223,6 +231,27 @@ do {
   check(r.fullValue["value"] as? String == "oldab.c12x","synthetic field received every key")
 }
 do {
+  let r = RunnerTests();let t = try token(r)
+  r.fullValue = ["value":"999999", "complete":true]
+  r.afterSend = {r.fullValue = ["value":"123456", "complete":true]}
+  let response = try r.boundKeys("123456",token:t,frequency:60)
+  check((response.value as? [String:Bool])?["verified"] == true,"same-length replacement is verified")
+  check(r.sends == 1,"replacement was typed exactly once")
+}
+do {
+  let r = RunnerTests();let t = try token(r)
+  r.readbackValues = [["value":"old", "complete":true],["value":"old", "complete":true]]
+  let response = try r.boundKeys("123456",token:t,frequency:60)
+  check((response.value as? [String:Bool])?["verified"] == true,"delayed AX updates are reread")
+  check(r.sends == 1 && r.valueReadIDs.count == 4,"one write and bounded reads only")
+  check(r.valueReadIDs.allSatisfy {$0 == t},"every read stays on the bound field")
+}
+do {
+  let r = RunnerTests();let t = try token(r);r.afterSend = {r.foregroundPID = 99}
+  refused({_ = try r.boundKeys("123456",token:t,frequency:60)},status:500,"another app invalidates readback")
+  check(r.sends == 1 && r.inputBinding == nil,"app change never retypes or keeps the binding")
+}
+do {
   let r = RunnerTests();let t = try token(r);r.keyboard = .wait
   refused({_ = try r.boundKeys("ab.c12x",token:t,frequency:60)},status:400,"unsettled keyboard refuses before any key")
   check(r.sends == 0,"keyboard_not_ready sends nothing")
@@ -234,8 +263,8 @@ do {
 }
 do {
   let r = RunnerTests();let t = try token(r);r.droppedKeys = 5;r.fullValue = ["value":"old", "complete":false]
-  _ = try r.boundKeys("ab.c12x",token:t,frequency:60)
-  check(r.sends == 1,"an incomplete value read proves nothing and keeps the dispatch receipt")
+  refused({_ = try r.boundKeys("ab.c12x",token:t,frequency:60)},status:500,"incomplete readback cannot verify input")
+  check(r.sends == 1,"an incomplete value read never resends the text")
 }
 for full in [[String:Any](),["value":"", "complete":false],["complete":true]] {
   let r = RunnerTests();let t = try token(r);r.fullValue = full
