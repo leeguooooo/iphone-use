@@ -1165,6 +1165,19 @@ always read `••••••••`.
 | `value_not_applied` | The account field rejected the typed text (a composing keyboard): ask the user to switch the phone's keyboard to English. |
 | `value_landed_elsewhere` | Typing went into another field; that field was cleared at once. Finish this login by hand with the user. |
 
+Two-step logins submit the account once, then wait up to eight seconds for a
+usable password/code field rather than treating a settled loading screen as
+the next page. A matching, untruncated account already present on a password
+page is retained and reported as `account_already_present:true`; only the
+password is listed as newly filled. `account_context_changed` means the
+matching account changed or became unproven on the refreshed page, so no
+password was typed. The selected entry is rechecked against
+the current app/page before password placement. `credential_step_not_ready`
+returns `account_submitted:true`, `password_submitted:false` and
+`retry_safe:false`: inspect the current page before another full login attempt.
+An account transition to an OTP page returns `needs_code` for `code_via`.
+
+
 Existing-account login only: never sign-up, password changes or payment, and a
 push approval on another device needs the user.
 

@@ -60,6 +60,13 @@ struct Phone {
     /// Safari zooms in on a small-font input: once the account is filled the
     /// password field moves and grows.
     zoom_on_account: bool,
+    two_step: bool,
+    account_submitted: bool,
+    transition_reads: usize,
+    never_password: bool,
+    foreign_after_account: bool,
+    account_submissions: usize,
+
     /// Element ids are handed out per lookup, as the runner does.
     lookups: usize,
     /// Every value write and key press, as the runner received it.
@@ -67,6 +74,13 @@ struct Phone {
 }
 
 impl Phone {
+    fn password_ready(&self)->bool {
+        !self.two_step || (self.account_submitted && self.transition_reads>=7 && !self.never_password)
+    }
+    fn submit(&mut self) {
+        if self.two_step && !self.account_submitted {self.account_submitted=true;self.account_submissions+=1;}
+        else {self.login_pressed=true;self.logged_in=self.account==USERNAME && self.password==PASSWORD;}
+    }
     /// The password field's top and height, after any zoom.
     fn password_frame(&self) -> (f64, f64) {
         if self.zoom_on_account && !self.account.is_empty() {
@@ -101,7 +115,7 @@ impl Phone {
                 format!(r#""value":{},"#, serde_json::to_string(text).unwrap())
             }
         };
-        let second = if self.code_form {
+        let second = if !self.password_ready() {String::new()} else if self.code_form {
             format!(
                 r#"{{"type":"XCUIElementTypeTextField","label":"","placeholderValue":"Verification code",
                 "rect":{{"x":20,"y":{PASSWORD_Y},"width":350,"height":{FIELD_H}}},"isEnabled":true,"children":[]}},"#
@@ -116,7 +130,7 @@ impl Phone {
             )
         };
         format!(
-            r#"{{"value":{{"type":"XCUIElementTypeApplication","label":"Shop",
+            r#"{{"value":{{"type":"XCUIElementTypeApplication","label":"{app_name}",
             "rect":{{"x":0,"y":0,"width":390,"height":844}},"children":[
               {{"type":"XCUIElementTypeTextField","label":"","placeholderValue":"Search",{search}
                 "rect":{{"x":20,"y":{SEARCH_Y},"width":350,"height":{FIELD_H}}},"isEnabled":true,"children":[]}},
@@ -125,9 +139,11 @@ impl Phone {
               {second}
               {{"type":"XCUIElementTypeButton","label":"Forgot password",
                 "rect":{{"x":20,"y":320,"width":350,"height":{FIELD_H}}},"isEnabled":true,"children":[]}},
-              {{"type":"XCUIElementTypeButton","label":"Log in",
+              {{"type":"XCUIElementTypeButton","label":"{submit}",
                 "rect":{{"x":20,"y":{LOGIN_Y},"width":350,"height":{FIELD_H}}},"isEnabled":true,"children":[]}}{notes}
             ]}}}}"#,
+            app_name=if self.foreign_after_account && self.password_ready() {"Unrelated"} else {"Shop"},
+            submit=if self.two_step && !self.password_ready() {if self.account_submitted {"Loading"} else {"Continue"}} else {"Log in"},
             search = value(&self.search),
             account = value(&self.account),
             notes = if self.echo {
@@ -161,7 +177,10 @@ fn tapped_y(body: &str) -> Option<f64> {
 }
 
 fn scripted_runner(mode: Runner, phone: Arc<Mutex<Phone>>) -> support::MockRunner {
-    mock_runner_with_apps(r#"[{"bundleId":"com.example.shop"}]"#, move |request, _| {
+    scripted_runner_apps(mode,phone,r#"[{"bundleId":"com.example.shop"}]"#)
+}
+fn scripted_runner_apps(mode:Runner,phone:Arc<Mutex<Phone>>,apps:&'static str)->support::MockRunner {
+    mock_runner_with_apps(apps, move |request, _| {
         let line = request.lines().next().unwrap_or("");
         let body = request.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
         let reply = |s: String| Some((Duration::ZERO, s));
@@ -170,6 +189,7 @@ fn scripted_runner(mode: Runner, phone: Arc<Mutex<Phone>>) -> support::MockRunne
             return reply(SESSION.to_string());
         }
         if line.contains("/source") {
+            if phone.two_step && phone.account_submitted {phone.transition_reads+=1;}
             return reply(phone.tree());
         }
         if line.starts_with("POST /session/SESSION/elements ") {
@@ -212,8 +232,7 @@ fn scripted_runner(mode: Runner, phone: Arc<Mutex<Phone>>) -> support::MockRunne
                 return reply(rect(y));
             }
             if line.contains("/click") && id == "login" {
-                phone.login_pressed = true;
-                phone.logged_in = phone.account == USERNAME && phone.password == PASSWORD;
+                phone.submit();
             }
             return reply(r#"{"value":null}"#.to_string());
         }
@@ -280,8 +299,7 @@ fn scripted_runner(mode: Runner, phone: Arc<Mutex<Phone>>) -> support::MockRunne
             if let Some(y) = tapped_y(&body) {
                 let hit = |top: f64| y >= top && y <= top + FIELD_H;
                 if hit(LOGIN_Y) {
-                    phone.login_pressed = true;
-                    phone.logged_in = phone.account == USERNAME && phone.password == PASSWORD;
+                    phone.submit();
                 } else if hit(ACCOUNT_Y) || hit(PASSWORD_Y) {
                     phone.focus = Some(match mode {
                         Runner::Stray => "search",
@@ -652,7 +670,7 @@ fn a_value_that_lands_in_several_fields_is_cleared_from_all() {
 /// bypass straight out of an error message). The takeover header stays in the
 /// docs for a person; the `phone_owned` answer does not suggest it.
 #[test]
-fn a_phone_owned_refusal_suggests_no_takeover() {
+fn a_phone_owned_refusal_advises_release_or_wait_without_forced_takeover() {
     let runner = support::mock_runner(|_, _| Some((Duration::ZERO, SESSION.to_string())));
     let state = build_state_with_runner(runner.url());
     block(async {
@@ -679,6 +697,86 @@ fn a_phone_owned_refusal_suggests_no_takeover() {
         let body = second.into_body().collect().await.unwrap().to_bytes();
         let body = String::from_utf8_lossy(&body);
         assert!(body.contains("phone_owned"), "{body}");
-        assert!(!body.to_lowercase().contains("takeover"), "{body}");
+        let result:serde_json::Value=serde_json::from_str(&body).unwrap();
+        assert_eq!(result["owner"],"first");assert_eq!(result["outcome"],"not_sent");
+        assert!(result["hint"].as_str().unwrap().contains("phone_release_owner"));
+        assert!(!body.to_lowercase().contains("x-phone-takeover"),"no forced takeover instruction: {body}");
+        if body.to_lowercase().contains("takeover") {assert!(body.contains("ask the user before takeover"),"{body}");}
+
     });
+}
+
+#[test]
+fn two_step_login_waits_through_a_stable_loading_page_before_filling_password() {
+    harness();
+    let phone=Arc::new(Mutex::new(Phone {two_step:true,..Default::default()}));
+    let runner=scripted_runner(Runner::Native,phone.clone());let state=build_state_with_runner(runner.url());
+    block(async {
+        let (status,text)=call(&state,"POST","/agent/login","{}").await;
+        assert_eq!(status,StatusCode::OK,"{text}");assert_clean("two-step result",&text);
+        let result:serde_json::Value=serde_json::from_str(&text).unwrap();
+        assert_eq!(result["filled"],serde_json::json!(["account","password"]));assert_eq!(result["submitted"],true);
+        let phone=phone.lock().unwrap();assert!(phone.logged_in,"the password page must be completed, not merely the loading page");
+        assert_eq!(phone.account_submissions,1);
+        assert_eq!(phone.received.iter().filter(|body|body.contains(USERNAME)).count(),1,"account must not be written twice");
+    });assert_side_channels_clean();
+}
+#[test]
+fn existing_matching_account_on_password_page_is_retained_without_refill() {
+    harness();
+    let phone=Arc::new(Mutex::new(Phone {account:USERNAME.into(),..Default::default()}));
+    let runner=scripted_runner(Runner::Native,phone.clone());let state=build_state_with_runner(runner.url());
+    block(async {
+        let (status,text)=call(&state,"POST","/agent/login","{}").await;
+        assert_eq!(status,StatusCode::OK,"{text}");assert_clean("password-only result",&text);
+        let result:serde_json::Value=serde_json::from_str(&text).unwrap();
+        assert_eq!(result["filled"],serde_json::json!(["password"]));assert_eq!(result["account_already_present"],true);
+        let phone=phone.lock().unwrap();assert!(phone.logged_in);assert_eq!(phone.account,USERNAME);
+        assert!(!phone.received.iter().any(|body|body.contains(USERNAME)),"no account clear/refill path is needed on the password page");
+    });assert_side_channels_clean();
+}
+#[test]
+fn a_two_step_page_that_never_produces_password_returns_partial_progress_without_a_second_submit() {
+    harness();
+    let phone=Arc::new(Mutex::new(Phone {two_step:true,never_password:true,..Default::default()}));
+    let runner=scripted_runner(Runner::Native,phone.clone());let state=build_state_with_runner(runner.url());
+    block(async {
+        let (status,text)=call(&state,"POST","/agent/login","{}").await;
+        assert_eq!(status,StatusCode::CONFLICT,"{text}");assert_clean("transition failure",&text);
+        let result:serde_json::Value=serde_json::from_str(&text).unwrap();assert_eq!(result["error"],"credential_step_not_ready");
+        assert_eq!(result["account_submitted"],true);assert_eq!(result["password_submitted"],false);assert_eq!(result["retry_safe"],false);
+        let phone=phone.lock().unwrap();assert_eq!(phone.account_submissions,1);assert!(!phone.login_pressed);assert!(phone.password.is_empty());
+        assert!(!phone.received.iter().any(|body|body.contains(PASSWORD)));
+    });assert_side_channels_clean();
+}
+
+#[test]
+fn a_context_change_after_account_submit_withholds_password_from_the_new_page() {
+    harness();
+    let phone=Arc::new(Mutex::new(Phone {two_step:true,foreign_after_account:true,..Default::default()}));
+    let runner=scripted_runner_apps(Runner::Native,phone.clone(),r#"[{"bundleId":"org.unrelated.container"}]"#);
+    let state=build_state_with_runner(runner.url());
+    block(async {
+        let (status,text)=call(&state,"POST","/agent/login","{}").await;
+        assert_eq!(status,StatusCode::FORBIDDEN,"{text}");assert_clean("changed context",&text);
+        let result:serde_json::Value=serde_json::from_str(&text).unwrap();assert_eq!(result["error"],"item_not_for_this_app");
+        assert_eq!(result["password_submitted"],false);assert_eq!(result["filled"],serde_json::json!(["account"]));
+        let phone=phone.lock().unwrap();assert!(phone.password.is_empty());assert_eq!(phone.account_submissions,1);
+        assert!(!phone.received.iter().any(|body|body.contains(PASSWORD)));
+    });assert_side_channels_clean();
+}
+
+#[test]
+fn an_account_step_reaching_code_reports_code_stage_without_sending_password_or_another_submit() {
+    harness();
+    let phone=Arc::new(Mutex::new(Phone {two_step:true,code_form:true,..Default::default()}));
+    let runner=scripted_runner(Runner::Native,phone.clone());let state=build_state_with_runner(runner.url());
+    block(async {
+        let (status,text)=call(&state,"POST","/agent/login","{}").await;
+        assert_eq!(status,StatusCode::OK,"{text}");assert_clean("code transition",&text);
+        let result:serde_json::Value=serde_json::from_str(&text).unwrap();assert!(result["needs_code"].is_object());
+        assert_eq!(result["filled"],serde_json::json!(["account"]));
+        let phone=phone.lock().unwrap();assert_eq!(phone.account_submissions,1);assert!(!phone.login_pressed);
+        assert!(phone.password.is_empty());assert!(!phone.received.iter().any(|body|body.contains(PASSWORD)));
+    });assert_side_channels_clean();
 }
