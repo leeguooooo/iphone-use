@@ -685,12 +685,18 @@ fn apps_without_query_uses_the_installed_inventory_route_on_the_wire() {
 
 #[test]
 fn auth_rate_limit_preserves_a_safe_retry_over_mcp_stdio() {
-    let daemon = ScriptedDaemon::start("429 Too Many Requests", b"too many attempts".to_vec());
-    let mut child = McpChild::start(&daemon.url);
-    let reply = child.call_tool(2,"phone_run_steps",serde_json::json!({"steps":[{"kind":"tap","x":0.5,"y":0.5}]}));
-    let value = &reply["result"]["structuredContent"];
-    assert_eq!(value["error"], "auth_rate_limited", "{reply}");
-    assert_eq!(value["outcome"], "not_sent");
-    assert_eq!(value["retry_safe"], true);
-    assert_eq!(daemon.requests.lock().unwrap().len(), 1);
+    for mode in ["full", "slim", "off"] {
+        let daemon = ScriptedDaemon::start("429 Too Many Requests", b"too many attempts".to_vec());
+        let mut child = McpChild::start_with(&daemon.url, mode);
+        let reply = child.call_tool(2,"phone_run_steps",serde_json::json!({"steps":[{"kind":"tap","x":0.5,"y":0.5}]}));
+        if mode != "off" {
+            let value = &reply["result"]["structuredContent"];
+            assert_eq!(value["error"], "auth_rate_limited", "{reply}");
+            assert_eq!(value["outcome"], "not_sent");
+            assert_eq!(value["retry_safe"], true);
+        }
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("outcome=not_sent") && text.contains("retry_safe=true"), "{reply}");
+        assert_eq!(daemon.requests.lock().unwrap().len(), 1);
+    }
 }

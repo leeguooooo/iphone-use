@@ -1993,7 +1993,11 @@ impl PhoneHandler {
                     crate::compact::label_action_steps(&mut json, &request);
                     crate::compact::failed_batch(&json)
                 })
-                .unwrap_or(body);
+                // The legacy auth body is plain text; keep its normalized
+                // refusal visible even when structured output is disabled.
+                .unwrap_or_else(|| if response.error_code() == Some("auth_rate_limited") {
+                    response.failure_summary()
+                } else { body });
             return with_structure(CallToolResult::error(vec![ContentBlock::text(text)]), &response);
         }
 
