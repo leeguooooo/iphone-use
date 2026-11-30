@@ -577,7 +577,7 @@ pub fn mask_account(user: &str) -> String {
 // Reading the login form
 // ---------------------------------------------------------------------------
 
-const ACCOUNT_HINTS: &[&str] = &[
+pub(crate) const ACCOUNT_HINTS: &[&str] = &[
     "user",
     "email",
     "e-mail",
@@ -598,17 +598,6 @@ const ACCOUNT_HINTS: &[&str] = &[
     "アカウント",
     "電話",
     "携帯",
-];
-const CODE_HINTS: &[&str] = &[
-    "code",
-    "otp",
-    "verification",
-    "one-time",
-    "验证码",
-    "校验码",
-    "动态码",
-    "認証",
-    "コード",
 ];
 /// Buttons that sign in or move a two-step form on. Exact matches win.
 const LOGIN_VERBS: &[&str] = &[
@@ -782,11 +771,9 @@ pub fn read_form(rows: &[ElementRow]) -> Form {
     let text: Vec<usize> = (0..rows.len())
         .filter(|&i| rows[i].kind == "TextField" && usable(&rows[i]))
         .collect();
-    let code = text
-        .iter()
-        .copied()
-        .find(|&i| mentions(&describe(&rows[i]), CODE_HINTS));
-    let others: Vec<usize> = text.iter().copied().filter(|&i| Some(i) != code).collect();
+    let code_fields=crate::login_code::fields(rows);
+    let code=code_fields.first().copied();
+    let others:Vec<usize>=text.iter().copied().filter(|index|!code_fields.contains(index)&&crate::login_code::account_eligible(&rows[*index])).collect();
     let account = others
         .iter()
         .copied()
@@ -798,7 +785,7 @@ pub fn read_form(rows: &[ElementRow]) -> Form {
                 .copied()
                 .filter(|&i| rows[i].rect[1] < rows[password].rect[1])
                 .max_by(|&a, &b| rows[a].rect[1].total_cmp(&rows[b].rect[1])),
-            None if code.is_none() && others.len() == 1 => Some(others[0]),
+            None if code.is_none() && others.len() == 1 && !crate::login_code::context(rows) => Some(others[0]),
             None => None,
         });
     let sets_password = all_secure.iter().any(|&i| sets_a_password(&rows[i]));
@@ -1346,10 +1333,30 @@ pub struct CodeRequest {
     pub wait_secs: Option<u64>,
 }
 
+/// A keyboard Done key may submit. Hide only, then prove that the code form
+/// and exact submit button are still current; never click Continue on a page
+/// reached by an automatic code submission.
+async fn submit_code(w:&mut RunnerClient,entry:&VaultEntry,verified:usize)->Result<(Vec<ElementRow>,bool),LoginError> {
+    let _=w.dismiss_keyboard_only().await;
+    let rows=code_snapshot(w).await.map_err(|_|code_fill_error(verified))?;
+    if crate::login_code::fields(&rows).is_empty() {
+        return if unreadable(&rows) {Err(code_fill_error(verified))} else {Ok((rows,false))};
+    }
+    current_entry_context(w,&rows,entry).await?;
+    let Some(index)=submit_button(&rows,VERIFY_VERBS) else {return Ok((rows,false));};
+    let id=element_for(w,&rows[index]).await?;
+    let outcome=w.checked_element_tap(&id,rows[index].rect,None,&json!({"kind":"Button","label":rows[index].label})).await;
+    if !matches!(outcome,Ok(crate::runner::CheckedTapOutcome::Applied)) {
+        return Err(LoginError::new(409,"code_submit_unproven","the code was entered but the current submit target could not be proven; no alternate submit was attempted")
+            .with("verified_digits",json!(verified)).with("retry_safe",false.into()));
+    }
+    Ok((next_screen(w,&rows,Duration::from_secs(8)).await,true))
+}
+
 /// The login a code call belongs to.
 struct Session {
     started: Instant,
-    entry_id: String,
+    entry: VaultEntry,
     code_requests: u8,
 }
 
@@ -1580,6 +1587,7 @@ pub async fn sign_in(
     let submit = request.submit.unwrap_or(true);
     let mut filled: Vec<&str> = Vec::new();
     let mut account_already_present=false;
+    let mut session_started=false;
 
     if let (Some(index), Some(username)) = (form.account, &credentials.username) {
         // Found on hardware: a site username typed into a phone-number field
@@ -1653,6 +1661,7 @@ pub async fn sign_in(
                 "filled the account; the password page comes after Next",
             ));
         }
+        remember_session(&entry);session_started=true;
         let Some(_before) = press(w, LOGIN_VERBS).await? else {
             return Ok(done(
                 &entry,
@@ -1673,7 +1682,7 @@ pub async fn sign_in(
     }
     if form.code.is_some() && form.password.is_none() {
         matched=current_entry_context(w,&rows,&entry).await?;
-        remember_session(&entry);
+        if !session_started {remember_session(&entry);}
         return Ok(done(&entry,&matched,&filled,true,&rows,Some(code_channel(&rows)),
             "the account step reached a verification-code page; confirm the app sent the code, then use phone_login with code_via to continue"));
     }
@@ -1684,6 +1693,7 @@ pub async fn sign_in(
         fill(w, &rows[index], password, "password").await?;
         filled.push("password");
         if submit {
+            if !session_started {remember_session(&entry);session_started=true;}
             let before = match press(w, LOGIN_VERBS).await? {
                 Some(before) => before,
                 None => {
@@ -1709,21 +1719,26 @@ pub async fn sign_in(
         ));
     }
 
-    remember_session(&entry);
+    if !session_started {remember_session(&entry);}
 
     // A second factor, when the app asks for one.
     let mut needs_code = None;
+    let mut code_receipt=None;
     if submitted {
         let after = read_form(&rows);
         if after.code.is_some() && after.password.is_none() {
             if credentials.has_totp {
+                rows=code_snapshot(w).await?;
+                if !crate::login_code::fields(&rows).is_empty() {
+                current_entry_context(w,&rows,&entry).await?;
                 let code = vault.totp(&entry.id).await?;
-                if let Some(index) = after.code {
-                    fill(w, &rows[index], &code, "verification code").await?;
-                    filled.push("one_time_code");
-                    if let Some(before) = press(w, VERIFY_VERBS).await? {
-                        rows = next_screen(w, &before, Duration::from_secs(8)).await;
-                    }
+                let entered=fill_code(w,&rows,&code).await?;
+                code_receipt=Some((entered.verified,entered.auto_advanced));
+                rows=entered.rows;
+                filled.push("one_time_code");
+                if !entered.auto_advanced && !crate::login_code::fields(&rows).is_empty() {
+                    rows=submit_code(w,&entry,entered.verified).await?.0;
+                }
                 }
             } else {
                 needs_code = Some(code_channel(&rows));
@@ -1737,16 +1752,117 @@ pub async fn sign_in(
     };
     let mut result=done(&entry,&matched,&filled,submitted,&rows,needs_code,hint);
     if account_already_present {result["account_already_present"]=true.into();}
+    if let Some((verified,advanced))=code_receipt {result["verified_code_digits"]=json!(verified);result["code_auto_advanced"]=advanced.into();}
     Ok(result)
 }
 
 const CODE_LOGIN_HINT: &str = "this login uses a one-time code instead of a password: the account is filled and nothing was submitted; send the code with the app's own button (it may sign up a number it does not know — check the screen's wording with the user first), then call POST /agent/login/code";
 
+struct CodeFill {rows:Vec<ElementRow>,verified:usize,auto_advanced:bool}
+fn code_fill_error(verified:usize)->LoginError {
+    LoginError::new(409,"code_entry_unverified","code entry stopped because the original boxes or their values could not be verified; no further digits or submit were sent. Inspect the phone before another attempt")
+        .with("verified_digits",json!(verified)).with("retry_safe",false.into())
+}
+/// Attribute absence is not proof of an empty value. A capable Runner can
+/// establish explicit null/empty through the complete-value contract.
+async fn code_value(w:&mut RunnerClient,id:&str)->Option<Option<String>> {
+    match w.read_element_value(id,32).await {
+        Ok(value) if core::value_read::valid_contract(&value,32)&&value["complete"]==true => {
+            return if value["value"].is_null() {Some(None)} else {value["value"].as_str().map(|value|Some(value.to_string()))};
+        }
+        Err(error) if crate::runner::runner_http_error(&error).and_then(|error|error.message.as_deref())==Some("runner lacks ipu:valueRead")=>{},
+        _=>return None,
+    }
+    w.element_value(id).await.ok().flatten().map(Some)
+}
+
+fn empty_code_value(value:&Option<Option<String>>,row:&ElementRow)->bool {
+    matches!(value,Some(None))||matches!(value,Some(Some(value)) if value.is_empty()||Some(value.as_str())==row.placeholder.as_deref())
+}
+async fn code_snapshot(w:&mut RunnerClient)->Result<Vec<ElementRow>,LoginError> {
+    let snapshot=tokio::time::timeout(Duration::from_secs(5),w.element_snapshot()).await
+        .map_err(|_|code_fill_error(0))?.map_err(|_|code_fill_error(0))?;
+    if !snapshot.coverage.is_complete() {return Err(LoginError::new(409,"code_scope_unproven","a complete current code form is required before code retrieval or placement; no digit was sent"));}
+    Ok(snapshot.rows)
+}
+async fn fill_code(w:&mut RunnerClient,_rows:&[ElementRow],code:&Secret)->Result<CodeFill,LoginError> {
+    let fresh=code_snapshot(w).await?;
+    let rows=fresh.as_slice();
+    let fields=crate::login_code::fields(rows);
+    if fields.is_empty() {return Err(LoginError::new(422,"no_code_field","no unambiguous verification-code field or digit row on this screen"));}
+    let count=fields.len();
+    if count>1 && (code.expose().len()!=count||!code.expose().bytes().all(|digit|digit.is_ascii_digit())) {
+        return Err(LoginError::new(422,"code_length_mismatch","the code does not have one ASCII digit for each OTP box; nothing was typed").with("boxes",json!(count)));
+    }
+    let pieces:Vec<&str>=if count==1 {vec![code.expose()]} else {(0..count).map(|index|&code.expose()[index..index+1]).collect()};
+    let mut verified=0;
+    let work=async {
+        let matches=w.find_element_matches("class chain","**/XCUIElementTypeTextField").await.map_err(|_|code_fill_error(0))?;
+        if !matches.coverage.is_complete()||matches.ids.len()>32 {return Err(code_fill_error(0));}
+        let mut live=Vec::new();
+        for id in matches.ids {let rect=w.element_rect(&id).await.map_err(|_|code_fill_error(0))?;live.push((id,rect));}
+        let mut ids=Vec::new();
+        for &index in &fields {
+            let exact:Vec<_>=live.iter().filter(|(_,rect)|rect.iter().zip(rows[index].rect).all(|(a,b)|(a-b).abs()<=2.0)).collect();
+            let [one]=exact.as_slice() else {return Err(code_fill_error(0));};
+            if ids.contains(&one.0) {return Err(code_fill_error(0));} ids.push(one.0.clone());
+        }
+        // Empty all original boxes before entering a new code; never combine
+        // a newly fetched prefix with an older suffix and trigger auto-submit.
+        for (position,id) in ids.iter().enumerate() {
+            w.clear_element(id).await.map_err(|_|code_fill_error(0))?;
+            if !empty_code_value(&code_value(w,id).await,&rows[fields[position]]) {
+                let token=w.input_target_for_element(id,"").await.map_err(|_|code_fill_error(0))?.ok_or_else(||code_fill_error(0))?;
+                w.clear_input_target(&token).await.map_err(|_|code_fill_error(0))?;
+            }
+        }
+        let mut current:Vec<ElementRow>;
+        for (position,id) in ids.iter().enumerate() {
+            current=code_snapshot(w).await.map_err(|_|code_fill_error(verified))?;
+            let now=crate::login_code::fields(&current);
+            if now.len()!=count {return Err(code_fill_error(verified));}
+            for prior in 0..position {
+                let row=&current[now[prior]];
+                let known=row.value.as_ref().filter(|value|!row.value_unavailable&&row.value_truncated!=Some(true)&&value.as_str()==pieces[prior]);
+                let actual=if let Some(value)=known {Some(Some(value.clone()))} else {code_value(w,&ids[prior]).await};
+                if actual.as_ref().and_then(|value|value.as_deref())!=Some(pieces[prior]) {return Err(code_fill_error(verified));}
+            }
+            let rect=w.element_rect(id).await.map_err(|_|code_fill_error(verified))?;
+            if !rect.iter().zip(current[now[position]].rect).all(|(a,b)|(a-b).abs()<=2.0) {return Err(code_fill_error(verified));}
+            let digit=pieces[position];
+            w.type_into(id,digit).await.map_err(|_|code_fill_error(verified))?;
+            let mut native_verified=false;
+            let actual=code_value(w,id).await;
+            if !matches!(&actual,Some(Some(value)) if value==digit) {
+                // Acknowledged but ignored web setters get one guarded focus
+                // binding. Transport errors never permit another method.
+                let empty=empty_code_value(&actual,&current[now[position]]);
+                if empty {
+                    let token=w.input_target_for_element(id,digit).await.map_err(|_|code_fill_error(verified))?
+                        .ok_or_else(||code_fill_error(verified))?;
+                    native_verified=w.keys_to_target(digit,&token,Duration::from_secs(5)).await.map_err(|_|code_fill_error(verified))?==Some(true);
+                }
+                if !native_verified && code_value(w,id).await.as_ref().and_then(|value|value.as_deref())!=Some(digit) {
+                    let after=w.elements().await.map_err(|_|code_fill_error(verified))?;
+                    if position+1==count&&!unreadable(&after)&&crate::login_code::fields(&after).is_empty() {
+                        return Ok(CodeFill {rows:after,verified,auto_advanced:true});
+                    }
+                    return Err(code_fill_error(verified));
+                }
+            }
+            verified+=digit.chars().count();
+        }
+        current=code_snapshot(w).await.map_err(|_|code_fill_error(verified))?;
+        Ok(CodeFill {auto_advanced:!unreadable(&current)&&crate::login_code::fields(&current).is_empty(),rows:current,verified})
+    };
+    tokio::time::timeout(Duration::from_secs(30),work).await.unwrap_or_else(|_|Err(code_fill_error(verified)))
+}
+
 /// The login in progress, for a follow-up `POST /agent/login/code`.
 fn remember_session(entry: &VaultEntry) {
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(Session {
         started: Instant::now(),
-        entry_id: entry.id.clone(),
+        entry: entry.clone(),
         code_requests: 0,
     });
 }
@@ -1816,7 +1932,7 @@ fn done(
 /// Fetch an SMS / email / authenticator code for the login in progress and
 /// enter it.
 pub async fn enter_code(w: &mut RunnerClient, request: &CodeRequest) -> Result<Value, LoginError> {
-    let (entry_id, elapsed) = {
+    let (entry, started) = {
         let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         let Some(current) = session
             .as_mut()
@@ -1835,18 +1951,18 @@ pub async fn enter_code(w: &mut RunnerClient, request: &CodeRequest) -> Result<V
                 "two codes were already requested for this login; ask the user before asking the app for another (repeat requests lock accounts)",
             ));
         }
-        current.code_requests += 1;
-        (current.entry_id.clone(), current.started.elapsed())
+        (current.entry.clone(),current.started)
     };
-    let rows = w.elements().await.map_err(|_| phone_error("screen read"))?;
+    let rows=code_snapshot(w).await?;
     let form = read_form(&rows);
-    let Some(index) = form.code else {
+    let Some(_index) = form.code else {
         return Err(LoginError::new(
             422,
             "no_code_field",
             "no verification-code field on this screen; read the screen",
         ));
     };
+    current_entry_context(w,&rows,&entry).await?;
     if let Some(from) = &request.from {
         if from.starts_with('-') || from.len() > 80 {
             return Err(LoginError::new(
@@ -1858,10 +1974,18 @@ pub async fn enter_code(w: &mut RunnerClient, request: &CodeRequest) -> Result<V
     }
     let via = request.via.as_deref().unwrap_or("auto");
     let wait = Duration::from_secs(request.wait_secs.unwrap_or(20).min(25));
+    if !matches!(via,"sms"|"mail"|"auto"|"totp") {return Err(LoginError::new(400,"invalid_request","via must be sms, mail, totp or auto"));}
+    {
+        let mut session=SESSION.lock().unwrap_or_else(|error|error.into_inner());
+        let current=session.as_mut().filter(|session|session.started==started&&session.entry.id==entry.id&&session.started.elapsed()<SESSION_TTL)
+            .ok_or_else(||LoginError::new(409,"no_login_in_progress","the login session changed before code retrieval"))?;
+        if current.code_requests>=MAX_CODE_REQUESTS {return Err(LoginError::new(429,"too_many_code_requests","two codes were already requested for this login"));}
+        current.code_requests+=1;
+    }
     let code = match via {
-        "totp" => Vault::locate()?.totp(&entry_id).await?,
+        "totp" => Vault::locate()?.totp(&entry.id).await?,
         "sms" | "mail" | "auto" => {
-            wait_for_code(via, request.from.as_deref(), elapsed, wait).await?
+            wait_for_code(via, request.from.as_deref(), started.elapsed(), wait).await?
         }
         _ => {
             return Err(LoginError::new(
@@ -1871,21 +1995,24 @@ pub async fn enter_code(w: &mut RunnerClient, request: &CodeRequest) -> Result<V
             ));
         }
     };
-    fill(w, &rows[index], &code, "verification code").await?;
+    let fresh=w.elements().await.map_err(|_|phone_error("current code screen"))?;
+    current_entry_context(w,&fresh,&entry).await?;
+    let entered=fill_code(w,&fresh,&code).await?;
     drop(code);
     let mut submitted = false;
-    let mut after = rows.clone();
-    if let Some(before) = press(w, VERIFY_VERBS).await? {
-        submitted = true;
-        after = next_screen(w, &before, Duration::from_secs(8)).await;
+    let mut after=entered.rows;
+    if !entered.auto_advanced && !crate::login_code::fields(&after).is_empty() {
+        let result=submit_code(w,&entry,entered.verified).await?;after=result.0;submitted=result.1;
     }
     let still = read_form(&after).code.is_some();
     Ok(json!({
         "ok": true,
         "filled": ["one_time_code"],
         "submitted": submitted,
-        "code_field_still_visible": submitted && still,
-        "hint": if submitted && still {
+        "code_field_still_visible": still,
+        "verified_digits":entered.verified,
+        "auto_advanced":entered.auto_advanced||(!submitted&&!unreadable(&after)&&!still),
+        "hint": if still {
             "the code field is still on screen: read it for an error before asking for another code"
         } else {
             "read the screen to confirm the login went through"
@@ -2020,6 +2147,14 @@ pub fn mail_code(stdout: &[u8], from: Option<&str>) -> Option<Secret> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_password_and_unproven_code_fields_never_become_username_fields() {
+        for label in ["Password code","passcode","Postal code","Search"] {
+            let rows=vec![ElementRow {kind:"TextField".into(),label:label.into(),rect:[20.0,100.0,300.0,44.0],..Default::default()}];
+            let form=read_form(&rows);assert!(form.code.is_none(),"{label}");assert!(form.account.is_none(),"{label}");
+        }
+    }
 
     #[test]
     fn matching_account_requires_a_complete_known_value() {
