@@ -974,8 +974,15 @@ output retains the limits and partial-view notice.
 `bounded_read_timeout` and `bounded_read_failed` report this one read's failure
 without queuing probes/retries or marking the entire Runner degraded. Native
 work already blocked inside AX may outlive an HTTP timeout: the three-second
-response budget is not cancellation of that device-side call. Recovery of the
-reported multi-minute stall still needs physical-device verification. Lower
+response budget is not cancellation of that device-side call. Native source
+reads share a cooperative work budget across depth retries and frontier
+expansion (2 s with explicit caps, 8 s otherwise). Once a blocking AX call
+returns after that budget, no further depth retry, frontier expansion or alert
+scan is started; an exhausted failed read also skips XCUI fallback. Explicit
+caps never fall back to an unbounded XCUI snapshot, even after a fast AX failure.
+A usable capped prefix remains partial when expansion stops. These limits do
+not interrupt a single blocked AX call, and recovery of the reported multi-minute
+stall still needs physical-device verification. Lower
 caps before retrying a settled screen; check status rather than queueing reads
 behind a busy Runner. Default `read_mode="auto"` keeps the existing read path.
 

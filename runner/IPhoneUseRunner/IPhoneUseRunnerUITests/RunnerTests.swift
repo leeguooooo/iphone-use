@@ -492,6 +492,11 @@ final class RunnerTests: XCTestCase {
     // Query limits are clamped to the defaults (64 levels / 5000 nodes), the same caps the
     // element-subtree route enforces: a larger ask walks the whole AX tree of a long list and
     // has killed the runner before.
+    // Explicit limits must constrain native work too: XCUI snapshot() takes
+    // the full hierarchy before its serializer applies maxNodes.
+    let explicitBounds = request.query["max_depth"] != nil || request.query["max_nodes"] != nil
+    let sourceStarted = ProcessInfo.processInfo.systemUptime
+    let sourceBudgetMs = explicitBounds ? 2000 : 8000
     let explicitDepth = request.query["max_depth"].flatMap { Int($0) }
     let maxDepth = min(Self.defaultMaxDepth, max(1, explicitDepth ?? Self.defaultMaxDepth))
     let maxNodes = min(Self.defaultMaxNodes, max(1, request.query["max_nodes"].flatMap { Int($0) } ?? Self.defaultMaxNodes))
@@ -504,17 +509,24 @@ final class RunnerTests: XCTestCase {
 
     var privateError: String?
     if !forceXCUI, let element = provenElement {
+      let remainingMs = sourceBudgetMs - Int((ProcessInfo.processInfo.systemUptime - sourceStarted) * 1000)
+      guard remainingMs > 0 else {
+        throw RunnerError.failed("source_work_budget_exhausted; no native snapshot was requested after foreground resolution")
+      }
       let tree = IPURBridge.runnerTree(
         forAXElement: element,
         maxDepth: maxDepth,
         maxNodes: maxNodes,
         extensionCallLimit: extensionCalls,
-        rememberKey: target.pid > 0 ? String(target.pid) : nil
+        rememberKey: target.pid > 0 ? String(target.pid) : nil,
+        includeElements: false, budgetMs: remainingMs
       )
       if (tree[IPURTreeOkKey] as? Bool) == true, let root = tree[IPURTreeRootKey] {
         var headers = treeHeaders(tree, backend: "private-ax", pid: target.pid)
         let scanStarted = Date()
-        if let alert = alertBesideTree(
+        if (tree[IPURTreeBudgetExhaustedKey] as? Bool) != true,
+           (ProcessInfo.processInfo.systemUptime - sourceStarted) * 1000 < Double(sourceBudgetMs),
+           let alert = alertBesideTree(
           root as? [String: Any], pid: target.pid, scanSpringBoard: request.query["alert_scan"] == "1") {
           headers["X-IPU-Alert"] = alert
           headers["X-IPU-Alert-Ms"] = String(Int(Date().timeIntervalSince(scanStarted) * 1000))
@@ -522,9 +534,18 @@ final class RunnerTests: XCTestCase {
         return .value(root, headers: headers)
       }
       privateError = tree[IPURTreeErrorKey] as? String ?? "private AX snapshot failed"
-      NSLog("ipu-runner: private AX snapshot failed, falling back to XCUI snapshot: %@", privateError!)
+      if (tree[IPURTreeBudgetExhaustedKey] as? Bool) == true {
+        throw RunnerError.failed("source_work_budget_exhausted; no further native snapshot or XCUI fallback was requested")
+      }
     }
 
+    guard !explicitBounds else {
+      throw RunnerError.failed("bounded_source_unavailable; no unbounded XCUI snapshot was requested")
+    }
+    guard (ProcessInfo.processInfo.systemUptime - sourceStarted) * 1000 < Double(sourceBudgetMs) else {
+      throw RunnerError.failed("source_work_budget_exhausted; no XCUI fallback was requested")
+    }
+    if let privateError { NSLog("ipu-runner: private AX snapshot failed, falling back to XCUI snapshot: %@", privateError) }
     let application = try target.checkedApplication()
     var snapshot: XCUIElementSnapshot?
     var snapshotError: Error?
@@ -636,6 +657,7 @@ final class RunnerTests: XCTestCase {
       "X-IPU-Depth": "\(tree[IPURTreeDepthKey] ?? 0)",
       "X-IPU-Truncated": ((tree[IPURTreeTruncatedKey] as? Bool) == true) ? "1" : "0",
       "X-IPU-Tree-Complete": ((tree[IPURTreeTruncatedKey] as? Bool) == false) ? "1" : "0",
+      "X-IPU-Snapshot-Budget-Exhausted": ((tree[IPURTreeBudgetExhaustedKey] as? Bool) == true) ? "1" : "0",
       "X-IPU-Extension-Calls": "\(tree[IPURTreeExtensionCallsKey] ?? 0)",
       "X-IPU-Pid": "\(pid)",
     ]
