@@ -520,7 +520,11 @@ are loaded only for a parsed loopback URL matching the selected LaunchAgent's
 port and without URL userinfo. An explicit remote URL/token keeps its configured
 transport; a different local port requires its own explicit credentials.
 
-`phone_read_value` reads one exact identifier/label as a bounded full AX value,
+`phone_read_value` reads `element` + `snapshot` from `phone_elements` or one exact
+identifier/label as a bounded full AX value. Use one target mode at a time.
+Indexed reads verify the current complete tree and unique live bounds; stale
+references or ambiguous candidates refuse, including duplicate/unlabeled fields
+whose identity cannot be established. Read again after a stale result. It reads
 without focusing the field or claiming a lease. Completeness is explicit; secure
 fields and unsupported Runners refuse. The value appears once in tool text.
 

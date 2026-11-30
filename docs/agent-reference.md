@@ -1754,7 +1754,13 @@ second reconnect.
 ### Complete selected AX values
 
 `POST /agent/value` (MCP `phone_read_value`) reads one current AX value selected
-by exactly one `identifier` or exact `label`, optionally `kind`. It never taps,
+by `element` + `snapshot` from `phone_elements`, or exactly one `identifier` or
+exact `label`, optionally `kind`. Do not combine the two target modes. Indexed
+reads require a remembered token, an unchanged complete current tree, and one
+live candidate at the selected row’s bounds. This also selects duplicate or
+unlabeled fields without a unique identifier. Missing/stale tokens, incomplete
+queries, ambiguous bounds or secure fields refuse without reading a value.
+Refresh `phone_elements` after a stale result. It never taps,
 focuses, unlocks, or takes a control lease. Ambiguous selectors refuse. Secure
 fields require a person; an older Runner without `ipu:valueRead` refuses rather
 than passing off a snapshot preview as full text.
