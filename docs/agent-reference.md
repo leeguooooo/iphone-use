@@ -1159,11 +1159,29 @@ always read `••••••••`.
 | `needs_code: {via}` | The app sent a code: call `phone_login` with `code_via` `sms`/`mail` and `code_from` (the sender) once it arrived (`POST /agent/login/code`). At most two code requests per login. An authenticator code from the entry is entered automatically. |
 | `ambiguous_vault_entry` + `candidates` | Ask the user which entry; pass its name as `item` (and `user` when names repeat). |
 | `no_vault_entry` | Ask the user which entry to use. Never guess. |
+| `web_origin_unproven` | The browser address is missing, editing, conflicting or incompletely read. Expose the current address and finish navigation before retrying; no app-name fallback is used. |
 | `vault_locked` | The vault is locked: an unlock prompt was opened on the Mac and the login waited about 15 s for it. Ask the user to enter the master password there (or run `bwu unlock`), then call again. |
 | `vault_not_configured` | bitwarden-use has no account on this Mac: ask the user to run `bwu login`, or sign in by hand. Answered at once. |
 | `not_a_login_form` | More than one password field on the page (ones scrolled off screen count), or a field labelled as a new password: sign-up, a password change or a reset. Nothing was typed into a password field. Not done automatically. |
 | `value_not_applied` | The account field rejected the typed text (a composing keyboard): ask the user to switch the phone's keyboard to English. |
 | `value_landed_elsewhere` | Typing went into another field; that field was cleared at once. Finish this login by hand with the user. |
+
+Safari, Chrome, Firefox, Edge and system Safari/authentication sheets use the
+current website address exposed in native browser chrome, including bottom
+address bars. WebView content cannot supply that address. The selected entry
+must have a permitted website URI; neither the browser vendor nor the app
+presenting an SSO sheet substitutes for the identity provider's website.
+Default URI matching uses the registrable base domain (including private
+suffix boundaries); per-URI Host, Exact and Never restrictions are retained.
+Exact requires a full address; prefix, regex and unknown match policies are
+unsupported and refuse rather than widen access. HTTPS entries do not match
+explicit HTTP pages. Multiple matching entries still require a choice.
+The browser address is rechecked before password/code placement; a redirect
+outside the selected entry's website scope stops further credential input.
+`matched_app.web_context` identifies this path; `web_sheet` distinguishes a
+system sheet from a standalone browser and `sheet_host` reports only the host,
+never the full URL or its query. This is native accessibility evidence, not a
+browser security-origin API, and requires a complete native tree.
 
 Two-step logins submit the account once, then wait up to eight seconds for a
 usable password/code field rather than treating a settled loading screen as

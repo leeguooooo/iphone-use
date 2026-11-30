@@ -42,8 +42,13 @@ enum Runner {
     Stray,
 }
 
+#[derive(Clone, Copy)]
+enum BrowserAddress { Native, PageOnly, Editing, Conflicting }
+
 #[derive(Default)]
 struct Phone {
+    browser: Option<BrowserAddress>,
+    redirect_after_account: bool,
     search: String,
     /// The page also copies whatever reaches the search box into a "Notes"
     /// field, so a stray value shows in two places.
@@ -100,6 +105,34 @@ impl Phone {
     }
 
     fn tree(&self) -> String {
+        let raw = self.native_tree();
+        let Some(mode) = self.browser else { return raw; };
+        let mut tree: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let root = &mut tree["value"];
+        root["label"] = "Safari".into();
+        let fields = root["children"].take();
+        let host = if self.redirect_after_account && !self.account.is_empty() {
+            "https://attacker.example.org/login"
+        } else { "https://accounts.example.com/login?state=PRIVATE_URL_SENTINEL" };
+        let address = serde_json::json!({"type":"XCUIElementTypeTextField","label":"Address and Search",
+            "value":host,"isFocused":matches!(mode,BrowserAddress::Editing),"isVisible":true,
+            "rect":{"x":20,"y":760,"width":350,"height":44}});
+        let mut children = vec![serde_json::json!({"type":"XCUIElementTypeWebView","children":fields})];
+        if matches!(mode,BrowserAddress::PageOnly) {
+            children[0]["children"].as_array_mut().unwrap().push(address);
+        } else {
+            let mut addresses = vec![address];
+            if matches!(mode,BrowserAddress::Conflicting) {
+                addresses.push(serde_json::json!({"type":"XCUIElementTypeButton","label":"Address",
+                    "value":"https://other.example.org","rect":{"x":20,"y":20,"width":350,"height":44}}));
+            }
+            children.push(serde_json::json!({"type":"XCUIElementTypeToolbar","children":addresses}));
+        }
+        root["children"] = children.into();
+        tree.to_string()
+    }
+
+    fn native_tree(&self) -> String {
         if self.logged_in {
             return r#"{"value":{"type":"XCUIElementTypeApplication","label":"Shop",
                 "rect":{"x":0,"y":0,"width":390,"height":844},"children":[
@@ -429,6 +462,7 @@ fn assert_side_channels_clean() {
     ] {
         assert!(!text.contains(PASSWORD), "{what} leaked the password");
         assert!(!text.contains(USERNAME), "{what} leaked the username");
+        assert!(!text.contains("PRIVATE_URL_SENTINEL"), "{what} leaked the browser query");
     }
     assert!(
         argv.contains("get --raw --reveal e-1"),
@@ -779,4 +813,64 @@ fn an_account_step_reaching_code_reports_code_stage_without_sending_password_or_
         let phone=phone.lock().unwrap();assert_eq!(phone.account_submissions,1);assert!(!phone.login_pressed);
         assert!(phone.password.is_empty());assert!(!phone.received.iter().any(|body|body.contains(PASSWORD)));
     });assert_side_channels_clean();
+}
+
+
+#[test]
+fn safari_and_sso_match_provider_site_without_browser_or_presenter_fallback() {
+    harness();
+    for apps in [r#"[{"bundleId":"com.apple.mobilesafari"}]"#,
+        r#"[{"bundleId":"com.apple.SafariViewService"},{"bundleId":"org.unrelated.presenter"}]"#] {
+        let phone = Arc::new(Mutex::new(Phone {browser:Some(BrowserAddress::Native),..Default::default()}));
+        let runner = scripted_runner_apps(Runner::Native,phone.clone(),apps);
+        let state = build_state_with_runner(runner.url());
+        block(async {
+            let (status,text) = call(&state,"POST","/agent/login",r#"{"submit":false}"#).await;
+            assert_eq!(status,StatusCode::OK,"{text}"); assert_clean("browser login",&text);
+            let result:serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(result["matched_app"]["sheet_host"],"accounts.example.com");
+            assert_eq!(result["matched_app"]["web_context"],true);
+            assert!(!text.contains("PRIVATE_URL_SENTINEL"));
+            let phone = phone.lock().unwrap();
+            assert_eq!(phone.account,USERNAME); assert_eq!(phone.password,PASSWORD);
+        });
+    }
+    assert_side_channels_clean();
+}
+
+#[test]
+fn unproven_browser_address_and_wrong_site_never_receive_credentials() {
+    harness();
+    for (mode,item,error) in [
+        (BrowserAddress::PageOnly,"e-1","web_origin_unproven"),
+        (BrowserAddress::Editing,"e-1","web_origin_unproven"),
+        (BrowserAddress::Conflicting,"e-1","web_origin_unproven"),
+        (BrowserAddress::Native,"e-2","item_not_for_this_app"),
+    ] {
+        let phone = Arc::new(Mutex::new(Phone {browser:Some(mode),..Default::default()}));
+        let runner = scripted_runner_apps(Runner::Native,phone.clone(),r#"[{"bundleId":"com.apple.mobilesafari"}]"#);
+        let state = build_state_with_runner(runner.url());
+        block(async {
+            let (status,text) = call(&state,"POST","/agent/login",&serde_json::json!({"item":item}).to_string()).await;
+            assert!(status.is_client_error(),"{text}"); assert_clean("refused browser login",&text);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["error"],error);
+            assert!(!text.contains("PRIVATE_URL_SENTINEL"));
+        });
+        assert!(phone.lock().unwrap().received.is_empty(),"no credential writes after refusal");
+    }
+}
+
+#[test]
+fn a_browser_redirect_after_account_fill_withholds_password() {
+    harness();
+    let phone = Arc::new(Mutex::new(Phone {browser:Some(BrowserAddress::Native),redirect_after_account:true,..Default::default()}));
+    let runner = scripted_runner_apps(Runner::Native,phone.clone(),r#"[{"bundleId":"com.apple.mobilesafari"}]"#);
+    let state = build_state_with_runner(runner.url());
+    block(async {
+        let (status,text) = call(&state,"POST","/agent/login","{}").await;
+        assert_eq!(status,StatusCode::FORBIDDEN,"{text}"); assert_clean("browser redirect",&text);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["error"],"item_not_for_this_app");
+    });
+    let phone = phone.lock().unwrap(); assert_eq!(phone.account,USERNAME);
+    assert!(phone.password.is_empty()); assert!(!phone.received.iter().any(|s|s.contains(PASSWORD)));
 }

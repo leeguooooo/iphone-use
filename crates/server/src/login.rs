@@ -1294,11 +1294,22 @@ async fn credential_step(w: &mut RunnerClient, budget: Duration) -> Result<Vec<E
 async fn current_entry_context(w:&mut RunnerClient,rows:&[ElementRow],entry:&VaultEntry)->Result<Value,LoginError> {
     let active=w.active_bundles().await.map_err(|_|phone_error("current login context"))?;
     let (bundle,web_sheet)=presenting_app(&active);
-    let host=if web_sheet {sheet_host(rows)} else {None};
-    let app=rows.iter().find(|row|row.kind=="Application").map(|row|row.label.as_str()).unwrap_or("");
     let request=LoginRequest {item:Some(entry.id.clone()),..Default::default()};
-    pick_entry(std::slice::from_ref(entry),&request,bundle.as_deref(),app,host.as_slice())?;
-    Ok(matched_app(bundle.as_deref(),web_sheet,host.as_deref()))
+    if web_sheet {
+        let snapshot=tokio::time::timeout(Duration::from_secs(5),w.browser_snapshot()).await.map_err(|_|missing_web_origin())?.map_err(|_|missing_web_origin())?;
+        if !snapshot.coverage.is_complete()||autofill_sheet_up(&snapshot.rows) {return Err(missing_web_origin());}
+        let expected=read_form(rows);let actual=read_form(&snapshot.rows);
+        if actual.not_a_login() {return Err(not_a_login_form(&snapshot.rows));}
+        if (expected.password.is_some()&&actual.password.is_none())||(expected.code.is_some()&&expected.password.is_none()&&actual.code.is_none()) {
+            return Err(LoginError::new(409,"login_context_changed","the credential form changed during browser address verification; no further credential input was sent"));
+        }
+        let page=crate::login_web::location(&snapshot.rows).ok_or_else(missing_web_origin)?;
+        pick_web_entry(std::slice::from_ref(entry),&request,&page)?;
+        return Ok(matched_app(bundle.as_deref(),true,Some(page.host())));
+    }
+    let app=rows.iter().find(|row|row.kind=="Application").map(|row|row.label.as_str()).unwrap_or("");
+    pick_entry(std::slice::from_ref(entry),&request,bundle.as_deref(),app,&[])?;
+    Ok(matched_app(bundle.as_deref(),false,None))
 }
 
 // ---------------------------------------------------------------------------
@@ -1366,8 +1377,11 @@ const MAX_CODE_REQUESTS: u8 = 2;
 
 /// System view services that present web pages over an app (the in-app
 /// Safari and web sign-in sheets). While one is in front, the vault entry
-/// belongs to the app presenting it, not to the service.
+/// uses the current website URI, not the service or presenter identity.
 const VIEW_SERVICES: &[&str] = &["com.apple.SafariViewService"];
+const BROWSERS: &[&str] = &["com.apple.mobilesafari","com.google.chrome.ios","org.mozilla.ios.Firefox","com.microsoft.msedge"];
+fn view_service(bundle:&str)->bool {VIEW_SERVICES.contains(&bundle)||bundle.starts_with("com.apple.AuthenticationServices")}
+
 
 /// The app to match vault entries for, from the active apps in order (the
 /// one in front first), and whether a web sheet is presenting over it.
@@ -1375,60 +1389,22 @@ const VIEW_SERVICES: &[&str] = &["com.apple.SafariViewService"];
 /// `com.apple.SafariViewService` first and GitHub second.
 fn presenting_app(active: &[String]) -> (Option<String>, bool) {
     match active.first() {
-        Some(first) if VIEW_SERVICES.contains(&first.as_str()) => (
+        Some(first) if view_service(first) => (
             active
                 .iter()
                 .skip(1)
-                .find(|b| !VIEW_SERVICES.contains(&b.as_str()))
+                .find(|b| !view_service(b)&&b.as_str()!="com.apple.springboard"&&!BROWSERS.contains(&b.as_str()))
                 .cloned(),
             true,
         ),
+        Some(first) if BROWSERS.contains(&first.as_str())=>(Some(first.clone()),true),
         first => (first.cloned(), false),
     }
 }
 
-/// The page host a web sheet shows in its address bar (top quarter of the
-/// screen), e.g. `github.com`: the strongest hint for a web sign-in.
-fn sheet_host(rows: &[ElementRow]) -> Option<String> {
-    let height = rows
-        .iter()
-        .find(|r| r.kind == "Application")
-        .map(|r| r.rect[3])
-        .filter(|h| *h > 0.0)?;
-    rows.iter()
-        .filter(|r| r.rect[1] < height * 0.25)
-        .flat_map(|r| [Some(r.label.as_str()), r.value.as_deref()])
-        .flatten()
-        .find_map(|text| {
-            // Safari's address bar reads "\u{200e}github.com": a bidi mark
-            // that trim() keeps (found on hardware), so strip format marks.
-            let text: String = text.chars().filter(|c| !is_format_mark(*c)).collect();
-            let lower = text.trim().to_ascii_lowercase();
-            let looks_like_host = !lower.contains(' ')
-                && lower.contains('.')
-                && lower
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || ".-/:".contains(c))
-                && lower
-                    .trim_start_matches("https://")
-                    .trim_start_matches("http://")
-                    .split('/')
-                    .next()
-                    .and_then(|host| host.rsplit('.').next())
-                    .is_some_and(|tld| {
-                        tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
-                    });
-            looks_like_host.then(|| uri_host(&lower)).flatten()
-        })
-}
-
-/// Invisible bidi and format marks (LRM/RLM, embeddings, isolates, BOM).
-fn is_format_mark(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-    )
-}
+/// Compatibility helper for browser-origin unit fixtures.
+#[cfg(test)]
+fn sheet_host(rows:&[ElementRow])->Option<String> {crate::login_web::location(rows).map(|location|location.host().to_string())}
 
 /// Rank display order only. Never discard a matching account based on its
 /// name or whether its public metadata happens to expose a username.
@@ -1526,6 +1502,25 @@ fn account_matches(row:&ElementRow,username:&Secret)->bool {
     !row.value_unavailable && row.value_truncated!=Some(true) && row.value.as_deref()==Some(username.expose())
 }
 
+fn pick_web_entry<'a>(entries:&'a [VaultEntry],request:&LoginRequest,page:&crate::login_web::Location)->Result<&'a VaultEntry,LoginError> {
+    let bound:Vec<_>=entries.iter().filter(|entry|entry.uris.iter().any(|uri|crate::login_web::uri_matches(uri,page))).collect();
+    let matches:Vec<_>=if let Some(item)=&request.item {
+        let named=by_item(entries,item,request.user.as_deref());
+        if !named.is_empty()&&!named.iter().any(|entry|bound.iter().any(|candidate|candidate.id==entry.id)) {
+            return Err(LoginError::new(403,"item_not_for_this_app","the selected entry has no permitted website URI matching the current browser address")
+                .with("candidates",json!(bound.iter().take(10).map(|entry|entry.public()).collect::<Vec<_>>())));
+        }
+        named.into_iter().filter(|entry|bound.iter().any(|candidate|candidate.id==entry.id)).collect()
+    } else {bound.into_iter().filter(|entry|request.user.as_deref().is_none_or(|user|entry.user.as_deref().is_some_and(|actual|actual.eq_ignore_ascii_case(user.trim())))).collect()};
+    match matches.as_slice() {
+        [one]=>Ok(*one),
+        []=>Err(LoginError::new(404,"no_vault_entry","no entry matches the current browser address; choose an entry whose website URI permits this page")),
+        many=>Err(LoginError::new(409,"ambiguous_vault_entry","several entries match this website; choose item and user explicitly")
+            .with("candidates",json!(many.iter().take(10).map(|entry|entry.public()).collect::<Vec<_>>()))),
+    }
+}
+fn missing_web_origin()->LoginError {LoginError::new(409,"web_origin_unproven","no unique current browser address was exposed outside webpage content; finish navigation or expose the browser address before trying again")}
+
 /// Fill and submit the login form on screen.
 pub async fn sign_in(
     w: &mut RunnerClient,
@@ -1548,9 +1543,15 @@ pub async fn sign_in(
         .find(|r| r.kind == "Application")
         .map(|r| r.label.clone())
         .unwrap_or_default();
-    let active = w.active_bundles().await.unwrap_or_default();
+    let active = w.active_bundles().await.map_err(|_|phone_error("current login context"))?;
     let (bundle, web_sheet) = presenting_app(&active);
-    let page_host = if web_sheet { sheet_host(&rows) } else { None };
+    let web_location=if web_sheet {
+        let snapshot=tokio::time::timeout(Duration::from_secs(5),w.browser_snapshot()).await.map_err(|_|missing_web_origin())?.map_err(|_|missing_web_origin())?;
+        if !snapshot.coverage.is_complete() {return Err(missing_web_origin());}
+        rows=snapshot.rows;
+        Some(crate::login_web::location(&rows).ok_or_else(missing_web_origin)?)
+    } else {None};
+    let page_host=web_location.as_ref().map(|location|location.host().to_string());
     let mut matched = matched_app(bundle.as_deref(), web_sheet, page_host.as_deref());
     let mut form = read_form(&rows);
     if form.not_a_login() {
@@ -1573,17 +1574,14 @@ pub async fn sign_in(
     }
 
     let entries = vault.entries().await?;
-    let entry = pick_entry(
-        &entries,
-        request,
-        bundle.as_deref(),
-        &app_name,
-        page_host.as_slice(),
-    )
-    .map_err(|e| e.with("matched_app", matched.clone()))?
-    .clone();
+    let entry=if let Some(page)=web_location.as_ref() {pick_web_entry(&entries,request,page)} else {
+        pick_entry(&entries,request,bundle.as_deref(),&app_name,page_host.as_slice())
+    }.map_err(|error|error.with("matched_app",matched.clone()))?.clone();
     drop(entries);
     let credentials = vault.credentials(&entry.id).await?;
+    // Vault unlock/retrieval can outlive a navigation. Bind the first account
+    // write to fresh native browser evidence as well as later password/code.
+    if web_sheet {matched=current_entry_context(w,&rows,&entry).await?;}
     let submit = request.submit.unwrap_or(true);
     let mut filled: Vec<&str> = Vec::new();
     let mut account_already_present=false;
@@ -1888,7 +1886,7 @@ fn not_a_login_form(rows: &[ElementRow]) -> LoginError {
 /// Which app the vault entry was matched for, reported with the result: the
 /// app presenting a web sheet stands in for the sheet's view service.
 fn matched_app(bundle: Option<&str>, web_sheet: bool, sheet_host: Option<&str>) -> Value {
-    json!({ "bundle": bundle, "web_sheet": web_sheet, "sheet_host": sheet_host })
+    json!({ "bundle": bundle, "web_context":web_sheet, "web_sheet": web_sheet&&!bundle.is_some_and(|bundle|BROWSERS.contains(&bundle)), "sheet_host": sheet_host })
 }
 
 fn done(
@@ -2147,6 +2145,20 @@ pub fn mail_code(stdout: &[u8], from: Option<&str>) -> Option<Secret> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_safari_uses_the_website_and_never_the_browser_or_presenter_vault_identity() {
+        assert_eq!(presenting_app(&["com.apple.mobilesafari".into()]),(Some("com.apple.mobilesafari".into()),true));
+        let rows=vec![ElementRow {kind:"Application".into(),label:"Safari".into(),rect:[0.0,0.0,390.0,844.0],..Default::default()},
+            ElementRow {kind:"Button".into(),label:"Address".into(),value:Some("accounts.google.com".into()),rect:[20.0,760.0,350.0,44.0],..Default::default()}];
+        let page=crate::login_web::location(&rows).unwrap();
+        let entries=vec![entry("google","Provider","me@example.test",&["https://google.com"]),entry("apple","Safari","other@example.test",&["https://apple.com"])];
+        assert_eq!(pick_web_entry(&entries,&LoginRequest::default(),&page).unwrap().id,"google");
+        let request=LoginRequest {item:Some("apple".into()),..Default::default()};
+        assert_eq!(pick_web_entry(&entries,&request,&page).unwrap_err().error,"item_not_for_this_app");
+        let mut multiple=entries;multiple.push(entry("another","Another provider account","other@example.test",&["https://accounts.google.com"]));
+        assert_eq!(pick_web_entry(&multiple,&LoginRequest::default(),&page).unwrap_err().error,"ambiguous_vault_entry");
+    }
 
     #[test]
     fn plain_password_and_unproven_code_fields_never_become_username_fields() {
