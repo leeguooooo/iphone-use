@@ -70,3 +70,5 @@ pub use ::core as core_crate;
 pub mod observation;
 
 pub mod image_assertion;
+
+mod login_code;

@@ -1177,6 +1177,43 @@ returns `account_submitted:true`, `password_submitted:false` and
 `retry_safe:false`: inspect the current page before another full login attempt.
 An account transition to an OTP page returns `needs_code` for `code_via`.
 
+OTP entry supports one explicitly identified field or one unambiguous horizontal
+row of 4–8 digit-sized TextFields under an OTP-specific prompt/field description.
+AX order may run left-to-right or right-to-left. Password/passcode lookalikes,
+postal/promotional codes, CAPTCHA and ambiguous grids are not used as OTP or
+fallback username fields. A complete current source and complete live lookup
+are required before placement. A multi-box code must have one ASCII digit per
+box, otherwise `code_length_mismatch` returns before input.
+
+All original boxes are cleared before a new prefix is entered. Each digit is
+written to its original live reference and verified; previous digits and the
+current layout are checked before proceeding. An acknowledged empty web write
+may use one selected-field guarded keyboard binding. Uncertain writes never
+trigger unbound keyboard fallback or another method. A capable Runner's complete
+value contract is used for verification; truncated/unavailable values cannot
+be promoted to proof. Multi-box work has a 30-second budget.
+
+`code_entry_unverified` returns `verified_digits` and `retry_safe:false` and stops
+before more digits or submit. `auto_advanced:true` means the original code form
+left after the final acknowledged write; it is not a claim that authentication
+succeeded. The last digit may lack readback proof, so `verified_digits` can be
+less than the number of boxes. Code submission hides the keyboard only through
+non-submitting affordances, then rechecks the code form and binds the exact
+button/frame. `code_submit_unproven` stops with entered-digit metadata instead
+of trying another button. No extra Continue is tapped after a known automatic
+transition. `code_field_still_visible` reports actual field presence even when
+no explicit submit was sent. Automatic TOTP replies use `verified_code_digits`
+and `code_auto_advanced` for the corresponding delivery evidence.
+
+The code session retains the selected entry's public metadata; app/page binding
+is checked before retrieval and again afterward. SMS/mail code completion does
+not reopen the vault just to recover metadata. The session clock starts before
+a submit can cause an incoming code, and invalid/unproven code forms do not
+consume the two permitted retrieval attempts. No code or seed is returned in
+responses, logs or process arguments. Current Native Runner capabilities are
+needed when legacy setters cannot establish the original field's state.
+
+
 
 Existing-account login only: never sign-up, password changes or payment, and a
 push approval on another device needs the user.
