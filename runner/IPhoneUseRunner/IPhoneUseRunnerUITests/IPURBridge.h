@@ -23,6 +23,7 @@ FOUNDATION_EXPORT NSString *const IPURTreeErrorKey;      // NSString
 FOUNDATION_EXPORT NSString *const IPURTreeNodeCountKey;  // NSNumber
 FOUNDATION_EXPORT NSString *const IPURTreeDepthKey;      // NSNumber: the accepted request depth
 FOUNDATION_EXPORT NSString *const IPURTreeTruncatedKey;  // NSNumber(BOOL)
+FOUNDATION_EXPORT NSString *const IPURTreeBudgetExhaustedKey; // NSNumber(BOOL): no further AX requests
 FOUNDATION_EXPORT NSString *const IPURTreeExtensionCallsKey; // NSNumber: re-rooted follow-up requests
 /// Node key holding the live XCAccessibilityElement, present only in trees requested with
 /// `includeElements:YES`. Never JSON-serialize such a tree.
@@ -158,6 +159,17 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
                                    extensionCallLimit:(NSInteger)extensionCallLimit
                                           rememberKey:(nullable NSString *)rememberKey
                                       includeElements:(BOOL)includeElements;
+
+/// Cooperative work budget for a source read. A blocking AX request cannot be
+/// cancelled here; once it returns, an expired budget prevents further depth
+/// retries or frontier requests. Zero preserves the existing unbudgeted callers.
++ (NSDictionary<NSString *, id> *)runnerTreeForAXElement:(id)axElement
+                                             maxDepth:(NSInteger)maxDepth
+                                             maxNodes:(NSInteger)maxNodes
+                                   extensionCallLimit:(NSInteger)extensionCallLimit
+                                          rememberKey:(nullable NSString *)rememberKey
+                                      includeElements:(BOOL)includeElements
+                                             budgetMs:(NSInteger)budgetMs;
 
 /// Optional, element-only AX editable attribute. nil means unavailable, never true.
 + (nullable NSNumber *)editableStateForAXElement:(id)element

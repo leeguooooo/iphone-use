@@ -25,6 +25,7 @@ NSString *const IPURTreeErrorKey = @"error";
 NSString *const IPURTreeNodeCountKey = @"nodeCount";
 NSString *const IPURTreeDepthKey = @"depth";
 NSString *const IPURTreeTruncatedKey = @"truncated";
+NSString *const IPURTreeBudgetExhaustedKey = @"budgetExhausted";
 NSString *const IPURTreeExtensionCallsKey = @"extensionCalls";
 NSString *const IPURNodeAXElementKey = @"__axElement";
 
@@ -1102,6 +1103,22 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
                                           rememberKey:(nullable NSString *)rememberKey
                                       includeElements:(BOOL)includeElements
 {
+  return [self runnerTreeForAXElement:axElement maxDepth:maxDepth maxNodes:maxNodes
+                  extensionCallLimit:extensionCallLimit rememberKey:rememberKey
+                      includeElements:includeElements budgetMs:0];
+}
+
++ (NSDictionary<NSString *, id> *)runnerTreeForAXElement:(id)axElement
+                                             maxDepth:(NSInteger)maxDepth
+                                             maxNodes:(NSInteger)maxNodes
+                                   extensionCallLimit:(NSInteger)extensionCallLimit
+                                          rememberKey:(nullable NSString *)rememberKey
+                                      includeElements:(BOOL)includeElements
+                                             budgetMs:(NSInteger)budgetMs
+{
+  // Monotonic, shared by the depth ladder and all frontier expansion calls.
+  NSTimeInterval deadline = budgetMs > 0 ? NSProcessInfo.processInfo.systemUptime + budgetMs / 1000.0 : 0;
+  BOOL (^expired)(void) = ^BOOL { return deadline > 0 && NSProcessInfo.processInfo.systemUptime >= deadline; };
   maxDepth = MAX(1, maxDepth);
   maxNodes = MAX(1, maxNodes);
   NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@(maxDepth)];
@@ -1131,6 +1148,7 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
   NSInteger acceptedDepth = 0;
   NSString *lastError = @"AX snapshot request failed";
   for (NSNumber *depth in depths) {
+    if (expired()) break;
     NSString *error = nil;
     root = [self requestSnapshotForElement:axElement maxDepth:depth.integerValue maxNodes:maxNodes error:&error];
     if (root != nil) {
@@ -1141,7 +1159,8 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
     NSLog(@"ipu-runner: ax snapshot rejected at depth %ld: %@", (long)depth.integerValue, lastError);
   }
   if (root == nil) {
-    return @{IPURTreeOkKey: @NO, IPURTreeErrorKey: lastError};
+    return @{IPURTreeOkKey: @NO, IPURTreeErrorKey: lastError,
+             IPURTreeBudgetExhaustedKey: @(expired())};
   }
   if (rememberKey != nil && acceptedDepth < maxDepth) {
     @synchronized(IPURAcceptedDepths()) {
@@ -1165,7 +1184,7 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
   while (frontiers.count > 0) {
     // A depth-one request can only return its root, so re-rooting cannot
     // establish whether this frontier has children. Keep coverage partial.
-    if (acceptedDepth <= 1 || calls >= extensionCallLimit || walk.nodeCount >= maxNodes) {
+    if (expired() || acceptedDepth <= 1 || calls >= extensionCallLimit || walk.nodeCount >= maxNodes) {
       walk.truncated = YES;
       break;
     }
@@ -1202,6 +1221,7 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
     IPURTreeDepthKey: @(acceptedDepth),
     IPURTreeTruncatedKey: @(walk.truncated),
     IPURTreeExtensionCallsKey: @(calls),
+    IPURTreeBudgetExhaustedKey: @(expired()),
   };
 }
 
