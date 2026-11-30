@@ -202,7 +202,7 @@ extension RunnerTests {
   /// The foreground app's tree with live AX elements on every node.
   func foregroundTree(_ target: Foreground? = nil) throws -> UINode {
     let target = target ?? foreground()
-    if let element = target.element {
+    if let element = try target.checkedElement() {
       let tree = IPURBridge.runnerTree(
         forAXElement: element, maxDepth: Self.defaultMaxDepth, maxNodes: Self.defaultMaxNodes,
         extensionCallLimit: Self.defaultExtensionCalls,
@@ -212,7 +212,7 @@ extension RunnerTests {
       }
       NSLog("ipu-runner: element tree via private AX failed: %@", tree[IPURTreeErrorKey] as? String ?? "?")
     }
-    let application = target.application
+    let application = try target.checkedApplication()
     var snapshot: XCUIElementSnapshot?
     var failure: Error?
     IPURBridge.performWithoutQuiescence(application) {

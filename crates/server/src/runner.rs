@@ -904,9 +904,12 @@ impl RunnerClient {
             .get(url)
             .send_signed(&self.auth)
             .await
-            .context("GET /source")?
-            .error_for_status()
-            .context("/source status")?;
+            .context("GET /source")?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(RunnerHttpError::from_body("GET /source", status, &body).into());
+        }
         // The native runner checks for a system alert in the same pass
         // (`X-IPU-Alert`), so the alert probe after this read costs nothing.
         let alert = response
@@ -2551,11 +2554,8 @@ impl RunnerClient {
             .get(url)
             .send_signed(&self.auth)
             .await
-            .context("GET /source (bounded)")?
-            .error_for_status()
-            .context("/source (bounded) status")?;
-        let body = response.text().await.context("parse /source (bounded)")?;
-        let tree = parse_runner_value(&body, "GET /source (bounded)")?;
+            .context("GET /source (bounded)")?;
+        let tree = ensure_runner_success(response, "GET /source (bounded)").await?;
         // Read without `isVisible`, like a lite read: visibility is geometric.
         self.lite_source = true;
         Ok(self.rows_from_tree(&tree, true))

@@ -15776,7 +15776,20 @@ fn remember_page(
     Some(snapshot)
 }
 
+fn foreground_unproven(error: &anyhow::Error) -> bool {
+    crate::runner::runner_http_error(error).is_some_and(|error|
+        error.status == reqwest::StatusCode::CONFLICT && error.code.as_deref() == Some("foreground_unproven"))
+}
+
+fn foreground_read_refusal() -> Response {
+    json_response(StatusCode::CONFLICT, serde_json::json!({
+        "ok":false,"elements":[],"error":"foreground_unproven","outcome":"not_sent","retry_safe":true,
+        "hint":"The visible foreground process could not be proven, so no application tree was returned. Close the floating overlay or bring the intended app fully to the foreground, then read again. The runner was not restarted."
+    }))
+}
+
 fn first_read_failed(state: &AppState, error: &anyhow::Error) -> Response {
+    if foreground_unproven(error) { return foreground_read_refusal(); }
     tracing::warn!("list read failed before any swipe: {error:#}");
     mark_runner_read_path_unactionable(state);
     json_response(
@@ -18841,6 +18854,9 @@ async fn agent_elements_inner(
             match attempt {
                 Ok(rows) => break rows,
                 Err(error) => {
+                    // An overlay ambiguity is not a dead session. Do not
+                    // queue alert probes or rebuild/retry the same AX query.
+                    if foreground_unproven(&error) { return Err(error); }
                     let error = format!("{error:#}");
                     source_failures += 1;
                     if first_source_error.is_none() {
@@ -18935,6 +18951,7 @@ async fn agent_elements_inner(
     }
     let (rows, screen, alert, geometric, coverage) = match result {
         Ok(Ok(result)) => result,
+        Ok(Err(error)) if foreground_unproven(&error) => return foreground_read_refusal(),
         Ok(Err(error)) if error.downcast_ref::<BlockingAlert>().is_some() => {
             // The phone is fine; an alert is waiting for an answer.
             let BlockingAlert(alert) = error.downcast::<BlockingAlert>().expect("checked above");

@@ -126,3 +126,56 @@ fn an_alert_action_asks_again_after_a_read_said_no_alert() {
         assert_eq!(pressed.load(Ordering::SeqCst), 1, "the named button was pressed");
     });
 }
+
+#[test]
+fn an_unproven_foreground_is_named_once_without_session_recovery_or_degradation() {
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    block(async {
+        let ambiguous = Arc::new(AtomicBool::new(true));
+        let sources = Arc::new(AtomicUsize::new(0));
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let alerts = Arc::new(AtomicUsize::new(0));
+        let (a,s,c,p) = (ambiguous.clone(),sources.clone(),sessions.clone(),alerts.clone());
+        let runner = mock_runner(move |request, _| {
+            if request.starts_with("POST /session ") {
+                c.fetch_add(1,Ordering::Relaxed);
+                return Some((Duration::ZERO,r#"{"value":{"sessionId":"SESSION"}}"#.into()));
+            }
+            if request.contains("/alert/") { p.fetch_add(1,Ordering::Relaxed); }
+            if request.contains("/source") {
+                s.fetch_add(1,Ordering::Relaxed);
+                let (status, body) = if a.load(Ordering::Relaxed) {
+                    ("409 Conflict",r#"{"value":{"error":"foreground_unproven","message":"distributed hits do not prove the foreground app"}}"#)
+                } else {
+                    ("200 OK",r#"{"value":{"type":"XCUIElementTypeApplication","label":"Settings","rect":{"x":0,"y":0,"width":390,"height":844},"children":[]}}"#)
+                };
+                return Some((Duration::ZERO,format!(
+                    "HTTP/1.1 {status}\r\nX-IPU-Alert: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())));
+            }
+            Some((Duration::ZERO,r#"{"value":null}"#.into()))
+        });
+        let state = build_state_with_runner(runner.url());
+        state.runner_actionable.store(true,Ordering::Release);
+        let app = server::http::router(state.clone());
+        let request = || Request::builder().uri("/agent/elements").body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(),StatusCode::CONFLICT);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"],"foreground_unproven","{body}");
+        assert_eq!(body["ok"],false);
+        assert_eq!(body["elements"],serde_json::json!([]));
+        assert!(state.runner_actionable.load(Ordering::Acquire));
+        assert!(!state.runner_read_degraded.load(Ordering::Acquire));
+        assert_eq!(sources.load(Ordering::Relaxed),1,"no source retry");
+        assert_eq!(alerts.load(Ordering::Relaxed),0,"no alert probe");
+        assert_eq!(sessions.load(Ordering::Relaxed),0,"the read opens no session");
+        ambiguous.store(false,Ordering::Relaxed);
+        let response = app.oneshot(request()).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["elements"][0]["label"],"Settings","{body}");
+        assert_eq!(sessions.load(Ordering::Relaxed),0,"next read recovers without creating a session");
+    });
+}

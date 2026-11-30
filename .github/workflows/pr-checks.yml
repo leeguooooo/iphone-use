@@ -127,6 +127,11 @@ jobs:
       - name: Native snapshot coverage boundaries (synthetic AX, no UI)
         run: python3 -I scripts/test-native-snapshot-coverage.py
 
+      - name: Native foreground selection and process guards (synthetic AX, no UI)
+        run: |
+          python3 -I scripts/test-native-foreground.py
+          python3 -I scripts/test-native-foreground-guards.py
+
       - name: Native subtree and action evidence (synthetic AX, no UI)
         run: python3 -I scripts/test-native-element-evidence.py
 
