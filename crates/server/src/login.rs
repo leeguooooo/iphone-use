@@ -496,7 +496,8 @@ fn host_matches(entry_host: &str, app_host: &str) -> bool {
 
 /// Vault entries for the app in front, best evidence first: an `iosapp://`
 /// URI naming the bundle, then a web host the bundle implies, then the app's
-/// display name in the entry name. Only the strongest non-empty tier counts.
+/// display name in the entry name. Keep every matching entry: ranking is
+/// presentation order, never permission to choose an account for the user.
 pub fn candidates<'a>(
     entries: &'a [VaultEntry],
     bundle: Option<&str>,
@@ -528,10 +529,7 @@ pub fn candidates<'a>(
             }
         }
     }
-    tiers
-        .into_iter()
-        .find(|tier| !tier.is_empty())
-        .unwrap_or_default()
+    tiers.into_iter().flatten().collect()
 }
 
 /// The entry an explicit `item` (id or name) and optional `user` name.
@@ -712,7 +710,7 @@ pub struct Form {
     pub account: Option<usize>,
     pub password: Option<usize>,
     pub code: Option<usize>,
-    /// More than one password field means sign-up or a password change.
+    /// Multiple password fields make automatic credential placement ambiguous.
     /// Counted over the whole page, off-screen fields included.
     pub secure_fields: usize,
     /// A password field labelled as a new or repeated password: a reset page
@@ -721,7 +719,7 @@ pub struct Form {
 }
 
 impl Form {
-    /// Sign-up, a password change or a reset: never filled automatically.
+    /// Ambiguous password fields or a new-password page: never autofilled.
     pub fn not_a_login(&self) -> bool {
         self.secure_fields >= 2 || self.sets_password
     }
@@ -1395,49 +1393,16 @@ fn is_format_mark(c: char) -> bool {
     )
 }
 
-/// Among equally good matches, the entries named after the page host itself
-/// (`github.com` beats an entry that merely lists github.com among its URIs,
-/// e.g. a token entry for another tool). Unchanged when none or all are.
-fn prefer_named_after_host<'a>(
-    found: Vec<&'a VaultEntry>,
-    hosts: &[String],
-) -> Vec<&'a VaultEntry> {
-    if found.len() < 2 || hosts.is_empty() {
-        return found;
-    }
-    let named: Vec<&VaultEntry> = found
-        .iter()
-        .copied()
-        .filter(|e| {
-            let name = e.name.trim().to_ascii_lowercase();
-            let name = name.trim_start_matches("www.");
-            hosts.iter().any(|h| h.trim_start_matches("www.") == name)
-        })
-        .collect();
-    if named.is_empty() {
-        found
-    } else {
-        named
-    }
-}
-
-/// Among equally good matches, entries that hold a username: a site's
-/// second entry often keeps only its one-time code (GitHub: one entry with
-/// the account and TOTP, one with the TOTP alone).
-fn prefer_with_username(found: Vec<&VaultEntry>) -> Vec<&VaultEntry> {
-    if found.len() < 2 {
-        return found;
-    }
-    let with_user: Vec<&VaultEntry> = found
-        .iter()
-        .copied()
-        .filter(|e| e.user.as_deref().is_some_and(|u| !u.trim().is_empty()))
-        .collect();
-    if with_user.is_empty() {
-        found
-    } else {
-        with_user
-    }
+/// Rank display order only. Never discard a matching account based on its
+/// name or whether its public metadata happens to expose a username.
+fn order_candidates<'a>(mut found: Vec<&'a VaultEntry>, hosts: &[String]) -> Vec<&'a VaultEntry> {
+    found.sort_by_key(|entry| {
+        let name = entry.name.trim().to_ascii_lowercase();
+        let named = hosts.iter().any(|host| host.trim_start_matches("www.") == name.trim_start_matches("www."));
+        let has_user = entry.user.as_deref().is_some_and(|user| !user.trim().is_empty());
+        (!named, !has_user)
+    });
+    found
 }
 
 fn pick_entry<'a>(
@@ -1481,10 +1446,7 @@ fn pick_entry<'a>(
             }
         }
         None => {
-            let found = prefer_with_username(prefer_named_after_host(
-                candidates(entries, bundle, app_name, extra_hosts),
-                extra_hosts,
-            ));
+            let found = order_candidates(candidates(entries, bundle, app_name, extra_hosts), extra_hosts);
             match &request.user {
                 Some(user) => found
                     .into_iter()
@@ -1551,7 +1513,7 @@ pub async fn sign_in(
     let matched = matched_app(bundle.as_deref(), web_sheet, page_host.as_deref());
     let mut form = read_form(&rows);
     if form.not_a_login() {
-        return Err(not_a_login_form());
+        return Err(not_a_login_form(&rows));
     }
     if form.account.is_none() && form.password.is_none() {
         return Err(if form.code.is_some() {
@@ -1603,7 +1565,7 @@ pub async fn sign_in(
             rows = w.elements().await.map_err(|_| phone_error("screen read"))?;
             form = read_form(&rows);
             if form.not_a_login() {
-                return Err(not_a_login_form());
+                return Err(not_a_login_form(&rows));
             }
         }
     }
@@ -1659,7 +1621,7 @@ pub async fn sign_in(
         rows = next_screen(w, &before, Duration::from_secs(6)).await;
         form = read_form(&rows);
         if form.not_a_login() {
-            return Err(not_a_login_form());
+            return Err(not_a_login_form(&rows));
         }
     }
     let mut submitted = false;
@@ -1734,12 +1696,22 @@ fn remember_session(entry: &VaultEntry) {
     });
 }
 
-fn not_a_login_form() -> LoginError {
+fn not_a_login_form(rows: &[ElementRow]) -> LoginError {
+    let form = read_form(rows);
+    let fields: Vec<Value> = rows.iter().enumerate().filter(|(_, row)|
+        row.kind == "SecureTextField" && row.rect[2] > 0.0 && row.rect[3] > 0.0 && !token_field(row))
+        .take(16).map(|(index, row)| json!({
+            "index":index,"kind":row.kind,"rect":row.rect,"visible":row.visible,
+            "new_password":sets_a_password(row)
+        })).collect();
     LoginError::new(
         422,
         "not_a_login_form",
-        "this page has more than one password field, counting ones scrolled off screen, or a new-password field (sign-up, a password change or a reset); no password was typed. Only an existing account's login is filled: fill a password-change form by hand with the user",
+        "this page has more than one password field, counting ones scrolled off screen, or a new-password field; no password was typed. password_fields identifies the blocking rows without values or labels. Only an existing account's login is filled; finish signup or password changes with a private user handoff",
     )
+    .with("reason", json!(if form.sets_password { "new_password_field" } else { "multiple_password_fields" }))
+    .with("secure_fields", json!(form.secure_fields))
+    .with("password_fields", json!(fields))
 }
 
 /// Which app the vault entry was matched for, reported with the result: the
@@ -2145,7 +2117,7 @@ mod tests {
     }
 
     #[test]
-    fn the_strongest_tier_wins_and_ties_stay_ambiguous() {
+    fn every_matching_tier_remains_visible_for_account_selection() {
         let entries = vec![
             entry("1", "Taobao", "a@b.com", &["https://login.taobao.com"]),
             entry("2", "淘宝 old", "c@d.com", &[]),
@@ -2154,10 +2126,10 @@ mod tests {
         let found = candidates(&entries, Some("com.taobao.taobao4iphone"), "淘宝", &[]);
         assert_eq!(
             found.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-            vec!["1"]
+            vec!["1", "2"]
         );
         let found = candidates(&entries, Some("com.other.app"), "Other", &[]);
-        assert_eq!(found[0].id, "3", "an iosapp:// URI beats a name");
+        assert_eq!(found[0].id, "3", "an iosapp:// URI is listed first");
         let found = candidates(&entries, Some("cn.unknown.app"), "淘宝", &[]);
         assert_eq!(found[0].id, "2", "the display name is the last resort");
         assert!(candidates(&entries, None, "x", &[]).is_empty());
@@ -2203,7 +2175,7 @@ mod tests {
         assert_eq!(sheet_host(&rows).as_deref(), Some("github.com"));
         assert_eq!(sheet_host(&rows[..2]), None);
         // GitHub keeps two vault entries: the account with its TOTP, and the
-        // TOTP alone. The sheet's host finds both; the one with a username wins.
+        // TOTP alone. Both stay visible: a username is not account selection.
         let entries = vec![
             entry("a", "github.com", "me@x.com", &["https://github.com/login"]),
             VaultEntry {
@@ -2221,24 +2193,16 @@ mod tests {
             &["github.com".into()],
         );
         assert_eq!(found.len(), 2);
-        let picked = prefer_with_username(found);
+        let picked = order_candidates(found, &["github.com".into()]);
         assert_eq!(
             picked.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-            vec!["a"]
+            vec!["a", "b"]
         );
         let request = LoginRequest::default();
-        let one = pick_entry(
-            &entries,
-            &request,
-            Some("com.github.stormbreaker.prod"),
-            "",
-            &[],
-        )
-        .unwrap();
-        assert_eq!(
-            one.id, "a",
-            "the presenting app's bundle implies github.com"
-        );
+        let error = pick_entry(&entries, &request, Some("com.github.stormbreaker.prod"), "", &[]).err().unwrap();
+        assert_eq!(error.error, "ambiguous_vault_entry");
+        let selected = LoginRequest { user: Some("me@x.com".into()), ..Default::default() };
+        assert_eq!(pick_entry(&entries, &selected, Some("com.github.stormbreaker.prod"), "", &[]).unwrap().id, "a");
     }
 
     #[test]
@@ -2331,15 +2295,10 @@ mod tests {
             ),
         ];
         let request = LoginRequest::default();
-        let one = pick_entry(
-            &entries,
-            &request,
-            Some("com.github.stormbreaker.prod"),
-            "",
-            &["github.com".into()],
-        )
-        .unwrap();
-        assert_eq!(one.id, "gh", "the entry named after the page host wins");
+        let error = pick_entry(&entries, &request, Some("com.github.stormbreaker.prod"), "", &["github.com".into()])
+            .err().unwrap();
+        assert_eq!(error.error, "ambiguous_vault_entry", "a host-named entry cannot hide another account");
+        assert_eq!(error.extra["candidates"].as_array().unwrap().len(), 2);
         // Without a page host nothing breaks the tie: still ambiguous.
         let tied = pick_entry(
             &entries,
@@ -2349,6 +2308,38 @@ mod tests {
             &[],
         );
         assert!(tied.is_err());
+    }
+
+    #[test]
+    fn blocked_password_fields_are_identified_without_exposing_values() {
+        let mut visible = row("SecureTextField", "Current password", 200.0);
+        visible.value = Some("sensitive-password-text".into());
+        let mut offscreen = row("SecureTextField", "New password", 1200.0);
+        offscreen.visible = Some(false);
+        offscreen.value = Some("other-sensitive-text".into());
+        let error = not_a_login_form(&[visible, offscreen]);
+        assert_eq!(error.error, "not_a_login_form");
+        assert_eq!(error.extra["secure_fields"], 2);
+        assert_eq!(error.extra["reason"], "new_password_field");
+        assert_eq!(error.extra["password_fields"][1]["index"], 1);
+        assert_eq!(error.extra["password_fields"][1]["visible"], false);
+        let report = error.extra.to_string();
+        assert!(!report.contains("sensitive") && !report.contains("Current password"));
+    }
+
+    #[test]
+    fn a_higher_ranked_account_never_silently_hides_other_app_matches() {
+        let entries = vec![
+            entry("ios", "Example", "first@example.test", &["iosapp://com.example.app"]),
+            entry("web", "Example web", "second@example.test", &["https://example.com"]),
+            entry("name", "Example old", "third@example.test", &[]),
+        ];
+        let error = pick_entry(&entries, &LoginRequest::default(), Some("com.example.app"), "Example", &["example.com".into()])
+            .err().unwrap();
+        assert_eq!(error.error, "ambiguous_vault_entry");
+        assert_eq!(error.extra["candidates"].as_array().unwrap().len(), 3);
+        let request = LoginRequest { item: Some("web".into()), ..Default::default() };
+        assert_eq!(pick_entry(&entries, &request, Some("com.example.app"), "Example", &["example.com".into()]).unwrap().id, "web");
     }
 
     #[test]
