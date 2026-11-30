@@ -665,3 +665,32 @@ fn missing_contract_and_revoked_scope_never_publish_a_value() {
         }
     }
 }
+
+#[test]
+fn apps_without_query_uses_the_installed_inventory_route_on_the_wire() {
+    let daemon = ScriptedDaemon::start("200 OK", br#"{"apps":[{"bundle":"com.example.notes","name":"Notes"}]}"#.to_vec());
+    let mut child = McpChild::start(&daemon.url);
+    child.send(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
+    let tools = child.read_reply(2);
+    let apps = tools["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "phone_apps").unwrap();
+    assert!(!apps["inputSchema"]["required"].as_array().is_some_and(|items| items.iter().any(|item| item == "query")));
+    let reply = child.call_tool(3,"phone_apps",serde_json::json!({}));
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["apps"][0]["bundle"], "com.example.notes");
+    let requests = daemon.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].starts_with("GET /agent/apps ") || requests[0].starts_with("GET /agent/apps? "), "{requests:?}");
+    assert!(!requests[0].contains("query="), "{requests:?}");
+}
+
+#[test]
+fn auth_rate_limit_preserves_a_safe_retry_over_mcp_stdio() {
+    let daemon = ScriptedDaemon::start("429 Too Many Requests", b"too many attempts".to_vec());
+    let mut child = McpChild::start(&daemon.url);
+    let reply = child.call_tool(2,"phone_run_steps",serde_json::json!({"steps":[{"kind":"tap","x":0.5,"y":0.5}]}));
+    let value = &reply["result"]["structuredContent"];
+    assert_eq!(value["error"], "auth_rate_limited", "{reply}");
+    assert_eq!(value["outcome"], "not_sent");
+    assert_eq!(value["retry_safe"], true);
+    assert_eq!(daemon.requests.lock().unwrap().len(), 1);
+}

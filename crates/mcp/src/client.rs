@@ -591,8 +591,14 @@ impl DaemonClient {
         country: Option<&str>,
         limit: Option<usize>,
     ) -> anyhow::Result<DaemonResponse> {
-        let mut params: Vec<(&str, String)> = vec![("query", query.to_string())];
-        if let Some(source) = source {
+        let list_installed = query.trim().is_empty();
+        if list_installed {
+            anyhow::ensure!(matches!(source, None | Some("auto" | "installed")) && country.is_none() && limit.is_none(),
+                "without query, phone_apps lists the installed inventory; omit country/limit and use source=installed or omit source");
+        }
+        let mut params: Vec<(&str, String)> = if list_installed { Vec::new() }
+            else { vec![("query", query.to_string())] };
+        if let Some(source) = source.filter(|_| !list_installed) {
             params.push(("source", source.to_string()));
         }
         if let Some(country) = country {
@@ -1226,6 +1232,8 @@ impl DaemonResponse {
 /// element tree keeps its structure.
 pub async fn read_response(resp: reqwest::Response) -> anyhow::Result<DaemonResponse> {
     let status = resp.status();
+    let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
     let mut resp = resp;
     let mut buffer: Vec<u8> = Vec::new();
     let mut too_large = false;
@@ -1242,6 +1250,12 @@ pub async fn read_response(resp: reqwest::Response) -> anyhow::Result<DaemonResp
     // must never be able to answer `ok:true` or `retry_safe:true`.
     let json = if too_large {
         None
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS && buffer == b"too many attempts" {
+        // Historical daemon auth gates send this exact plain-text response
+        // before entering a runner route. Do not infer this from status alone:
+        // an arbitrary proxy/runner 429 may follow a dispatched mutation.
+        Some(serde_json::json!({"ok":false,"error":"auth_rate_limited",
+            "outcome":"not_sent","retry_safe":true,"retry_after_secs":retry_after.unwrap_or(30)}))
     } else {
         serde_json::from_slice(&buffer).ok()
     };
