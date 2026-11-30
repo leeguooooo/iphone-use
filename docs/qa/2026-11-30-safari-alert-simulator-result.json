@@ -1,0 +1,156 @@
+{
+  "scope": "simulator_only",
+  "production_revision": "d54a57bac415dc3d787c44ef5c89d54fe726597b",
+  "xcode": "27.2 (27B52)",
+  "sdk": "iPhoneSimulator27.2",
+  "runtime": "iOS 27.2 (24B8117)",
+  "device_profile": "iPhone 17 Pro Max",
+  "run_id": "912f95cf-d1cc-4ea6-b338-31ed6907e2a2",
+  "simulator_udid": "51C406BA-703B-4AD5-8339-92584B95AA91",
+  "passed": true,
+  "native_alert_posts_logged": 12,
+  "full_source_shape_verified": false,
+  "physical_device_acceptance": false,
+  "cleanup_errors": [],
+  "sha256": {
+    "script_sha256": "295663c3292ff3244d3e09a73248d835e3f349f89ba7b54feb8db2b8d319f052",
+    "recipe_sha256": "b451ce398fa218d683575378eb95649465ac9fa2908bbc95c13c3bad146d2f25",
+    "runner_binary_sha256": "2181ec7bd39f0c308ed3e194ecc41c73402cbfc9219b2d9b6adb8317dfdf10e4",
+    "daemon_sha256": "a1d5c2c9bdf45d5cb13b2f5d2866a4fe1fa231bfe247dd3a691c264d7471a17a",
+    "mcp_sha256": "511b458a8189f2757e0398050500f86637708a00382cfa58734c46f25f1d21ef"
+  },
+  "cases": [
+    {
+      "mode": "alert",
+      "action": "dismiss",
+      "default_observe": false,
+      "mcp_ok": true,
+      "applied_actions": 1,
+      "native_after_status": 404,
+      "callback_count": 1,
+      "callback_answer": "closed",
+      "passed": true
+    },
+    {
+      "mode": "confirm",
+      "action": "dismiss",
+      "default_observe": false,
+      "mcp_ok": true,
+      "applied_actions": 1,
+      "native_after_status": 404,
+      "callback_count": 1,
+      "callback_answer": "false",
+      "passed": true
+    },
+    {
+      "mode": "confirm",
+      "action": "accept",
+      "default_observe": false,
+      "mcp_ok": true,
+      "applied_actions": 1,
+      "native_after_status": 404,
+      "callback_count": 1,
+      "callback_answer": "true",
+      "passed": true
+    },
+    {
+      "mode": "prompt",
+      "action": "dismiss",
+      "default_observe": false,
+      "mcp_ok": true,
+      "applied_actions": 1,
+      "native_after_status": 404,
+      "callback_count": 1,
+      "callback_answer": "null",
+      "passed": true
+    },
+    {
+      "mode": "prompt",
+      "action": "accept",
+      "default_observe": false,
+      "mcp_ok": true,
+      "applied_actions": 1,
+      "native_after_status": 404,
+      "callback_count": 1,
+      "callback_answer": "seed",
+      "passed": true
+    },
+    {
+      "mode": "confirm",
+      "action": "named",
+      "default_observe": false,
+      "mcp_ok": true,
+      "applied_actions": 1,
+      "native_after_status": 404,
+      "callback_count": 1,
+      "callback_answer": "true",
+      "passed": true
+    },
+    {
+      "mode": "alert",
+      "action": "dismiss",
+      "default_observe": true,
+      "mcp_ok": true,
+      "applied_actions": 1,
+      "native_after_status": 404,
+      "callback_count": 1,
+      "callback_answer": "closed",
+      "passed": true
+    },
+    {
+      "mode": "confirm",
+      "action": "dismiss",
+      "default_observe": true,
+      "mcp_ok": true,
+      "applied_actions": 1,
+      "native_after_status": 404,
+      "callback_count": 1,
+      "callback_answer": "false",
+      "passed": true
+    },
+    {
+      "mode": "confirm",
+      "action": "accept",
+      "default_observe": true,
+      "mcp_ok": true,
+      "applied_actions": 1,
+      "native_after_status": 404,
+      "callback_count": 1,
+      "callback_answer": "true",
+      "passed": true
+    },
+    {
+      "mode": "prompt",
+      "action": "dismiss",
+      "default_observe": true,
+      "mcp_ok": true,
+      "applied_actions": 1,
+      "native_after_status": 404,
+      "callback_count": 1,
+      "callback_answer": "null",
+      "passed": true
+    },
+    {
+      "mode": "prompt",
+      "action": "accept",
+      "default_observe": true,
+      "mcp_ok": true,
+      "applied_actions": 1,
+      "native_after_status": 404,
+      "callback_count": 1,
+      "callback_answer": "seed",
+      "passed": true
+    },
+    {
+      "mode": "confirm",
+      "action": "named",
+      "default_observe": true,
+      "mcp_ok": true,
+      "applied_actions": 1,
+      "native_after_status": 404,
+      "callback_count": 1,
+      "callback_answer": "true",
+      "passed": true
+    }
+  ]
+}
