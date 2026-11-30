@@ -10073,11 +10073,14 @@ enum UniqueLabelTapError {
     /// the ambiguity came from runner's live query (locator taps).
     Ambiguous(Option<serde_json::Value>),
     InvalidTarget,
+    StateUnproven(serde_json::Value),
     /// Refused before dispatch: `(error code, hint)`.
     Refused(&'static str, &'static str),
     BeforeDispatch(anyhow::Error),
     AfterDispatch(anyhow::Error),
 }
+
+const TARGET_STATE_UNPROVEN_HINT: &str = "Nothing was sent: a candidate's requested value or state is unavailable. Inspect target_diagnostics; candidate indexes are diagnostic positions, not action references.";
 
 const TARGET_SCOPE_UNPROVEN_HINT: &str = "Nothing was sent: a complete accessibility scope is required to prove this locator unique. Read again after the screen settles; update the Native Runner if coverage is unknown.";
 
@@ -10717,6 +10720,42 @@ async fn reveal_element(w: &mut crate::runner::RunnerClient, id: &str) {
     }
 }
 
+/// Diagnostic positions from this complete tree, never action references.
+/// Do not echo labels, identifiers or value contents (including the requested
+/// value); field names and unknown-state reasons explain the failed predicate.
+fn target_state_diagnostics(rows: &[crate::runner::ElementRow], locator: &AgentElementLocator) -> serde_json::Value {
+    let mut candidates = Vec::new();
+    let mut count = 0usize;
+    for (index, row) in rows.iter().enumerate() {
+        let assessment = agent_locator_assessment(row, locator);
+        if assessment == Some(false) { continue; }
+        count += 1;
+        if candidates.len() == 12 { continue; }
+        let mut unproven = Vec::new();
+        if locator.value.is_some() {
+            let reason = if row.kind == "SecureTextField" { Some("secure_value") }
+                else if row.value_unavailable { Some("value_unavailable") }
+                else if row.value_truncated == Some(true) { Some("value_truncated") } else { None };
+            if let Some(reason) = reason {
+                unproven.push(serde_json::json!({"field":"value","predicate":"equals_requested","reason":reason}));
+            }
+        }
+        for (field, actual, expected) in [("focused",row.focused,locator.focused),
+            ("enabled",row.enabled,locator.enabled),("visible",row.visible,locator.visible)] {
+            if let (None,Some(expected)) = (actual,expected) {
+                unproven.push(serde_json::json!({"field":field,"predicate":"equals","expected":expected,"reason":"state_unavailable"}));
+            }
+        }
+        let mut candidate = serde_json::json!({"index":index,"kind":row.kind.chars().take(80).collect::<String>(),
+            "assessment":if assessment == Some(true) {"matches"} else {"unproven"},"unproven":unproven});
+        if row.rect.iter().all(|number| number.is_finite()) { candidate["rect"]=serde_json::json!(row.rect); }
+        else { candidate["bounds_unavailable"]=true.into(); }
+        candidates.push(candidate);
+    }
+    serde_json::json!({"candidates":candidates,"candidate_count":count,"omitted":count.saturating_sub(12),
+        "indexes":"current_full_tree","action_refs":false})
+}
+
 fn unique_locator_index(rows: &[crate::runner::ElementRow], locator: &AgentElementLocator) -> Result<usize, UniqueLabelTapError> {
     let mut known = Vec::new();
     let mut unproven = false;
@@ -10729,7 +10768,7 @@ fn unique_locator_index(rows: &[crate::runner::ElementRow], locator: &AgentEleme
         if known.len() > 1 { return Err(UniqueLabelTapError::Ambiguous(None)); }
     }
     if unproven {
-        return Err(UniqueLabelTapError::Refused("target_state_unproven", "Nothing was sent: another row may match this locator because its requested value or state is unavailable."));
+        return Err(UniqueLabelTapError::StateUnproven(target_state_diagnostics(rows, locator)));
     }
     known.first().copied().ok_or(UniqueLabelTapError::NotFound)
 }
@@ -10975,6 +11014,10 @@ async fn runner_control_with_client(
                 }
                 Err(UniqueLabelTapError::InvalidTarget) => {
                     return RunnerControlOutcome::InvalidElementTarget;
+                }
+                Err(UniqueLabelTapError::StateUnproven(diagnostics)) => {
+                    *detail = Some(serde_json::json!({"target_diagnostics": diagnostics}));
+                    return RunnerControlOutcome::Refused("target_state_unproven", TARGET_STATE_UNPROVEN_HINT);
                 }
                 Err(UniqueLabelTapError::Refused(error, hint)) => {
                     return RunnerControlOutcome::Refused(error, hint);
@@ -12229,10 +12272,21 @@ async fn refuse_scroll_alert(
     false
 }
 
+async fn with_target_state_detail(response: Response, detail: Option<&serde_json::Value>) -> Response {
+    let Some(diagnostics) = detail.and_then(|detail| detail.get("target_diagnostics")) else { return response; };
+    let (response, body) = read_json_response(response).await;
+    let Some(mut body) = body else { return response; };
+    body["target_diagnostics"] = diagnostics.clone();
+    let (mut parts, _) = response.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(body.to_string()))
+}
+
 async fn with_scroll_alert_detail(
     response: Response,
     detail: Option<&serde_json::Value>,
 ) -> Response {
+    let response = with_target_state_detail(response, detail).await;
     let Some(detail) = detail.filter(|d| d.get("alert").is_some()) else {
         return response;
     };
@@ -12389,6 +12443,10 @@ async fn direct_agent_action(
                 Err(UniqueLabelTapError::InvalidTarget) => {
                     return RunnerControlOutcome::InvalidElementTarget;
                 }
+                Err(UniqueLabelTapError::StateUnproven(diagnostics)) => {
+                    *detail = Some(serde_json::json!({"target_diagnostics": diagnostics}));
+                    return RunnerControlOutcome::Refused("target_state_unproven", TARGET_STATE_UNPROVEN_HINT);
+                }
                 Err(UniqueLabelTapError::Refused(error, hint)) => {
                     return RunnerControlOutcome::Refused(error, hint);
                 }
@@ -12428,6 +12486,10 @@ async fn direct_agent_action(
                 }
                 Err(UniqueLabelTapError::InvalidTarget) => {
                     return RunnerControlOutcome::InvalidElementTarget;
+                }
+                Err(UniqueLabelTapError::StateUnproven(diagnostics)) => {
+                    *detail = Some(serde_json::json!({"target_diagnostics": diagnostics}));
+                    return RunnerControlOutcome::Refused("target_state_unproven", TARGET_STATE_UNPROVEN_HINT);
                 }
                 Err(UniqueLabelTapError::Refused(error, hint)) => {
                     return RunnerControlOutcome::Refused(error, hint);
@@ -14437,7 +14499,8 @@ fn private_batch_refusal_with_steps(index: usize, completed: usize, applied: usi
 }
 
 fn batch_needs_private_scope(request: &AgentActionsRequest) -> bool {
-    (crate::checkout_guard::enabled() && request.steps.iter().any(|step|
+    request.steps.iter().any(|step| matches!(step, AgentActionStep::Action {action,..} if action["type"]=="tap_locator"))
+        || (crate::checkout_guard::enabled() && request.steps.iter().any(|step|
         matches!(step, AgentActionStep::Action {action,..} if action["type"]=="tap"
             && action.get("element").is_none() && action.get("label").is_none()
             && action.get("confirm_checkout") != Some(&serde_json::Value::Bool(true)))))
@@ -17734,11 +17797,11 @@ async fn agent_input_inner(
         RunnerControlOutcome::Refused(error, hint) => {
             let mut response = with_scroll_alert_detail(
                 hinted_control_response(StatusCode::CONFLICT, error, "not_sent", hint), detail.as_ref()).await;
-            if matches!(error, "checkout_confirmation_required" | "checkout_screen_unproven") {
+            if matches!(error, "checkout_confirmation_required" | "checkout_screen_unproven" | "target_state_unproven") {
                 response.extensions_mut().insert(ValueReadFence {
-                    state: state.clone(), scope: capture_scope.clone(), max_bytes: 4096,
+                    state: state.clone(), scope: capture_scope.clone(), max_bytes: 16 * 1024,
                     failure: serde_json::json!({"ok":false,"error":"control_scope_changed","outcome":"not_sent",
-                        "retry_safe":true,"hint":"checkout inspection was withheld after control/privacy scope changed; no coordinate tap was sent"})
+                        "retry_safe":true,"hint":"screen inspection was withheld after control/privacy scope changed; no action was sent"})
                 });
             }
             response
@@ -24459,13 +24522,38 @@ mod tests {
     }
 
     #[test]
+    fn target_diagnostics_explain_unknown_predicates_without_field_contents_or_wrong_candidates() {
+        use crate::runner::ElementRow;
+        let locator: super::AgentElementLocator=serde_json::from_value(serde_json::json!({"label":"Done","value":"PRIVATE_REQUESTED","focused":true,"enabled":false,"visible":true})).unwrap();
+        let unknown=ElementRow {kind:"Button".into(),label:"Done".into(),value:Some("PRIVATE_PREVIEW".into()),
+            value_truncated:Some(true),rect:[10.0,20.0,80.0,40.0],..Default::default()};
+        let mut wrong=unknown.clone();wrong.label="Other".into();
+        let Err(super::UniqueLabelTapError::StateUnproven(detail))=super::unique_locator_index(&[wrong,unknown.clone()],&locator) else {panic!("unknown row must refuse")};
+        assert_eq!(detail["candidate_count"],1);
+        assert_eq!(detail["candidates"][0]["index"],1);
+        assert_eq!(detail["candidates"][0]["rect"],serde_json::json!([10.0,20.0,80.0,40.0]));
+        assert_eq!(detail["candidates"][0]["unproven"].as_array().unwrap().len(),4);
+        assert_eq!(detail["candidates"][0]["unproven"][0]["reason"],"value_truncated");
+        assert!(!detail.to_string().contains("PRIVATE"));
+        for (kind,unavailable,truncated,expected) in [("SecureTextField",false,false,"secure_value"),("Button",true,false,"value_unavailable")] {
+            let mut row=unknown.clone();row.kind=kind.into();row.value_unavailable=unavailable;row.value_truncated=Some(truncated);
+            let detail=super::target_state_diagnostics(&[row],&locator);
+            assert_eq!(detail["candidates"][0]["unproven"][0]["reason"],expected);
+        }
+        let detail=super::target_state_diagnostics(&vec![unknown;20],&locator);
+        assert_eq!(detail["candidates"].as_array().unwrap().len(),12);
+        assert_eq!(detail["candidate_count"],20);assert_eq!(detail["omitted"],8);
+        assert_eq!(detail["action_refs"],false);
+    }
+
+    #[test]
     fn unknown_candidate_state_cannot_prove_a_locator_unique() {
         use crate::runner::ElementRow;
         let locator: super::AgentElementLocator = serde_json::from_value(serde_json::json!({"label":"Done","value":"saved"})).unwrap();
         let known = ElementRow { label: "Done".into(), value: Some("saved".into()), ..Default::default() };
         let unknown = ElementRow { label: "Done".into(), value: Some("prefix".into()), value_truncated: Some(true), ..Default::default() };
-        assert!(matches!(super::unique_locator_index(&[known.clone(), unknown.clone()], &locator), Err(super::UniqueLabelTapError::Refused("target_state_unproven", _))));
-        assert!(matches!(super::unique_locator_index(&[unknown], &locator), Err(super::UniqueLabelTapError::Refused("target_state_unproven", _))));
+        assert!(matches!(super::unique_locator_index(&[known.clone(), unknown.clone()], &locator), Err(super::UniqueLabelTapError::StateUnproven(_))));
+        assert!(matches!(super::unique_locator_index(&[unknown], &locator), Err(super::UniqueLabelTapError::StateUnproven(_))));
         assert!(matches!(super::unique_locator_index(&[known.clone(), known.clone()], &locator), Err(super::UniqueLabelTapError::Ambiguous(_))));
         assert!(matches!(super::unique_locator_index(&[known], &locator), Ok(0)));
     }

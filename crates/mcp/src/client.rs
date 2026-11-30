@@ -1224,7 +1224,13 @@ impl DaemonResponse {
             Some(false) => "retry_safe=false".to_string(),
             None => "retry_safe=unknown (do not resend automatically)".to_string(),
         });
-        format!("{}: {}", parts.join(" "), self.preview())
+        let mut summary = format!("{}: {}", parts.join(" "), self.preview());
+        if self.error_code() == Some("target_state_unproven") {
+            if let Some(diagnostics) = self.json.as_ref().and_then(crate::compact::target_state_diagnostics) {
+                summary.push('\n'); summary.push_str(&diagnostics);
+            }
+        }
+        summary
     }
 }
 
