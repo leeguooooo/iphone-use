@@ -1827,3 +1827,15 @@ screenshots or arbitrary runner messages. Private/revoked requests add no event.
 It is bounded memory (16 runs, 200 events/run), reports dropped events and is
 lost on restart or eviction. It supports reviewing what happened, not automatic
 replay of mutations. Tracing is off by default.
+
+Automatic vault selection keeps all entries matching the app by iOS URI,
+web host or display name. Ranking and the presence of a username affect only
+candidate order. Without an explicit item or a username that leaves exactly
+one candidate, multiple matches return `ambiguous_vault_entry` before retrieving
+or filling credentials. An explicit item must still match the app on screen.
+
+`not_a_login_form` includes `reason`, `secure_fields`, and up to sixteen
+`password_fields` records (row index, kind, bounds, visibility, new-password
+marker). These diagnostics identify what blocked autofill without returning
+field labels or values. Off-screen password fields still count, so a password
+change cannot be mistaken for an existing-account login.
