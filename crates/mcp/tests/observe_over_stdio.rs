@@ -837,3 +837,46 @@ fn target_state_predicates_and_last_candidate_survive_all_output_modes() {
         }
     }
 }
+
+#[test]
+fn jev_cli_and_mcp_route_to_the_configured_gateway_without_phone_input() {
+    for cli in [false,true] {
+        let gateway=ScriptedDaemon::start("200 OK",serde_json::json!({"answers":{"operation":{"choice":"DONE"}}}).to_string().into_bytes());
+        let daemon=ScriptedDaemon::routed("200 OK",serde_json::json!({"snapshot":"S","elements":[]}).to_string().into_bytes(),
+            Some(serde_json::json!({"ok":true,"drivable":true,"device_state":"active"}).to_string().into_bytes()));
+        let base=format!("  {}/team/gateway/v1/// \t",gateway.url);
+        let envs=[("TYPESAFE_BASE_URL",base.as_str()),("TYPESAFE_API_KEY","fixture-gateway-key"),
+            ("TYPESAFE_MODEL","@makers/jev"),("TEXT_MODEL_API_KEY","fixture-text-key")];
+        if cli {
+            let output=Command::new(binary()).args(["jev","run","--goal","Confirm this synthetic fixture is done","--max-steps","1"])
+                .envs(envs.iter().copied()).env("IPHONE_USE_URL",&daemon.url).env_remove("IPHONE_USE_TOKEN").output().unwrap();
+            assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+            let report:serde_json::Value=serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["status"],"done","{report}");
+        } else {
+            let mut child=McpChild::start_options(&daemon.url,"full",&envs);
+            let reply=child.call_tool(2,"phone_jev_run",serde_json::json!({"goal":"Confirm this synthetic fixture is done","max_steps":1}));
+            assert_ne!(reply["result"]["isError"],true,"{reply}");
+            let report:serde_json::Value=serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(report["status"],"done","{reply}");
+        }
+        let requests=gateway.requests.lock().unwrap();
+        assert_eq!(requests.len(),1,"{requests:?}");
+        assert!(requests[0].starts_with("POST /team/gateway/v1/systemone "),"{}",requests[0]);
+        assert!(requests[0].to_ascii_lowercase().contains("authorization: bearer fixture-gateway-key"));
+        let body:serde_json::Value=serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["model"],"@makers/jev");assert!(body["questions"]["operation"].is_object());
+        assert!(daemon.requests.lock().unwrap().iter().all(|r|r.starts_with("GET ")),"synthetic DONE must not send phone input");
+    }
+}
+
+#[test]
+fn jev_help_documents_versioned_gateway_configuration_at_both_levels() {
+    for args in [vec!["jev","--help"],vec!["jev","run","--help"]] {
+        let output=Command::new(binary()).args(args).output().unwrap();
+        assert!(output.status.success());let text=String::from_utf8(output.stdout).unwrap();
+        for required in ["TYPESAFE_API_KEY","TYPESAFE_BASE_URL","TYPESAFE_MODEL","TEXT_MODEL_BASE_URL","/systemone","/v1"] {
+            assert!(text.contains(required),"{required} missing: {text}");
+        }
+    }
+}
