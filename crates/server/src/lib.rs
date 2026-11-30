@@ -8,6 +8,7 @@ pub mod app_lookup;
 pub mod boot;
 pub mod apps;
 pub mod collect;
+pub mod checkout_guard;
 pub mod config;
 pub mod crash;
 pub mod device_identity;

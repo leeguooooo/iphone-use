@@ -415,6 +415,7 @@ pub fn describe(policy: &Policy) -> Value {
             .map(|b| serde_json::json!({"bundle": b.bundle, "name": b.name}))
             .collect::<Vec<_>>(),
         "max_actions_per_run": policy.max_actions,
+        "checkout_coordinate_tap_guard": crate::checkout_guard::enabled(),
         "open_url_schemes": if policy.allow_any_url_scheme {
             serde_json::json!("*")
         } else {
