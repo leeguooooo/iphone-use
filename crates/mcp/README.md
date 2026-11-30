@@ -523,3 +523,11 @@ transport; a different local port requires its own explicit credentials.
 `phone_read_value` reads one exact identifier/label as a bounded full AX value,
 without focusing the field or claiming a lease. Completeness is explicit; secure
 fields and unsupported Runners refuse. The value appears once in tool text.
+
+Password fields refuse `phone_type` and `type` steps with
+`secure_field_use_set_value`. Use `phone_login` for an existing-account login
+from the user's vault. For signup, change-password or other non-login password
+entry, use `phone_hold(private=true)` and let the user enter it; resume after the
+private hold ends. `set_value` is HTTP-only (`POST /agent/input` with
+`type: "set_value"`, `element` and `snapshot`), not a `phone_run_steps` kind or an
+MCP tool. Do not tap password characters on the on-screen keyboard.

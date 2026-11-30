@@ -11272,7 +11272,7 @@ fn input_target_refusal(error: &anyhow::Error) -> Option<RunnerControlOutcome> {
     } else if message.starts_with("input_target_secure_field_requires_human") {
         Some(RunnerControlOutcome::Refused(
             "secure_field_use_set_value",
-            "the focused field is a password field, which free typing never fills, so nothing was typed; send set_value with the field's element and snapshot from a fresh elements read (it types the value in itself when a web view ignores the direct write, and answers 409 value_not_applied when the field stays empty; a password's text is never read back, so check the screen), or use phone_login (POST /agent/login) to sign in from the password vault",
+            "the focused field is a password field, so nothing was typed. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with private=true and let the user enter it, then resume after the private hold ends. set_value is HTTP-only (POST /agent/input with type=set_value, element and snapshot); it is not a phone_run_steps kind or an MCP tool. Do not tap password characters on the keyboard",
         ))
     } else if message.starts_with("newline_requires_multiline_field") {
         Some(RunnerControlOutcome::Refused(
@@ -32700,7 +32700,7 @@ mod tests {
         ));
         assert!(matches!(
             input_target_refusal(&runner("input_target_secure_field_requires_human; nothing was sent")),
-            Some(RunnerControlOutcome::Refused("secure_field_use_set_value", hint)) if hint.contains("set_value")
+            Some(RunnerControlOutcome::Refused("secure_field_use_set_value", hint)) if hint.contains("HTTP-only") && hint.contains("phone_hold") && hint.contains("signup") && hint.contains("phone_login")
         ));
         // Other refusals keep the generic path; a refusal that may have sent is never renamed.
         assert!(input_target_refusal(&runner("input_target_tree_incomplete; nothing was sent")).is_none());
