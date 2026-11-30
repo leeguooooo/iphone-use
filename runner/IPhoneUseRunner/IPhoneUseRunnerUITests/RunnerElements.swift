@@ -158,15 +158,12 @@ struct KeyboardSettle {
   }
 }
 
-/// Whether typed text reached a plain field, from its complete value before and after: the field
-/// holds the typed text, or grew by at least as many characters (autocorrect may rewrite a word
-/// but keeps its length). A field that grew by less lost keys — the leading-characters drop seen
-/// on a simulator while the keyboard was still arriving.
+/// A complete value equal to or ending with the requested text proves the
+/// field postcondition, including selection replacement with zero length gain.
+/// Length growth alone cannot prove content (autocorrection can change it).
 enum TypedTextCheck {
-  static func landed(typed: String, before: String, after: String) -> Bool {
-    if typed.isEmpty { return true }
-    if after.contains(typed) && after.count >= before.count + typed.count { return true }
-    return after.count - before.count >= typed.count
+  static func landed(typed: String, before _: String, after: String) -> Bool {
+    typed.isEmpty || after.hasSuffix(typed)
   }
 }
 

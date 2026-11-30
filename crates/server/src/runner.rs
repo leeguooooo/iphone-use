@@ -2286,7 +2286,7 @@ impl RunnerClient {
         text: &str,
         token: &str,
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<Option<bool>> {
         let sid = self.ensure_session().await?.to_string();
         let response = self
             .post_req(format!("{}/session/{}/wda/keys", self.base, sid))
@@ -2295,8 +2295,9 @@ impl RunnerClient {
             .send_signed(&self.auth)
             .await
             .context("POST guarded /wda/keys")?;
-        ensure_runner_success(response, "POST guarded /wda/keys").await?;
-        Ok(())
+        let body = ensure_runner_success(response, "POST guarded /wda/keys").await?;
+        // A legacy null ACK carries no readback proof. Never synthesize true.
+        Ok(body.get("verified").and_then(serde_json::Value::as_bool))
     }
 
     /// [`Self::keys`] with its own request timeout, for one chunk of a long

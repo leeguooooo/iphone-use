@@ -519,8 +519,8 @@ extension RunnerTests {
     return .value(["token": token])
   }
 
-  private func checkInputTarget(_ node: UINode) throws {
-    if let reason = InputTargetCheck.refusal(type: node.type, focused: node.isFocused,
+  private func checkInputTarget(_ node: UINode, requireFocus: Bool = true) throws {
+    if let reason = InputTargetCheck.refusal(type: node.type, focused: node.isFocused || !requireFocus,
         enabled: node.isEnabled, pid: node.pid, foregroundPID: foreground().pid,
         live: node.axElement != nil) {
       throw RunnerError.invalidArgument("\(reason); nothing was sent")
@@ -530,13 +530,13 @@ extension RunnerTests {
     }
   }
 
-  private func checkedInputTarget(_ token: String) throws -> UINode {
+  private func checkedInputTarget(_ token: String, requireFocus: Bool = true) throws -> UINode {
     IPURBridge.invalidateRequestCache()
     elements.prune()
     guard inputBinding == token, let node = try? freshNode(token) else {
       throw RunnerError.invalidArgument("input_target_expired_or_invalidated; nothing was sent")
     }
-    try checkInputTarget(node)
+    try checkInputTarget(node, requireFocus: requireFocus)
     return node
   }
 
@@ -551,20 +551,28 @@ extension RunnerTests {
     }
     let before = Self.completeText(try? fullElementValue(token, limit: 32768))
     let path = try typeIntoFocus(text, frequency: frequency, mapKeys: false, targetPID: node.pid)
-    // This check follows dispatch: failure is uncertain, never a not-sent receipt.
-    let after: UINode
-    do { after = try checkedInputTarget(token) }
-    catch {
-      inputBinding = nil
-      throw RunnerError.failed("input target changed during typing; text outcome unknown; do not retry input")
+    // Only re-read the original bound field; never refocus, reselect or type
+    // again. An OTP flow may legitimately move focus after accepting the text.
+    var now: String?
+    for sample in 0..<4 {
+      if sample > 0 { Thread.sleep(forTimeInterval: 0.1) }
+      let after: UINode
+      do { after = try checkedInputTarget(token, requireFocus: false) }
+      catch {
+        inputBinding = nil
+        throw RunnerError.failed("input target changed during typing; text outcome unknown; do not retry input")
+      }
+      elements.renew(token, node: after)
+      now = Self.completeText(try? fullElementValue(token, limit: 32768))
+      if let now, TypedTextCheck.landed(typed: text, before: before ?? "", after: now) {
+        return .value(["verified": true], headers: ["X-IPU-Gesture": path, "X-IPU-Keyboard": keyboard.rawValue])
+      }
     }
-    elements.renew(token, node: after)
-    let now = Self.completeText(try? fullElementValue(token, limit: 32768))
-    if let before, let now, !TypedTextCheck.landed(typed: text, before: before, after: now) {
+    if let before, let now {
       throw RunnerError.failed(
-        "text_short: typed \(text.count) characters but the field gained \(max(0, now.count - before.count)); text outcome unknown; read the field before typing again")
+        "text_short: typed \(text.count) characters but the original field did not match (length change \(now.count - before.count)); text outcome unknown; read the field before typing again")
     }
-    return .value(NSNull(), headers: ["X-IPU-Gesture": path, "X-IPU-Keyboard": keyboard.rawValue])
+    throw RunnerError.failed("text_unverified: original field value unavailable after typing; text outcome unknown; read before typing again")
   }
 
   /// Refused before any key: the daemon reads "nothing was sent" as safe to retry.
