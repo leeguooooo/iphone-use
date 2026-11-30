@@ -103,7 +103,7 @@ fn notes_are_read_written_and_shown_when_the_agent_enters_the_app() {
             }
             Some((Duration::ZERO, r#"{"value":null}"#.to_string()))
         });
-        let driving = build_state_with_runner(runner.url());
+        let driving = support::fixture_with_installed_apps(build_state_with_runner(runner.url()), &["com.example.notes", "com.example.other"]);
         let (status, json) = call(&driving, "POST", "/agent/actions", true, &launch("com.example.notes")).await;
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["registry"]["flows"][0]["id"], "notes/new", "{json}");

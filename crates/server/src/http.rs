@@ -21847,6 +21847,9 @@ async fn resolve_launch_app_action(
     }
     let Some(name) = action.get("app").and_then(serde_json::Value::as_str).map(str::to_string)
     else {
+        if let Some(bundle) = action.get("bundle").and_then(serde_json::Value::as_str) {
+            validate_installed_launch_bundle(state, bundle).await?;
+        }
         return Ok(None);
     };
     let found = resolve_launch_app_name(state, &name).await?;
@@ -21858,6 +21861,33 @@ async fn resolve_launch_app_action(
         );
     }
     Ok(Some(launch_resolution_json(&name, &found)))
+}
+
+/// Validate explicit bundles against this target, never a different locally
+/// attached phone. Inventory is a preflight read, not a launch attempt.
+async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Result<(), Response> {
+    let unavailable = || json_response(StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({
+        "ok": false, "error": "app_inventory_unavailable", "bundle": bundle,
+        "outcome": "not_sent", "retry_safe": true, "installation_checked": false,
+        "hint": "No launch was sent. Configure this daemon's target, then refresh its installed-app list with GET /agent/apps?refresh=1 before retrying."
+    }));
+    if state.device_udid.is_none() && state.simulator.is_none() {
+        return Err(unavailable());
+    }
+    let inventory = match tokio::time::timeout(std::time::Duration::from_secs(3),
+        installed_inventory(state, false, APP_LOOKUP_INVENTORY_MAX_AGE)).await {
+        Ok(Ok(body)) => body,
+        _ => return Err(unavailable()),
+    };
+    let installed = crate::app_lookup::installed_from_inventory(&inventory);
+    if installed.iter().any(|app| app.bundle_id == bundle) { return Ok(()); }
+    let suggestions = crate::app_lookup::bundle_suggestions(bundle, &installed);
+    Err(json_response(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({
+        "ok": false, "error": "app_not_installed", "bundle": bundle,
+        "outcome": "not_sent", "retry_safe": true, "installation_checked": true,
+        "candidates": suggestions.iter().map(crate::app_lookup::Ranked::to_json).collect::<Vec<_>>(),
+        "hint": "The target's installed-app list does not contain this bundle. Nothing was launched; choose an installed candidate or install the app and refresh with GET /agent/apps?refresh=1."
+    })))
 }
 
 fn launch_resolution_json(app: &str, found: &crate::app_lookup::Ranked) -> serde_json::Value {
@@ -28994,7 +29024,7 @@ mod tests {
                     }
                     healthy_runner_responder(request)
                 });
-                let state = readiness_state_with_runner(runner.base());
+                let state = fixture_with_installed_apps(readiness_state_with_runner(runner.base()), &["test.fixture"]);
                 state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
                 *state_slot.lock().unwrap() = Some(Arc::downgrade(&state));
                 let action = serde_json::json!({"type":"launch_app","bundle":"test.fixture","fresh":true});
@@ -32607,6 +32637,18 @@ mod tests {
         assert!(!ok(serde_json::json!({"type":"launch_app","app":42})));
         // The bundle check is as strict as before.
         assert!(!ok(serde_json::json!({"type":"launch_app","bundle":"not a bundle"})));
+    }
+
+    #[test]
+    fn explicit_bundles_use_only_the_selected_targets_installed_inventory() {
+        block(async {
+            let selected = fixture_with_installed_apps(readiness_test_state(), &["com.example.notes"]);
+            let _other = fixture_with_installed_apps(readiness_test_state(), &["com.exmaple.notes"]);
+            assert!(validate_installed_launch_bundle(&selected, "com.example.notes").await.is_ok());
+            let refusal = validate_installed_launch_bundle(&selected, "com.exmaple.notes").await.unwrap_err();
+            let (_, value) = read_json_response(refusal).await;
+            assert_eq!(value.unwrap()["error"], "app_not_installed");
+        });
     }
 
     #[test]

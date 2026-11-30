@@ -74,3 +74,15 @@ fn fixture_app_state(password: Option<&str>) -> Arc<AppState> {
         runner_bootstrap: |_, _, _| false,
     })
 }
+
+/// A target-scoped installed-app response for launch preflight tests. Unique
+/// targets keep the global inventory cache isolated across concurrent tests.
+#[allow(dead_code)]
+pub fn fixture_with_installed_apps(mut state: Arc<AppState>, bundles: &[&str]) -> Arc<AppState> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let target = format!("synthetic-installed-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    Arc::get_mut(&mut state).expect("fixture is not shared yet").device_udid = Some(target.clone());
+    srv::apps::cache_put(&target, &serde_json::json!({"apps":bundles.iter()
+        .map(|bundle| serde_json::json!({"bundle":bundle,"name":bundle})).collect::<Vec<_>>()}));
+    state
+}

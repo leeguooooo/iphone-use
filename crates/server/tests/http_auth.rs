@@ -5232,3 +5232,46 @@ fn a_released_phone_distinguishes_expired_and_active_private_holds() {
         }
     });
 }
+
+#[test]
+fn invalid_launch_bundles_are_refused_before_any_batch_action_or_runner_call() {
+    block(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let state = fixture_with_installed_apps(build_state_with_runner(
+            &format!("http://{}", listener.local_addr().unwrap())), &["com.example.notes", "com.example.other"]);
+        let app = http::router(state);
+        for (uri, body) in [
+            ("/agent/input", r#"{"type":"launch_app","bundle":"com.exmaple.notes","fresh":true}"#),
+            ("/agent/actions", r#"{"steps":[{"kind":"action","action":{"type":"home"}},{"kind":"action","action":{"type":"launch_app","bundle":"com.exmaple.notes","fresh":true}}]}"#),
+        ] {
+            let response = app.clone().oneshot(Request::builder().method("POST").uri(uri)
+                .header("x-phone-control", "1").body(Body::from(body)).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["error"], "app_not_installed", "{value}");
+            assert_eq!(value["retry_safe"], true);
+            assert_eq!(value["outcome"], "not_sent");
+            assert_eq!(value["candidates"][0]["bundle_id"], "com.example.notes", "{value}");
+            assert_eq!(value["candidates"][0]["installed_verified"], true);
+        }
+        assert_no_runner_connection(&listener);
+    });
+}
+
+#[test]
+fn an_unselected_external_runner_does_not_validate_against_a_different_local_phone() {
+    block(async {
+        let state = build_state(None);
+        let response = http::router(state).oneshot(Request::builder().method("POST").uri("/agent/input")
+            .header("x-phone-control", "1")
+            .body(Body::from(r#"{"type":"launch_app","bundle":"com.example.notes"}"#)).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"], "app_inventory_unavailable", "{value}");
+        assert_eq!(value["retry_safe"], true);
+        assert_eq!(value["outcome"], "not_sent");
+    });
+}
