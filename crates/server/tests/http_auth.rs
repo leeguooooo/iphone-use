@@ -5275,3 +5275,25 @@ fn an_unselected_external_runner_does_not_validate_against_a_different_local_pho
         assert_eq!(value["outcome"], "not_sent");
     });
 }
+
+#[test]
+fn a_read_only_batch_on_a_released_managed_phone_never_bootstraps_automation() {
+    block(async {
+        let mut state = Arc::try_unwrap(build_state(None)).ok().unwrap();
+        state.managed_runner = true;
+        state.released.store(true, Ordering::Release);
+        state.runner_bootstrap = |_, _, _| panic!("read-only wait must not restart the runner");
+        let state = Arc::new(state);
+        let response = http::router(state.clone()).oneshot(Request::builder().method("POST").uri("/agent/actions")
+            .header("x-phone-control", "1")
+            .body(Body::from(r#"{"steps":[{"kind":"wait_for","timeout_ms":0,"expect":{"application":"Settings"}}]}"#)).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"], "device_transition_in_progress", "{value}");
+        assert_eq!(value["outcome"], "not_sent");
+        assert_eq!(value["retry_safe"], true);
+        assert!(!state.runner_lifecycle.is_reconnecting());
+        assert!(state.released.load(Ordering::Acquire));
+    });
+}

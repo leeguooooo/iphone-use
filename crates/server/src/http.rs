@@ -14304,9 +14304,11 @@ async fn agent_actions_generation(
     // An actual private hold must still block recovery and observations.
     if !screen_private_now(&state.private_until)
         && (state.released.load(std::sync::atomic::Ordering::Acquire)
-            || state.runner_lifecycle.is_releasing())
+            || state.runner_lifecycle.is_transitioning())
     {
-        if let Some(refusal) = control_readiness_refusal(&state) {
+        let refusal = if single_read_only { transition_refusal(&state) }
+            else { control_readiness_refusal(&state) };
+        if let Some(refusal) = refusal {
             return refusal.for_batch().into_response();
         }
     }
@@ -32637,6 +32639,32 @@ mod tests {
         assert!(!ok(serde_json::json!({"type":"launch_app","app":42})));
         // The bundle check is as strict as before.
         assert!(!ok(serde_json::json!({"type":"launch_app","bundle":"not a bundle"})));
+    }
+
+    #[test]
+    fn batches_during_reconnect_report_transition_without_finishing_it() {
+        block(async {
+            use tower::ServiceExt;
+            for read_only in [false, true] {
+                let state = readiness_test_state();
+                let token = state.runner_lifecycle.try_begin_reconnecting().unwrap();
+                let body = if read_only {
+                    serde_json::json!({"steps":[{"kind":"wait_for","timeout_ms":0,"expect":{"application":"Settings"}}]})
+                } else {
+                    serde_json::json!({"steps":[{"kind":"pause","ms":1}]})
+                };
+                let response = router(state.clone()).oneshot(axum::http::Request::builder()
+                    .method("POST").uri("/agent/actions").header("x-phone-control", "1")
+                    .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let (_, value) = read_json_response(response).await;
+                let value = value.unwrap();
+                assert_eq!(value["error"], if read_only { "device_transition_in_progress" } else { "reconnect_in_progress" }, "{value}");
+                assert_eq!(value["outcome"], "not_sent");
+                assert!(state.runner_lifecycle.is_reconnecting());
+                assert!(state.runner_lifecycle.finish_reconnecting(token));
+            }
+        });
     }
 
     #[test]
