@@ -937,6 +937,17 @@ where they stopped.
   key ACKs without sending.
 - **`back`** is a left-edge swipe; on a screen with no back target it can switch
   apps. Prefer tapping the on-screen back control.
+- **Explicit bundle preflight**: `launch_app` with `bundle` first checks this
+  daemon's selected target's installed-app list (cached up to five minutes).
+  An absent bundle returns `422 app_not_installed`, `outcome: "not_sent"`,
+  `retry_safe: true`, and up to five nearby installed bundle suggestions.
+  No earlier step in that batch runs, and `fresh:true` does not terminate an
+  app before preflight passes. Suggestions never launch automatically.
+  Inventory unavailable, no canonical target, or a preflight taking over three
+  seconds returns `503 app_inventory_unavailable` with nothing sent. Refresh
+  using `GET /agent/apps?refresh=1` after installing an app or after a cold
+  inventory timeout. An external runner needs its own target configured;
+  another locally attached phone is never used to validate its bundles.
 - **App launch**: `launch_app` by bundle (or built-in name, or any app's exact
   name as `app`). Never guess a bundle id: look it up with `phone_apps` /
   `GET /agent/apps?query=`. Spotlight + typing is

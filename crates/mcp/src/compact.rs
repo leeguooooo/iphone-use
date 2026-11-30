@@ -706,8 +706,7 @@ pub fn failed_batch(json: &Value) -> Option<String> {
         .get("failed_step")
         .and_then(Value::as_u64)
         .map(|index| (index + 1).to_string())
-        .or_else(|| text(json, "failed_step"))
-        .unwrap_or_default();
+        .or_else(|| text(json, "failed_step"));
     let completed = text(json, "completed").unwrap_or_default();
     let applied = text(json, "applied_actions").unwrap_or_else(|| "0".to_string());
     let outcome = text(json, "batch_outcome")
@@ -719,8 +718,12 @@ pub fn failed_batch(json: &Value) -> Option<String> {
             .and_then(Value::as_u64)
             .map_or(0, |n| n as usize),
     );
+    // Privacy redaction deliberately withholds the failing step: do not
+    // invent an index or render an empty "step  of N".
+    let position = failed.map(|index| format!("step {index} of {total}"))
+        .unwrap_or_else(|| format!("step unavailable of {total}"));
     let mut head = format!(
-        "FAILED {error} · step {failed} of {total} · {completed} completed · {applied} applied · {outcome}"
+        "FAILED {error} · {position} · {completed} completed · {applied} applied · {outcome}"
     );
     match retry_safe {
         Some(true) => head.push_str(" · retry_safe"),
@@ -951,6 +954,16 @@ pub fn found_label(json: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redacted_batch_failure_does_not_render_a_blank_step_number() {
+        let result = super::failed_batch(&serde_json::json!({
+            "ok": false, "error": "screen_private", "requested_steps": 2,
+            "steps": [], "retry_safe": true, "outcome": "not_sent"
+        })).unwrap();
+        assert!(result.contains("step unavailable of 2"), "{result}");
+        assert!(!result.contains("step  of"), "{result}");
+    }
+
     #[test]
     fn list_summaries_keep_uncertain_swipe_warning() {
         let report=serde_json::json!({"ok":false,"found":false,"rows":[],"pages":[],

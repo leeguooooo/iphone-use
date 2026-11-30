@@ -14319,6 +14319,19 @@ async fn agent_actions_generation(
         Ok(true) if !single_read_only && !request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if is_input_continuation(action))) => prewarm_on_new_lease(&state, &headers),
         Ok(_) => {}
     }
+    // A released phone has no active read scope. Report/start its lifecycle
+    // recovery before the scope fence can misclassify it as a private screen.
+    // An actual private hold must still block recovery and observations.
+    if !screen_private_now(&state.private_until)
+        && (state.released.load(std::sync::atomic::Ordering::Acquire)
+            || state.runner_lifecycle.is_transitioning())
+    {
+        let refusal = if single_read_only { transition_refusal(&state) }
+            else { control_readiness_refusal(&state) };
+        if let Some(refusal) = refusal {
+            return refusal.for_batch().into_response();
+        }
+    }
     let mut capture_scope = ScreenReadScope::capture(&state);
     capture_scope.privacy_epoch = privacy_generation;
     let mut response = agent_actions_scoped(
@@ -21856,6 +21869,9 @@ async fn resolve_launch_app_action(
     }
     let Some(name) = action.get("app").and_then(serde_json::Value::as_str).map(str::to_string)
     else {
+        if let Some(bundle) = action.get("bundle").and_then(serde_json::Value::as_str) {
+            validate_installed_launch_bundle(state, bundle).await?;
+        }
         return Ok(None);
     };
     let found = resolve_launch_app_name(state, &name).await?;
@@ -21867,6 +21883,33 @@ async fn resolve_launch_app_action(
         );
     }
     Ok(Some(launch_resolution_json(&name, &found)))
+}
+
+/// Validate explicit bundles against this target, never a different locally
+/// attached phone. Inventory is a preflight read, not a launch attempt.
+async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Result<(), Response> {
+    let unavailable = || json_response(StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({
+        "ok": false, "error": "app_inventory_unavailable", "bundle": bundle,
+        "outcome": "not_sent", "retry_safe": true, "installation_checked": false,
+        "hint": "No launch was sent. Configure this daemon's target, then refresh its installed-app list with GET /agent/apps?refresh=1 before retrying."
+    }));
+    if state.device_udid.is_none() && state.simulator.is_none() {
+        return Err(unavailable());
+    }
+    let inventory = match tokio::time::timeout(std::time::Duration::from_secs(3),
+        installed_inventory(state, false, APP_LOOKUP_INVENTORY_MAX_AGE)).await {
+        Ok(Ok(body)) => body,
+        _ => return Err(unavailable()),
+    };
+    let installed = crate::app_lookup::installed_from_inventory(&inventory);
+    if installed.iter().any(|app| app.bundle_id == bundle) { return Ok(()); }
+    let suggestions = crate::app_lookup::bundle_suggestions(bundle, &installed);
+    Err(json_response(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({
+        "ok": false, "error": "app_not_installed", "bundle": bundle,
+        "outcome": "not_sent", "retry_safe": true, "installation_checked": true,
+        "candidates": suggestions.iter().map(crate::app_lookup::Ranked::to_json).collect::<Vec<_>>(),
+        "hint": "The target's installed-app list does not contain this bundle. Nothing was launched; choose an installed candidate or install the app and refresh with GET /agent/apps?refresh=1."
+    })))
 }
 
 fn launch_resolution_json(app: &str, found: &crate::app_lookup::Ranked) -> serde_json::Value {
@@ -29003,7 +29046,7 @@ mod tests {
                     }
                     healthy_runner_responder(request)
                 });
-                let state = readiness_state_with_runner(runner.base());
+                let state = fixture_with_installed_apps(readiness_state_with_runner(runner.base()), &["test.fixture"]);
                 state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
                 *state_slot.lock().unwrap() = Some(Arc::downgrade(&state));
                 let action = serde_json::json!({"type":"launch_app","bundle":"test.fixture","fresh":true});
@@ -32616,6 +32659,44 @@ mod tests {
         assert!(!ok(serde_json::json!({"type":"launch_app","app":42})));
         // The bundle check is as strict as before.
         assert!(!ok(serde_json::json!({"type":"launch_app","bundle":"not a bundle"})));
+    }
+
+    #[test]
+    fn batches_during_reconnect_report_transition_without_finishing_it() {
+        block(async {
+            use tower::ServiceExt;
+            for read_only in [false, true] {
+                let state = readiness_test_state();
+                let token = state.runner_lifecycle.try_begin_reconnecting().unwrap();
+                let body = if read_only {
+                    serde_json::json!({"steps":[{"kind":"wait_for","timeout_ms":0,"expect":{"application":"Settings"}}]})
+                } else {
+                    serde_json::json!({"steps":[{"kind":"pause","ms":1}]})
+                };
+                let response = router(state.clone()).oneshot(axum::http::Request::builder()
+                    .method("POST").uri("/agent/actions").header("x-phone-control", "1")
+                    .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let (_, value) = read_json_response(response).await;
+                let value = value.unwrap();
+                assert_eq!(value["error"], if read_only { "device_transition_in_progress" } else { "reconnect_in_progress" }, "{value}");
+                assert_eq!(value["outcome"], "not_sent");
+                assert!(state.runner_lifecycle.is_reconnecting());
+                assert!(state.runner_lifecycle.finish_reconnecting(token));
+            }
+        });
+    }
+
+    #[test]
+    fn explicit_bundles_use_only_the_selected_targets_installed_inventory() {
+        block(async {
+            let selected = fixture_with_installed_apps(readiness_test_state(), &["com.example.notes"]);
+            let _other = fixture_with_installed_apps(readiness_test_state(), &["com.exmaple.notes"]);
+            assert!(validate_installed_launch_bundle(&selected, "com.example.notes").await.is_ok());
+            let refusal = validate_installed_launch_bundle(&selected, "com.exmaple.notes").await.unwrap_err();
+            let (_, value) = read_json_response(refusal).await;
+            assert_eq!(value.unwrap()["error"], "app_not_installed");
+        });
     }
 
     #[test]

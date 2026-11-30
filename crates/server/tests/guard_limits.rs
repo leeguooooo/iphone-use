@@ -62,7 +62,7 @@ fn blocked_apps_and_the_run_budget_refuse_before_anything_is_sent() {
             }
             Some((Duration::ZERO, r#"{"value":null}"#.to_string()))
         });
-        let state = build_state_with_runner(runner.url());
+        let state = support::fixture_with_installed_apps(build_state_with_runner(runner.url()), &["com.example.bank", "com.example.notes"]);
         let launches = |sent: &Arc<Mutex<Vec<String>>>| {
             sent.lock()
                 .unwrap()

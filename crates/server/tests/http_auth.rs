@@ -5237,3 +5237,96 @@ fn pairing_pages_speak_the_scanning_phones_language() {
         assert!(html.contains("<h1>连接这台 Mac 上的 iPhone</h1>") && html.contains(">English</a>"));
     });
 }
+
+#[test]
+fn a_released_phone_distinguishes_expired_and_active_private_holds() {
+    block(async {
+        for private in [false, true] {
+            let state = build_state(None);
+            state.released.store(true, Ordering::Release);
+            let now = std::time::Instant::now();
+            *state.private_until.lock().unwrap() = Some(if private {
+                now + std::time::Duration::from_secs(30)
+            } else {
+                now - std::time::Duration::from_secs(1)
+            });
+            assert_eq!(state.screen_private_secs() > 0, private);
+            let resp = http::router(state).oneshot(Request::builder()
+                .method("POST").uri("/agent/actions")
+                .header("x-phone-control", "1")
+                .header("x-phone-owner", "client")
+                .body(Body::from(r#"{"observe":true,"steps":[{"kind":"pause","ms":1}]}"#))
+                .unwrap()).await.unwrap();
+            assert_eq!(resp.status(), if private { StatusCode::LOCKED } else { StatusCode::SERVICE_UNAVAILABLE });
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["error"], if private { "screen_private" } else { "runner_is_externally_managed" }, "{value}");
+            assert_eq!(value["outcome"], "not_sent", "{value}");
+        }
+    });
+}
+
+#[test]
+fn invalid_launch_bundles_are_refused_before_any_batch_action_or_runner_call() {
+    block(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let state = fixture_with_installed_apps(build_state_with_runner(
+            &format!("http://{}", listener.local_addr().unwrap())), &["com.example.notes", "com.example.other"]);
+        let app = http::router(state);
+        for (uri, body) in [
+            ("/agent/input", r#"{"type":"launch_app","bundle":"com.exmaple.notes","fresh":true}"#),
+            ("/agent/actions", r#"{"steps":[{"kind":"action","action":{"type":"home"}},{"kind":"action","action":{"type":"launch_app","bundle":"com.exmaple.notes","fresh":true}}]}"#),
+        ] {
+            let response = app.clone().oneshot(Request::builder().method("POST").uri(uri)
+                .header("x-phone-control", "1").body(Body::from(body)).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["error"], "app_not_installed", "{value}");
+            assert_eq!(value["retry_safe"], true);
+            assert_eq!(value["outcome"], "not_sent");
+            assert_eq!(value["candidates"][0]["bundle_id"], "com.example.notes", "{value}");
+            assert_eq!(value["candidates"][0]["installed_verified"], true);
+        }
+        assert_no_runner_connection(&listener);
+    });
+}
+
+#[test]
+fn an_unselected_external_runner_does_not_validate_against_a_different_local_phone() {
+    block(async {
+        let state = build_state(None);
+        let response = http::router(state).oneshot(Request::builder().method("POST").uri("/agent/input")
+            .header("x-phone-control", "1")
+            .body(Body::from(r#"{"type":"launch_app","bundle":"com.example.notes"}"#)).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"], "app_inventory_unavailable", "{value}");
+        assert_eq!(value["retry_safe"], true);
+        assert_eq!(value["outcome"], "not_sent");
+    });
+}
+
+#[test]
+fn a_read_only_batch_on_a_released_managed_phone_never_bootstraps_automation() {
+    block(async {
+        let mut state = Arc::try_unwrap(build_state(None)).ok().unwrap();
+        state.managed_runner = true;
+        state.released.store(true, Ordering::Release);
+        state.runner_bootstrap = |_, _, _| panic!("read-only wait must not restart the runner");
+        let state = Arc::new(state);
+        let response = http::router(state.clone()).oneshot(Request::builder().method("POST").uri("/agent/actions")
+            .header("x-phone-control", "1")
+            .body(Body::from(r#"{"steps":[{"kind":"wait_for","timeout_ms":0,"expect":{"application":"Settings"}}]}"#)).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"], "device_transition_in_progress", "{value}");
+        assert_eq!(value["outcome"], "not_sent");
+        assert_eq!(value["retry_safe"], true);
+        assert!(!state.runner_lifecycle.is_reconnecting());
+        assert!(state.released.load(Ordering::Acquire));
+    });
+}
