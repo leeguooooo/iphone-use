@@ -591,6 +591,17 @@ pub struct AppState {
 pub struct PhoneOwner {
     pub name: String,
     pub last_seen: Instant,
+    /// Actual last admitted activity, separate from a hold's virtual expiry.
+    pub last_active: Instant,
+    /// Local identities are OS-verified when registered; foreign identities
+    /// are correlation only and can never be reaped using a local PID.
+    pub process: Option<core::owner_process::Identity>,
+}
+
+impl PhoneOwner {
+    pub fn new(name: String, now: Instant) -> Self {
+        Self { name, last_seen: now, last_active: now, process: None }
+    }
 }
 
 /// Time left on a lease whose owner last acted at `last_seen` (which a hold
@@ -637,6 +648,8 @@ fn lease_idle_clock(
 struct OwnedByOther {
     owner: String,
     lease_remaining_secs: u64,
+    idle_secs: u64,
+    process: Option<core::owner_process::Identity>,
 }
 
 /// Arbitrate one control request against the current lease and, when it is
@@ -662,22 +675,24 @@ fn arbitrate_owner(
             Ok(())
         }
         (None, OwnerClaim::Named(name) | OwnerClaim::Takeover(name)) => {
-            *slot = Some(PhoneOwner { name: name.to_string(), last_seen: now });
+            *slot = Some(PhoneOwner::new(name.to_string(), now));
             Ok(())
         }
         (Some(current), OwnerClaim::Named(name)) if current.name == name => {
             // Never shorten a lease a hold extended.
             let last_seen = current.last_seen.max(now);
-            *slot = Some(PhoneOwner { name: current.name, last_seen });
+            *slot = Some(PhoneOwner { last_seen, last_active: now, ..current });
             Ok(())
         }
         (Some(_), OwnerClaim::Takeover(name)) => {
-            *slot = Some(PhoneOwner { name: name.to_string(), last_seen: now });
+            *slot = Some(PhoneOwner::new(name.to_string(), now));
             Ok(())
         }
         (Some(current), _) => Err(OwnedByOther {
             lease_remaining_secs: lease_remaining(current.last_seen, now, lease).as_secs(),
+            idle_secs: now.saturating_duration_since(current.last_active).as_secs(),
             owner: current.name,
+            process: current.process,
         }),
     }
 }
@@ -713,6 +728,58 @@ fn owner_claim_from_headers(headers: &HeaderMap) -> Result<OwnerClaim<'_>, Respo
     Ok(if takeover { OwnerClaim::Takeover(name) } else { OwnerClaim::Named(name) })
 }
 
+fn registered_owner_process(headers: &HeaderMap) -> Result<Option<core::owner_process::Identity>, Response> {
+    let Some(owner) = named_owner(headers) else { return Ok(None); };
+    let Some(header) = headers.get(core::owner_process::HEADER).and_then(|value| value.to_str().ok()) else { return Ok(None); };
+    let Some(identity) = core::owner_process::Identity::parse(owner, header) else { return Ok(None); };
+    if core::owner_process::domain() != Some(identity.domain.as_str()) {
+        return Ok(Some(identity)); // Foreign correlation only; never local reaping.
+    }
+    let probe = core::owner_process::probe(identity.pid);
+    if identity.verified_by(core::owner_process::domain(), probe) { return Ok(Some(identity)); }
+    if matches!(probe, core::owner_process::Probe::Gone)
+        || matches!(probe, core::owner_process::Probe::Alive { started, is_mcp: true } if started != identity.started)
+    {
+        return Err(ControlRefusal::new(StatusCode::CONFLICT, "owner_process_exited", false)
+            .with("hint", serde_json::json!("the request names an exited or replaced local MCP process; no control was sent"))
+            .into_response());
+    }
+    Ok(None) // Unsupported/permission-denied inspection is not proof of death.
+}
+
+fn owner_process_stale(owner: &PhoneOwner) -> bool {
+    owner.process.as_ref().is_some_and(|identity| identity.stale_here())
+}
+
+fn phone_owned_response(other: &OwnedByOther, private_secs: u64) -> Response {
+    let pid = core::owner_process::owner_pid(&other.owner);
+    let probe = pid.map(core::owner_process::probe).unwrap_or(core::owner_process::Probe::Unknown);
+    let alive = match probe {
+        core::owner_process::Probe::Alive { .. } => Some(true),
+        core::owner_process::Probe::Gone => Some(false),
+        core::owner_process::Probe::Unknown => None,
+    };
+    let local = other.process.as_ref().is_some_and(|identity|
+        core::owner_process::domain() == Some(identity.domain.as_str()));
+    let body = serde_json::json!({
+        "ok":false,"error":"phone_owned","owner":other.owner,
+        "owner_pid":pid,"owner_pid_alive_locally":alive,"owner_process_verified_local":local,
+        "owner_idle_secs":other.idle_secs,"owner_lease_remaining_secs":other.lease_remaining_secs,
+        "screen_private_secs":private_secs,
+        "outcome":"not_sent","retry_safe":true,
+        "hint":if private_secs > 0 {
+            "A private user handoff is active. Its lease stays protected even if the MCP exits; wait for the handoff to end or ask the user before taking control."
+        } else {
+            "Another session holds this phone. Ask its owner to call phone_release_owner (POST /agent/owner with release:true), or wait for expiry. Verified local MCP processes are reclaimed automatically after exit. A matching local PID alone does not identify a remote or legacy owner; ask the user before takeover."
+        }
+    });
+    let mut response = json_response(StatusCode::CONFLICT, body);
+    if let Ok(value) = HeaderValue::from_str(&other.lease_remaining_secs.max(1).to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
 /// Gate a device-control request on the phone owner lease. Call right after
 /// the mutation-header check in every handler that drives the phone.
 ///
@@ -721,19 +788,48 @@ fn owner_claim_from_headers(headers: &HeaderMap) -> Result<OwnerClaim<'_>, Respo
 /// released runner (see [`maybe_prewarm`]).
 fn claim_phone_owner(state: &AppState, headers: &HeaderMap) -> Result<bool, Response> {
     let claim = owner_claim_from_headers(headers)?;
+    let incoming = registered_owner_process(headers)?;
     let lease = std::time::Duration::from_secs(state.owner_lease_secs);
     let now = Instant::now();
     let mut traces = recover(state.action_traces.lock());
     let mut slot = recover(state.owner.lock());
     let previous = slot.clone();
-    let outcome = arbitrate_owner(&mut slot, claim, now, lease);
+    let reaped = !screen_private_now(&state.private_until) && slot.as_ref().is_some_and(owner_process_stale);
+    if reaped { *slot = None; }
+    let identity_collision = slot.as_ref().is_some_and(|owner|
+        now.saturating_duration_since(owner.last_seen) < lease && matches!(claim, OwnerClaim::Named(name) if name == owner.name)
+            && owner.process.is_some() && incoming.is_some() && owner.process != incoming);
+    let identity_takeover = matches!(claim, OwnerClaim::Takeover(_))
+        && previous.as_ref().is_some_and(|owner| owner.process != incoming);
+    let outcome = if identity_collision {
+        let current = slot.as_ref().expect("collision has an owner");
+        Err(OwnedByOther {
+            owner: current.name.clone(),
+            lease_remaining_secs: lease_remaining(current.last_seen, now, lease).as_secs(),
+            idle_secs: now.saturating_duration_since(current.last_active).as_secs(),
+            process: current.process.clone(),
+        })
+    } else { arbitrate_owner(&mut slot, claim, now, lease) };
     if outcome.is_ok() {
         let before = previous.as_ref().filter(|o| now.saturating_duration_since(o.last_seen) < lease).map(|o| &o.name);
         let after = slot.as_ref().map(|o| &o.name);
-        let access_changed=before != after;
+        let access_changed=reaped || identity_takeover || before != after;
         if access_changed {
             state.owner_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             crate::activity::clear_live();
+        }
+        if let Some(owner) = slot.as_mut() {
+            // Do not upgrade an unidentified legacy lease on same-name refresh:
+            // a remote process may happen to have the same PID.
+            if reaped || before.is_none() || matches!(claim, OwnerClaim::Takeover(_)) {
+                owner.process = incoming;
+            }
+        }
+        if reaped {
+            if let Some(previous) = previous.as_ref() {
+                recover(state.owner_snapshots.lock()).remove(&previous.name);
+                tracing::info!(owner=%previous.name, "released abandoned local MCP owner");
+            }
         }
         // Removing an already-lapsed slot does not revoke owner-less reads
         // started after expiry. It still must release that slot's old trace.
@@ -758,23 +854,12 @@ fn claim_phone_owner(state: &AppState, headers: &HeaderMap) -> Result<bool, Resp
                 .map(|owner| owner.name);
             Ok(match claim {
                 OwnerClaim::Named(name) | OwnerClaim::Takeover(name) => {
-                    live_previous.as_deref() != Some(name)
+                    reaped || identity_takeover || live_previous.as_deref() != Some(name)
                 }
                 OwnerClaim::Anonymous => false,
             })
         }
-        Err(other) => Err(with_security_headers(
-            Response::builder()
-                .status(StatusCode::CONFLICT)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::RETRY_AFTER, other.lease_remaining_secs.max(1).to_string())
-                .body(Body::from(format!(
-                    r#"{{"ok":false,"error":"phone_owned","owner":{},"owner_lease_remaining_secs":{},"outcome":"not_sent","hint":"another session is driving this phone; wait for its lease to lapse, or ask the user whether that session can release it (POST /agent/owner)"}}"#,
-                    serde_json::to_string(&other.owner).unwrap_or_else(|_| "null".into()),
-                    other.lease_remaining_secs
-                )))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        )),
+        Err(other) => Err(phone_owned_response(&other, private_secs_left(&state.private_until))),
     }
 }
 
@@ -784,8 +869,9 @@ const HUMAN_VIEWER_OWNER: &str = "ios-remote";
 /// Give up a lease held by the app's remote viewer or its startup launch, and
 /// only those: another agent's lease still wins.
 fn yield_viewer_lease(state: &AppState) {
-    if matches!(owner_status(state).0.as_deref(), Some(HUMAN_VIEWER_OWNER | "iphone-local-startup")) {
-        state.release_owner_lease();
+    let (owner, _, epoch) = owner_status_versioned(state);
+    if matches!(owner.as_deref(), Some(HUMAN_VIEWER_OWNER | "iphone-local-startup")) {
+        state.release_owner_lease_epoch(Some(epoch));
     }
 }
 
@@ -796,6 +882,9 @@ fn owner_status(state: &AppState) -> (Option<String>, u64) {
 }
 
 fn owner_status_versioned(state: &AppState) -> (Option<String>, u64, u64) {
+    // Housekeeping only: expire proven dead local owners without taking
+    // control, reconnecting, or clearing a human/private hold.
+    state.reap_abandoned_mcp_owner();
     let lease = std::time::Duration::from_secs(state.owner_lease_secs);
     let now = Instant::now();
     let slot = recover(state.owner.lock());
@@ -876,23 +965,34 @@ async fn agent_owner_inner(
         Ok(claim) => claim,
         Err(response) => return response,
     };
-    let (current, remaining) = owner_status(&state);
-    let allowed = match (&current, claim) {
+    state.reap_abandoned_mcp_owner();
+    let now = Instant::now();
+    let lease = std::time::Duration::from_secs(state.owner_lease_secs);
+    let (snapshot, epoch) = {
+        let slot = recover(state.owner.lock());
+        (slot.clone(), state.owner_epoch.load(std::sync::atomic::Ordering::Acquire))
+    };
+    let live = snapshot.as_ref().filter(|owner| now.saturating_duration_since(owner.last_seen) < lease);
+    let current = live.map(|owner| owner.name.clone());
+    let incoming = match registered_owner_process(&headers) {
+        Ok(identity) => identity,
+        Err(refused) => return refused,
+    };
+    let collision = live.is_some_and(|owner|
+        owner.process.is_some() && incoming.is_some() && owner.process != incoming);
+    let allowed = !collision && match (&current, claim) {
         (None, _) => true,
         (Some(owner), OwnerClaim::Named(name) | OwnerClaim::Takeover(name)) => owner == name,
         (Some(_), OwnerClaim::Anonymous) => false,
     };
     if !allowed {
-        return with_security_headers(
-            Response::builder()
-                .status(StatusCode::CONFLICT)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(format!(
-                    r#"{{"ok":false,"error":"phone_owned","owner":{},"owner_lease_remaining_secs":{remaining}}}"#,
-                    serde_json::to_string(&current).unwrap_or_else(|_| "null".into())
-                )))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        );
+        let owner = live.expect("only a live lease can refuse release");
+        return phone_owned_response(&OwnedByOther {
+            owner: owner.name.clone(),
+            lease_remaining_secs: lease_remaining(owner.last_seen, now, lease).as_secs(),
+            idle_secs: now.saturating_duration_since(owner.last_active).as_secs(),
+            process: owner.process.clone(),
+        }, private_secs_left(&state.private_until));
     }
     // A lapsed lease still names who held it last: only that session ending
     // its task may end it after the lapse (its own reads do not renew the
@@ -900,11 +1000,15 @@ async fn agent_owner_inner(
     // itself, so its release is the one that counts.
     let lapsed_own = match claim {
         OwnerClaim::Named(name) | OwnerClaim::Takeover(name) => {
-            recover(state.owner.lock()).as_ref().is_some_and(|owner| owner.name == name)
+            snapshot.as_ref().is_some_and(|owner| owner.name == name)
         }
         OwnerClaim::Anonymous => false,
     };
-    state.release_owner_lease();
+    if !state.release_owner_lease_epoch(Some(epoch)) {
+        return ControlRefusal::new(StatusCode::CONFLICT, "control_scope_changed", true)
+            .with("hint", serde_json::json!("the lease changed while releasing; check status and release only this session's current lease"))
+            .into_response();
+    }
     // While a lease is live the idle watchdog leaves the phone alone; the
     // idle window starts when it is given back, not at the last action.
     state.touch_activity();
@@ -949,12 +1053,35 @@ impl AppState {
         )
     }
 
-    fn release_owner_lease(&self) {
+    fn reap_abandoned_mcp_owner(&self) {
+        if screen_private_now(&self.private_until) { return; }
         let mut traces = recover(self.action_traces.lock());
         let mut owner = recover(self.owner.lock());
+        // The hold writer uses this same owner lock while publishing privacy.
+        if screen_private_now(&self.private_until) || !owner.as_ref().is_some_and(owner_process_stale) { return; }
+        if let Some(previous) = owner.take() {
+            traces.end_owner(&previous.name);
+            recover(self.owner_snapshots.lock()).remove(&previous.name);
+            self.owner_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            crate::activity::clear_live();
+            tracing::info!(owner=%previous.name, "released abandoned local MCP owner");
+        }
+    }
+
+    fn release_owner_lease(&self) {
+        self.release_owner_lease_epoch(None);
+    }
+
+    fn release_owner_lease_epoch(&self, expected: Option<u64>) -> bool {
+        let mut traces = recover(self.action_traces.lock());
+        let mut owner = recover(self.owner.lock());
+        if expected.is_some_and(|epoch| epoch != self.owner_epoch.load(std::sync::atomic::Ordering::Acquire)) {
+            return false;
+        }
         if let Some(previous) = owner.take() { traces.end_owner(&previous.name); }
         self.owner_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         crate::activity::clear_live();
+        true
     }
 
     /// Stamp "remote driving happened just now" for the idle-release watchdog.
@@ -998,6 +1125,7 @@ impl AppState {
     /// lease keeps it, and the idle window counts from whichever came later,
     /// the last action or the end of the lease (see [`lease_idle_clock`]).
     fn idle_release_waits(&self, window: std::time::Duration) -> bool {
+        self.reap_abandoned_mcp_owner();
         let lease = std::time::Duration::from_secs(self.owner_lease_secs);
         let owner_age = recover(self.owner.lock())
             .as_ref()
@@ -1009,6 +1137,7 @@ impl AppState {
     /// ([`crate::keep_awake`]): a hold lease, an open live view, a live owner
     /// lease, or a driving request within `window`.
     pub fn phone_in_use(&self, window: std::time::Duration) -> bool {
+        self.reap_abandoned_mcp_owner();
         if self.held() || self.viewer_busy() || self.idle_for() < window {
             return true;
         }
@@ -5573,6 +5702,7 @@ pub fn spawn_idle_release_watchdog(state: Arc<AppState>) {
                 _ = tokio::time::sleep(POLL) => {}
                 _ = TASK_END_WAKE.notified() => {}
             }
+            state.reap_abandoned_mcp_owner();
             if state.released.load(Ordering::Acquire) {
                 clear_task_end();
                 continue; // already let go — reconnect is on-demand (agent_input)
@@ -12000,6 +12130,7 @@ fn renew_after_long_text(state: &AppState, headers: &HeaderMap, action: &serde_j
     if let Some(owner) = slot.as_mut() {
         if lease_remaining(owner.last_seen, now, lease).is_zero() { return; }
         owner.last_seen = owner.last_seen.max(now);
+        owner.last_active = now;
     }
     state.touch_activity();
 }
@@ -19569,6 +19700,7 @@ fn hold_owner_lease(
         return false;
     };
     let reincarnated = lease_remaining(owner.last_seen, now, lease).is_zero();
+    owner.last_active = now;
     let hold = std::time::Duration::from_secs(secs);
     owner.last_seen = if hold > lease {
         now + (hold - lease)
@@ -19578,10 +19710,10 @@ fn hold_owner_lease(
     reincarnated
 }
 
-fn extend_hold_owner(state: &AppState, holder: &str, now: Instant, secs: u64) {
-    let mut owner = recover(state.owner.lock());
+// The caller holds the owner lock through the hold/privacy write.
+fn extend_hold_owner(state: &AppState, owner: &mut Option<PhoneOwner>, holder: &str, now: Instant, secs: u64) {
     if hold_owner_lease(
-        &mut owner,
+        owner,
         holder,
         now,
         secs,
@@ -19747,6 +19879,20 @@ async fn agent_hold(
         Ok(OwnerClaim::Named(name) | OwnerClaim::Takeover(name)) => Some(name.to_string()),
         _ => None,
     };
+    // Publish ownership, hold expiry and privacy as one owner-locked update.
+    // Otherwise a reaper could remove the owner between admission and the
+    // private handoff, letting a successor clear a handoff it did not start.
+    let mut slot = recover(state.owner.lock());
+    let incoming = named_owner(&headers).and_then(|name| headers.get(core::owner_process::HEADER)
+        .and_then(|value| value.to_str().ok()).and_then(|value| core::owner_process::Identity::parse(name, value)));
+    let same_name = slot.as_ref().map(|owner| owner.name.as_str()) == holder.as_deref();
+    let same_process = slot.as_ref().is_none_or(|owner|
+        owner.process.is_none() || incoming.is_none() || owner.process == incoming);
+    if !same_name || !same_process {
+        return ControlRefusal::new(StatusCode::CONFLICT, "control_scope_changed", true)
+            .with("hint", serde_json::json!("ownership changed before the hold was published; no hold or privacy state was changed"))
+            .into_response();
+    }
     if !try_take_hold(&state.runner_lifecycle, &state.hold_until, secs) {
         return with_security_headers(
             Response::builder()
@@ -19760,9 +19906,10 @@ async fn agent_hold(
         );
     }
     if let Some(holder) = holder {
-        extend_hold_owner(&state, &holder, Instant::now(), secs);
+        extend_hold_owner(&state, &mut slot, &holder, Instant::now(), secs);
     }
     set_screen_private(&state, private, secs);
+    drop(slot);
     state.touch_activity();
     let screen_private_secs = state.screen_private_secs();
     with_security_headers(
@@ -24072,7 +24219,7 @@ mod tests {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let state = fixture_app_state(None);
             let lapsed = Instant::now() - std::time::Duration::from_secs(state.owner_lease_secs + 60);
-            *state.owner.lock().unwrap() = Some(PhoneOwner { name: "reader-session".into(), last_seen: lapsed });
+            *state.owner.lock().unwrap() = Some(PhoneOwner::new("reader-session".into(), lapsed));
             assert!(owner_status(&state).0.is_none(), "no live lease: it lapsed during a long think");
             // A different session releasing does not end this one's task.
             *recover(TASK_ENDED_AT.lock()) = None;
@@ -24083,7 +24230,7 @@ mod tests {
                     .body(Body::from(r#"{"release":true}"#)).unwrap()).await.unwrap();
             assert_eq!(other.status(), StatusCode::OK);
             assert!(recover(TASK_ENDED_AT.lock()).is_none(), "not that session's task");
-            *state.owner.lock().unwrap() = Some(PhoneOwner { name: "reader-session".into(), last_seen: lapsed });
+            *state.owner.lock().unwrap() = Some(PhoneOwner::new("reader-session".into(), lapsed));
             let before = Instant::now();
             let response = router(state.clone()).oneshot(
                 axum::http::Request::builder().method("POST").uri("/agent/owner")
@@ -24168,7 +24315,7 @@ mod tests {
         use tower::ServiceExt;
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let state=fixture_app_state(None);
-            *state.owner.lock().unwrap()=Some(PhoneOwner{name:"activity-owner".into(),last_seen:Instant::now()});
+            *state.owner.lock().unwrap()=Some(PhoneOwner::new("activity-owner".into(), Instant::now()));
             let response=router(state.clone()).oneshot(axum::http::Request::builder().uri("/agent/activity?live=true").body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(response.headers().get(header::CACHE_CONTROL).unwrap(),"no-store");
             state.owner_epoch.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
@@ -24185,7 +24332,7 @@ mod tests {
         for mode in [0,1,2] {
             let expired=mode>0;
             let owner=match mode {0=>"released-owner",1=>"expired-owner",_=>"expired-anonymous-owner"};
-            *state.owner.lock().unwrap()=Some(PhoneOwner{name:owner.into(),last_seen:if expired {Instant::now()-std::time::Duration::from_secs(state.owner_lease_secs+1)} else {Instant::now()}});
+            *state.owner.lock().unwrap()=Some(PhoneOwner::new(owner.into(), if expired {Instant::now()-std::time::Duration::from_secs(state.owner_lease_secs+1)} else {Instant::now()}));
             assert!(state.action_traces.lock().unwrap().start(owner,"run"));
             let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
             if expired {
@@ -24204,7 +24351,7 @@ mod tests {
         let mut headers=HeaderMap::new();headers.insert("x-phone-owner","install-owner".parse().unwrap());
         state.action_traces.lock().unwrap().start("install-owner","run");
         let handle=state.action_traces.lock().unwrap().active_handle("install-owner").unwrap();
-        *state.owner.lock().unwrap()=Some(PhoneOwner{name:"other-owner".into(),last_seen:Instant::now()});
+        *state.owner.lock().unwrap()=Some(PhoneOwner::new("other-owner".into(), Instant::now()));
         for mut result in [
             serde_json::json!({"ok":true,"installed":true}),
             serde_json::json!({"ok":false,"error":"outcome_unknown","outcome":"unknown"}),
@@ -24276,14 +24423,11 @@ mod tests {
             (Some("a"), false, Some("b"), true),
         ] {
             let state = readiness_test_state();
-            *recover(state.owner.lock()) = previous.map(|name| PhoneOwner {
-                name: name.into(),
-                last_seen: if expired {
+            *recover(state.owner.lock()) = previous.map(|name| PhoneOwner::new(name.into(), if expired {
                     Instant::now() - std::time::Duration::from_secs(state.owner_lease_secs + 1)
                 } else {
                     Instant::now()
-                },
-            });
+                }));
             let mut headers = HeaderMap::new();
             if let Some(name) = requested {
                 headers.insert("x-phone-owner", name.parse().unwrap());
@@ -25803,21 +25947,21 @@ mod tests {
     #[test]
     fn hold_update_bumps_owner_incarnation_only_on_revival() {
         let state=readiness_test_state();let now=Instant::now();
-        *recover(state.owner.lock())=Some(PhoneOwner{name:"holder".into(),last_seen:now});
+        *recover(state.owner.lock())=Some(PhoneOwner::new("holder".into(), now));
         let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
-        extend_hold_owner(&state,"holder",now,0);
+        extend_hold_owner(&state,&mut *recover(state.owner.lock()),"holder",now,0);
         assert_eq!(epoch,state.owner_epoch.load(std::sync::atomic::Ordering::Acquire));
         let later=now+std::time::Duration::from_secs(state.owner_lease_secs+1);
-        extend_hold_owner(&state,"holder",later,0);
+        extend_hold_owner(&state,&mut *recover(state.owner.lock()),"holder",later,0);
         assert_eq!(epoch+1,state.owner_epoch.load(std::sync::atomic::Ordering::Acquire));
-        extend_hold_owner(&state,"holder",later,0);
+        extend_hold_owner(&state,&mut *recover(state.owner.lock()),"holder",later,0);
         assert_eq!(epoch+1,state.owner_epoch.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]
     fn delayed_hold_reports_an_expired_lease_revival() {
         let now=Instant::now();let lease=std::time::Duration::from_secs(5);
-        let mut owner=Some(PhoneOwner{name:"holder".into(),last_seen:now});
+        let mut owner=Some(PhoneOwner::new("holder".into(), now));
         assert!(!hold_owner_lease(&mut owner,"holder",now,10,lease));
         assert!(hold_owner_lease(&mut owner,"holder",now+std::time::Duration::from_secs(11),0,lease));
         assert!(!hold_owner_lease(&mut owner,"holder",now+std::time::Duration::from_secs(11),0,lease));
@@ -31159,7 +31303,7 @@ mod tests {
             use http_body_util::BodyExt as _;
             use tower::ServiceExt as _;
             let state = readiness_test_state();
-            *recover(state.owner.lock())=Some(PhoneOwner{name:"wire-owner".into(),last_seen:Instant::now()});
+            *recover(state.owner.lock())=Some(PhoneOwner::new("wire-owner".into(), Instant::now()));
             state.owner_epoch.store(7,std::sync::atomic::Ordering::Release);
             let response=router(state).oneshot(axum::http::Request::builder()
                 .uri("/agent/status").body(Body::empty()).unwrap()).await.unwrap();
@@ -31219,7 +31363,7 @@ mod tests {
     fn a_task_start_yields_only_the_viewer_lease() {
         let state = readiness_test_state();
         for (holder, kept) in [(HUMAN_VIEWER_OWNER, false), ("iphone-local-startup", false), ("claude-1", true)] {
-            *recover(state.owner.lock()) = Some(PhoneOwner { name: holder.into(), last_seen: Instant::now() });
+            *recover(state.owner.lock()) = Some(PhoneOwner::new(holder.into(), Instant::now()));
             yield_viewer_lease(&state);
             assert_eq!(owner_status(&state).0.is_some(), kept, "{holder}");
         }
@@ -31319,6 +31463,216 @@ mod tests {
 
     /// The four lease states, decided read-only. An expired record blocks
     /// nobody, and the holder must be told about its own phone.
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct TestMcpProcess {
+        child: std::process::Child,
+        _dir: tempfile::TempDir,
+        identity: core::owner_process::Identity,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl TestMcpProcess {
+        fn start() -> Self {
+            let domain = core::owner_process::domain().expect("test host process domain").to_string();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("iphone-use-mcp");
+            std::fs::copy("/bin/sleep", &path).unwrap();
+            let mut child = std::process::Command::new(&path).arg("60")
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()).spawn().unwrap();
+            let probe = core::owner_process::probe(child.id());
+            let started = match probe {
+                core::owner_process::Probe::Alive { started, is_mcp:true } => started,
+                _ => { let _=child.kill();let _=child.wait();panic!("named child was not inspectable: {probe:?}"); }
+            };
+            let identity = core::owner_process::Identity { domain, pid:child.id(), started };
+            Self { child, _dir:dir, identity }
+        }
+        fn owner(&self) -> String { format!("mcp-{}", self.identity.pid) }
+        fn headers(&self) -> HeaderMap {
+            let mut headers=HeaderMap::new();
+            headers.insert("x-phone-owner",self.owner().parse().unwrap());
+            headers.insert(core::owner_process::HEADER,self.identity.header().parse().unwrap());
+            headers
+        }
+        fn stop(&mut self) {
+            if self.child.try_wait().ok().flatten().is_none() { let _=self.child.kill(); }
+            let _=self.child.wait();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl Drop for TestMcpProcess { fn drop(&mut self) { self.stop(); } }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_exit_reclaims_only_after_private_handoff_ends() {
+        block(async {
+            let mut process=TestMcpProcess::start();
+            let state=readiness_test_state();
+            assert!(claim_phone_owner(&state,&process.headers()).unwrap());
+            assert_eq!(recover(state.owner.lock()).as_ref().unwrap().process,Some(process.identity.clone()));
+            let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
+            let hold=Instant::now()+std::time::Duration::from_secs(60);
+            *recover(state.hold_until.lock())=Some(hold);
+            *recover(state.private_until.lock())=Some(hold);
+            recover(state.owner_snapshots.lock()).insert(process.owner(),"old-snapshot".into());
+            process.stop();
+            assert_eq!(core::owner_process::probe(process.identity.pid),core::owner_process::Probe::Gone);
+            assert_eq!(owner_status(&state).0,Some(process.owner()),"private handoff survives process death");
+            let mut other=HeaderMap::new();other.insert("x-phone-owner","next-session".parse().unwrap());
+            let response=claim_phone_owner(&state,&other).unwrap_err();
+            let (_,body)=read_json_response(response).await;let body=body.unwrap();
+            assert!(body["screen_private_secs"].as_u64().unwrap()>0);
+            assert_eq!(body["owner_pid_alive_locally"],false);
+            assert_eq!(state.owner_epoch.load(std::sync::atomic::Ordering::Acquire),epoch);
+            *recover(state.private_until.lock())=Some(Instant::now()-std::time::Duration::from_secs(1));
+            assert!(owner_status(&state).0.is_none(),"expired private handoff no longer retains dead owner");
+            assert!(state.owner_epoch.load(std::sync::atomic::Ordering::Acquire)>epoch);
+            assert_eq!(*recover(state.hold_until.lock()),Some(hold),"keep-awake hold is not cleared");
+            assert!(!recover(state.owner_snapshots.lock()).contains_key(&process.owner()));
+            assert!(claim_phone_owner(&state,&other).unwrap());
+        });
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_live_conflict_reports_idle_pid_and_rejects_foreign_name_collision() {
+        block(async {
+            use tower::ServiceExt;
+            let process=TestMcpProcess::start();let state=readiness_test_state();
+            assert!(claim_phone_owner(&state,&process.headers()).unwrap());
+            {
+                let mut slot=recover(state.owner.lock());let owner=slot.as_mut().unwrap();
+                owner.last_active=Instant::now()-std::time::Duration::from_secs(10);
+                owner.last_seen=Instant::now()+std::time::Duration::from_secs(30);
+            }
+            let before=recover(state.owner.lock()).clone();
+            let mut other=HeaderMap::new();other.insert("x-phone-owner","next-session".parse().unwrap());
+            let response=claim_phone_owner(&state,&other).unwrap_err();
+            let (_,body)=read_json_response(response).await;let body=body.unwrap();
+            assert_eq!(body["owner_pid"],process.identity.pid);
+            assert_eq!(body["owner_pid_alive_locally"],true);
+            assert_eq!(body["owner_process_verified_local"],true);
+            assert!(body["owner_idle_secs"].as_u64().unwrap()>=10);
+            assert!(body["owner_lease_remaining_secs"].as_u64().unwrap()>state.owner_lease_secs);
+            assert_eq!(body["retry_safe"],true);
+            let mut foreign=process.identity.clone();foreign.domain="other-machine/boot".into();
+            let mut headers=process.headers();headers.insert(core::owner_process::HEADER,foreign.header().parse().unwrap());
+            assert_eq!(claim_phone_owner(&state,&headers).unwrap_err().status(),StatusCode::CONFLICT);
+            let response=router(state.clone()).oneshot(axum::http::Request::builder().method("POST").uri("/agent/owner")
+                .header("x-phone-control","1").header("x-phone-owner",process.owner())
+                .header(core::owner_process::HEADER,foreign.header()).body(Body::from(r#"{"release":true}"#)).unwrap()).await.unwrap();
+            assert_eq!(response.status(),StatusCode::CONFLICT,"same PID on another host cannot release this lease");
+            assert_eq!(*recover(state.owner.lock()),before);
+            let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
+            headers.insert("x-phone-owner-takeover","1".parse().unwrap());
+            assert!(claim_phone_owner(&state,&headers).unwrap());
+            assert!(state.owner_epoch.load(std::sync::atomic::Ordering::Acquire)>epoch,"identity takeover revokes the old scope");
+            assert_eq!(recover(state.owner.lock()).as_ref().unwrap().process,Some(foreign));
+        });
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_dead_pid_does_not_identify_remote_or_legacy_owners() {
+        block(async {
+            let mut process=TestMcpProcess::start();process.stop();
+            for remote in [false,true] {
+                let state=readiness_test_state();
+                let mut owner=PhoneOwner::new(process.owner(),Instant::now());
+                if remote {
+                    let mut identity=process.identity.clone();identity.domain="remote/boot".into();owner.process=Some(identity);
+                }
+                *recover(state.owner.lock())=Some(owner);
+                let before=recover(state.owner.lock()).clone();
+                let mut other=HeaderMap::new();other.insert("x-phone-owner","other".parse().unwrap());
+                let response=claim_phone_owner(&state,&other).unwrap_err();
+                let (_,body)=read_json_response(response).await;let body=body.unwrap();
+                assert_eq!(body["owner_pid_alive_locally"],false);
+                assert_eq!(body["owner_process_verified_local"],false);
+                assert_eq!(*recover(state.owner.lock()),before);
+                assert_eq!(owner_status(&state).0,Some(process.owner()));
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_pid_reuse_revokes_old_epoch_even_when_name_is_unchanged() {
+        let process=TestMcpProcess::start();let state=readiness_test_state();
+        let mut owner=PhoneOwner::new(process.owner(),Instant::now());
+        let mut prior=process.identity.clone();prior.started=prior.started.saturating_add(1);owner.process=Some(prior);
+        *recover(state.owner.lock())=Some(owner);
+        recover(state.owner_snapshots.lock()).insert(process.owner(),"prior-process-snapshot".into());
+        let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
+        assert!(claim_phone_owner(&state,&process.headers()).unwrap(),"new process is a new lease");
+        assert!(state.owner_epoch.load(std::sync::atomic::Ordering::Acquire)>epoch);
+        assert_eq!(recover(state.owner.lock()).as_ref().unwrap().process,Some(process.identity.clone()));
+        assert!(!recover(state.owner_snapshots.lock()).contains_key(&process.owner()));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_metadata_does_not_upgrade_an_unidentified_live_lease() {
+        let process=TestMcpProcess::start();let state=readiness_test_state();
+        *recover(state.owner.lock())=Some(PhoneOwner::new(process.owner(),Instant::now()));
+        assert!(!claim_phone_owner(&state,&process.headers()).unwrap());
+        assert!(recover(state.owner.lock()).as_ref().unwrap().process.is_none());
+        {
+            let mut slot=recover(state.owner.lock());let owner=slot.as_mut().unwrap();
+            owner.last_seen=Instant::now()-std::time::Duration::from_secs(state.owner_lease_secs+1);
+            let mut foreign=process.identity.clone();foreign.domain="remote/boot".into();owner.process=Some(foreign);
+        }
+        assert!(claim_phone_owner(&state,&process.headers()).unwrap(),"expired foreign identity is not a collision");
+        assert_eq!(recover(state.owner.lock()).as_ref().unwrap().process,Some(process.identity.clone()));
+    }
+
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_already_exited_cannot_create_a_new_ghost_lease() {
+        block(async {
+            let mut process=TestMcpProcess::start();let headers=process.headers();process.stop();
+            let state=readiness_test_state();
+            let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
+            let response=claim_phone_owner(&state,&headers).unwrap_err();
+            let (_,body)=read_json_response(response).await;
+            assert_eq!(body.unwrap()["error"],"owner_process_exited");
+            assert!(recover(state.owner.lock()).is_none());
+            assert_eq!(state.owner_epoch.load(std::sync::atomic::Ordering::Acquire),epoch);
+        });
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_metadata_cannot_register_a_different_executable() {
+        let pid=std::process::id();
+        let core::owner_process::Probe::Alive { started, is_mcp:false }=core::owner_process::probe(pid)
+            else { panic!("test executable must not be an MCP"); };
+        let identity=core::owner_process::Identity { domain:core::owner_process::domain().unwrap().into(),pid,started };
+        let mut headers=HeaderMap::new();
+        headers.insert("x-phone-owner",format!("mcp-{pid}").parse().unwrap());
+        headers.insert(core::owner_process::HEADER,identity.header().parse().unwrap());
+        let state=readiness_test_state();
+        assert!(claim_phone_owner(&state,&headers).unwrap());
+        assert!(recover(state.owner.lock()).as_ref().unwrap().process.is_none());
+    }
+
+    #[test]
+    fn local_mcp_release_epoch_cannot_clear_a_successor() {
+        let state=readiness_test_state();
+        let mut headers=HeaderMap::new();headers.insert("x-phone-owner","first".parse().unwrap());
+        assert!(claim_phone_owner(&state,&headers).unwrap());
+        let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
+        state.release_owner_lease();
+        headers.insert("x-phone-owner","successor".parse().unwrap());
+        assert!(claim_phone_owner(&state,&headers).unwrap());
+        assert!(!state.release_owner_lease_epoch(Some(epoch)));
+        assert_eq!(owner_status(&state).0.as_deref(),Some("successor"));
+    }
+
     #[test]
     fn lease_states_are_classified_without_touching_the_lease() {
         block(async {
@@ -31328,10 +31682,7 @@ mod tests {
             let json = capabilities_json(&state, None).await;
             assert_eq!(json["available"]["detail"]["ownership"], "free");
 
-            *recover(state.owner.lock()) = Some(PhoneOwner {
-                name: "agent-a".to_string(),
-                last_seen: Instant::now(),
-            });
+            *recover(state.owner.lock()) = Some(PhoneOwner::new("agent-a".to_string(), Instant::now()));
             let before = recover(state.owner.lock()).clone().unwrap();
 
             // The holder itself.
@@ -31375,11 +31726,8 @@ mod tests {
             assert_eq!(json["available"]["detail"]["ownership"], "self");
 
             // An expired record blocks nobody.
-            *recover(state.owner.lock()) = Some(PhoneOwner {
-                name: "agent-a".to_string(),
-                last_seen: Instant::now()
-                    - std::time::Duration::from_secs(state.owner_lease_secs + 1),
-            });
+            *recover(state.owner.lock()) = Some(PhoneOwner::new("agent-a".to_string(), Instant::now()
+                    - std::time::Duration::from_secs(state.owner_lease_secs + 1)));
             let json = capabilities_json(&state, Some("agent-b")).await;
             assert_eq!(json["available"]["detail"]["ownership"], "expired");
             assert_ne!(json["available"]["blocked_by"], "owned_by_other");

@@ -179,6 +179,31 @@ send `X-Phone-Owner-Takeover: 1` unless the user confirms the other session is
 abandoned. Release yours when done: `POST /agent/owner {"release":true}` / MCP
 `phone_release_owner`.
 
+MCP also sends a public process-correlation header for its default owner name
+(and numeric HTTP-session suffix). On macOS/Linux it binds the boot/PID
+namespace, PID and process start stamp. The daemon verifies local identities
+against the OS and the MCP executable before registering them. When that
+process exits, becomes a zombie or its PID is reused, a control claim, status
+check, or idle/keep-awake sweep can reclaim the lease and revoke its old epoch.
+It does not restart the Runner. An active private user handoff defers reclamation
+until the handoff ends; hold/privacy state is never cleared by the reaper.
+
+A foreign, custom or legacy owner without verified local process metadata is
+not reclaimed from a coincident local PID. Those leases retain normal expiry
+and explicit release/takeover rules. Upgrade/restart both MCP and daemon for
+new leases to carry the correlation; an unidentified live lease is not upgraded
+on a same-name refresh. Permission-denied or unsupported process inspection
+is not evidence of process exit.
+
+409 phone_owned diagnostics include owner_pid, owner_pid_alive_locally,
+owner_process_verified_local, owner_idle_secs, owner_lease_remaining_secs and
+screen_private_secs. Local liveness is just this host's PID observation;
+it never establishes that an unidentified/foreign owner has stopped.
+Idle time uses actual admitted activity, separate from a hold-extended expiry.
+A different supplied process identity cannot refresh or release a same-named
+lease. Release also checks the captured owner epoch before clearing it, so an
+old request cannot erase a successor's lease.
+
 **Hold.** For a human-in-the-loop pause inside a task (operator types a PIN,
 approves a prompt, fetches a code): `POST /agent/hold {"secs":600}` / MCP
 `phone_hold(secs)` (max 14400; 0 clears). Clear it when the pause ends. A hold

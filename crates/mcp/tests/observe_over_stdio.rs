@@ -700,3 +700,52 @@ fn auth_rate_limit_preserves_a_safe_retry_over_mcp_stdio() {
         assert_eq!(daemon.requests.lock().unwrap().len(), 1);
     }
 }
+
+#[test]
+#[cfg(any(target_os="macos",target_os="linux"))]
+fn a_real_mcp_process_sends_verifiable_identity_and_becomes_stale_on_exit() {
+    let daemon=ScriptedDaemon::start("200 OK",br#"{"ok":true}"#.to_vec());
+    let mut child=McpChild::start_options(&daemon.url,"full",&[
+        ("IPHONE_USE_OWNER",""),("IPHONE_USE_MCP_PREWARM","0")]);
+    let pid=child.child.id();
+    let reply=child.call_tool(2,"phone_hold",serde_json::json!({"secs":1}));
+    assert_ne!(reply["result"]["isError"],true,"{reply}");
+    let (owner,header)={
+        let requests=daemon.requests.lock().unwrap();
+        let request=&requests[0];
+        let value=|wanted:&str| request.lines().find_map(|line| {
+            let (name,value)=line.split_once(':')?;
+            name.eq_ignore_ascii_case(wanted).then(||value.trim().to_string())
+        }).unwrap();
+        (value("x-phone-owner"),value(iu_core::owner_process::HEADER))
+    };
+    assert_eq!(owner,format!("mcp-{pid}"));
+    let identity=iu_core::owner_process::Identity::parse(&owner,&header).unwrap();
+    assert_eq!(identity.pid,pid);
+    assert!(identity.verified_by(iu_core::owner_process::domain(),iu_core::owner_process::probe(pid)));
+    drop(child);
+    assert!(identity.stale_here(),"the exited actual MCP must be reclaimable");
+}
+
+#[test]
+fn ownership_process_diagnostics_survive_mcp_output_modes() {
+    let body=serde_json::json!({"ok":false,"error":"phone_owned","owner":"mcp-123",
+        "owner_pid":123,"owner_pid_alive_locally":true,"owner_process_verified_local":true,
+        "owner_idle_secs":10,"owner_lease_remaining_secs":120,"screen_private_secs":0,
+        "outcome":"not_sent","retry_safe":true,"hint":"ask the owning session to release; never infer a remote owner's exit from a local PID"});
+    for mode in ["full","slim","off"] {
+        let daemon=ScriptedDaemon::start("409 Conflict",body.to_string().into_bytes());
+        let mut child=McpChild::start_with(&daemon.url,mode);
+        let reply=child.call_tool(2,"phone_tap",serde_json::json!({"x":0.5,"y":0.5}));
+        assert_eq!(reply["result"]["isError"],true,"{reply}");
+        if mode != "off" {
+            let actual=&reply["result"]["structuredContent"];
+            for key in ["owner","owner_pid","owner_pid_alive_locally","owner_process_verified_local",
+                "owner_idle_secs","owner_lease_remaining_secs","screen_private_secs","retry_safe"] {
+                assert_eq!(actual[key],body[key],"{mode}: {key}: {reply}");
+            }
+        }
+        let text=reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("owner_pid") && text.contains("ask the owning session"),"{reply}");
+    }
+}
