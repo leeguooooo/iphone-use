@@ -29,7 +29,7 @@ program = r'''
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/message.h>
 #import <math.h>
-typedef id (*IPURMsgSendElementAtPoint)(id, SEL, CGPoint, NSError **);
+typedef id (*IPURMsgSendHitTestSnapshot)(id, SEL, id, CGPoint, NSError **);
 @interface IPURBridge : NSObject
 + (NSArray *)activeApplicationElements;
 + (id)systemApplicationElement;
@@ -47,9 +47,13 @@ static NSInteger calls, probes, checks;
 static BOOL hitErrors, hitThrows;
 @interface HitClient : NSObject
 - (id)accessibilityElementForElementAtPoint:(CGPoint)point error:(NSError **)error;
+- (id)hitTestElement:(id)unused withPoint:(CGPoint)point error:(NSError **)error;
 @end
 @implementation HitClient
-- (id)accessibilityElementForElementAtPoint:(CGPoint)point error:(NSError **)error {
+// Model the real iOS stub independently: it must never be selected.
+- (id)accessibilityElementForElementAtPoint:(CGPoint)point error:(NSError **)error { abort(); }
+- (id)hitTestElement:(id)unused withPoint:(CGPoint)point error:(NSError **)error {
+  if (unused != nil) abort();
   NSInteger index = calls++;
   if (hitThrows) @throw [NSException exceptionWithName:@"synthetic" reason:nil userInfo:nil];
   if (hitErrors && error) *error = [NSError errorWithDomain:@"synthetic" code:1 userInfo:nil];
@@ -57,6 +61,21 @@ static BOOL hitErrors, hitThrows;
   int pid = index < hits.count ? hits[index].intValue : hits.lastObject.intValue;
   return pid > 0 ? @{@"pid":@(pid)} : nil;
 }
+@end
+'''
+program += block(source, "static BOOL IPURPointHitTestAvailable(id client)")
+program += r'''
+@interface MacOnly : NSObject
+- (id)accessibilityElementForElementAtPoint:(CGPoint)point error:(NSError **)error;
+@end
+@implementation MacOnly
+- (id)accessibilityElementForElementAtPoint:(CGPoint)point error:(NSError **)error { abort(); }
+@end
+@interface WrongPointABI : NSObject
+- (id)hitTestElement:(id)unused withPoint:(id)point error:(NSError **)error;
+@end
+@implementation WrongPointABI
+- (id)hitTestElement:(id)unused withPoint:(id)point error:(NSError **)error { abort(); }
 @end
 '''
 program += cache + "\n" + block(source, "static BOOL IPURUseRequestCache(void)")
@@ -98,6 +117,8 @@ int main(void) { @autoreleasepool {
   reset(@[root(42),root(43)],@[@42,@43,@42,@43,@42,@43,@42,@43,@0]);expect(0,9);
   reset(@[root(42)],@[@0,@0,@0,@0,@0,@0,@0,@0,@0]);expect(0,9);
   reset(@[root(42)],@[@42]);client=[NSObject new];expect(0,0);
+  reset(@[root(42)],@[@42]);client=[MacOnly new];expect(0,0);
+  reset(@[root(42)],@[@42]);client=[WrongPointABI new];expect(0,0);
   reset(@[root(42)],@[@42]);hitErrors=YES;expect(0,9);
   reset(@[root(42)],@[@42]);hitThrows=YES;expect(0,9);
   reset(@[root(42)],@[@88,@42,@88,@42,@88,@42,@88,@42,@88]);expect(0,9);

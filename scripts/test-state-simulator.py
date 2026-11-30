@@ -311,9 +311,9 @@ def main():
             time.sleep(0.1)
         state(after_tick=ready['tick'])
         active = native('/wda/activeAppInfo')
+        save('active-before.json', active)
         assert active['body']['value']['bundleId'] == BUNDLE and active['body']['value']['pid'] == expected_pid
         assert set(ready['controls']) == {'state.enabled','state.disabled','state.selected','state.unselected','state.field','state.other'}
-        save('active-before.json', active)
         handles = {}
         for identifier in ready['controls']:
             query = native('/elements', {'using': 'accessibility id', 'value': identifier})
