@@ -21,6 +21,7 @@ parser.add_argument('--daemon',type=pathlib.Path,required=True)
 parser.add_argument('--mcp',type=pathlib.Path,required=True)
 parser.add_argument('--out',type=pathlib.Path,required=True)
 parser.add_argument('--runtime',required=True)
+parser.add_argument('--record-native-source',action='store_true',help='record one read-only source diagnostic while the first synthetic dialog is visible')
 args=parser.parse_args()
 recipe=args.xctestrun.resolve(strict=True)
 daemon_binary=args.daemon.resolve(strict=True)
@@ -154,6 +155,9 @@ try:
   record={'mode':mode,'action':action,'default_observe':observe,'before':before};state['cases'].append(record);save()
   if not before or before['status']!=200 or before['body'].get('value',{}).get('text')!=f'IPU471 {mode}':
    (out/'missing-dialog-source.json').write_text(json.dumps(native('/source?format=json'),indent=2));raise RuntimeError('fixture dialog was not visible; no alert action sent')
+  if args.record_native_source and i==0:
+   record['native_source_before']=native('/source?format=json&max_depth=32&max_nodes=1500&extension_calls=0')
+   save()
   # Native /alert is a read-only precondition. The sole mutation goes through MCP.
   current=daemon_status()
   assert current.get('target')=='simulator' and current.get('udid')==sim and current.get('owner') in (None,owner), 'owned target changed'

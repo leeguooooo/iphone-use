@@ -32,6 +32,7 @@ final class XCUIApplication {
   init(bundleIdentifier:String) { processID=fallbackPID }
   func snapshot() throws -> XCUIElementSnapshot { snapshots += 1;return XCUIElementSnapshot() }
 }
+let IPURTreeTimedOutKey="timedOut", IPURTreeBudgetExhaustedKey="budgetExhausted"
 let IPURTreeOkKey="ok", IPURTreeRootKey="root", IPURTreeErrorKey="error", IPURTreeTruncatedKey="truncated"
 enum IPURBridge {
   static func pid(forAXElement element:AnyObject) -> Int32 { (element as? AXRoot)?.pid ?? 0 }
@@ -40,7 +41,7 @@ enum IPURBridge {
   static func application(forPID pid:Int32) -> XCUIApplication? { monitoredPID.map {XCUIApplication(pid:$0)} }
   static func performWithoutQuiescence(_ application:XCUIApplication, block:() -> Void) { block() }
   static func runnerTree(forAXElement element:AnyObject,maxDepth:Int,maxNodes:Int,extensionCallLimit:Int,
-      rememberKey:String?,includeElements:Bool=false) -> [String:Any] {
+      rememberKey:String?,includeElements:Bool=false,budgetMs:Int=0) -> [String:Any] {
     privateReads += 1
     return privateWorks ? ["ok":true,"root":["type":"Application"],"truncated":false] : ["ok":false,"error":"synthetic failure"]
   }

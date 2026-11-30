@@ -42,7 +42,6 @@ typedef int (*IPURMsgSendInt)(id, SEL);
 typedef long long (*IPURMsgSendLongLong)(id, SEL);
 typedef id (*IPURMsgSendObjectInt)(id, SEL, int);
 typedef id (*IPURMsgSendSnapshotRequest)(id, SEL, id, id, id, NSError **);
-typedef id (*IPURMsgSendElementAtPoint)(id, SEL, CGPoint, NSError **);
 typedef id (*IPURMsgSendMapAttributes)(id, SEL, id, BOOL);
 typedef void (*IPURMsgSendPerformWithOptions)(id, SEL, unsigned int, void (^)(void));
 typedef id (*IPURMsgSendInitRecordDisplay)(id, SEL, NSString *, unsigned long long, long long);
@@ -338,8 +337,11 @@ static BOOL IPURUseRequestCache(void)
   // An active process can be a small PiP, keyboard or status-strip overlay.
   // Even a sole AX candidate is not proof that it owns the visible app.
   id axClient = [self axClient];
-  SEL hitTest = NSSelectorFromString(@"accessibilityElementForElementAtPoint:error:");
-  if (axClient == nil || ![axClient respondsToSelector:hitTest]) return nil;
+  // The similarly named accessibilityElementForElementAtPoint:error: is a
+  // macOS-only assertion stub on XCAXClient_iOS. The iOS hit-test wrapper
+  // forwards to requestElementAtPoint:reply: and ignores its first object arg.
+  SEL hitTest = NSSelectorFromString(@"hitTestElement:withPoint:error:");
+  if (!IPURPointHitTestAvailable(axClient)) return nil;
   CGPoint center = probe();
   if (!isfinite(center.x) || !isfinite(center.y) || center.x <= 0 || center.y <= 0) return nil;
   const CGFloat factors[9][2] = {
@@ -354,7 +356,7 @@ static BOOL IPURUseRequestCache(void)
     id hit = nil;
     NSError *error = nil;
     @try {
-      hit = ((IPURMsgSendElementAtPoint)objc_msgSend)(axClient, hitTest, point, &error);
+      hit = ((IPURMsgSendHitTestSnapshot)objc_msgSend)(axClient, hitTest, nil, point, &error);
     } @catch (__unused NSException *exception) { hit = nil; }
     int hitPID = error == nil ? [self pidForAXElement:hit] : 0;
     if (hitPID > 0) votes[@(hitPID)] = @(votes[@(hitPID)].unsignedIntegerValue + 1);
