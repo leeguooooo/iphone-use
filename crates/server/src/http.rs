@@ -12897,8 +12897,9 @@ enum AgentActionStep {
         #[serde(default = "default_agent_actions_poll_ms")]
         poll_ms: u64,
     },
-    /// A bounded animation pause. This is deliberately small and should not be
-    /// used instead of a semantic `wait_for` gate.
+    /// One fresh image check before the following input; no polling or image in the result.
+    AssertImage { expect: core::image_assertion::ImageAssertion },
+    /// A bounded animation pause; prefer a semantic or image precondition.
     Pause { ms: u64 },
 }
 
@@ -13882,6 +13883,9 @@ fn validate_agent_actions(request: &AgentActionsRequest) -> Result<(), String> {
                 }
                 declared_wait_ms = declared_wait_ms.saturating_add(if *timeout_ms == 0 {core::SINGLE_READ_WAIT_BUDGET_MS} else {*timeout_ms});
             }
+            AgentActionStep::AssertImage { expect } => {
+                crate::image_assertion::prepare(expect).map_err(|error| format!("steps[{index}]: {error}"))?;
+            }
             AgentActionStep::Pause { ms } => {
                 if *ms == 0 || *ms > AGENT_ACTIONS_MAX_PAUSE_MS {
                     return Err(format!(
@@ -14533,7 +14537,7 @@ fn batch_needs_private_scope(request: &AgentActionsRequest) -> bool {
             && action.get("element").is_none() && action.get("label").is_none()
             && action.get("confirm_checkout") != Some(&serde_json::Value::Bool(true)))))
         || request.observe || request.steps.iter().any(|step|
-        matches!(step, AgentActionStep::WaitFor { .. })
+        matches!(step, AgentActionStep::WaitFor { .. } | AgentActionStep::AssertImage { .. })
             || matches!(step, AgentActionStep::Action { action, .. } if is_capture_or_volume(action) || action.get("type").and_then(serde_json::Value::as_str) == Some("set_value")))
 }
 
@@ -14591,7 +14595,7 @@ async fn agent_actions_generation(
     }
     let single_read_only = matches!(
         request.steps.as_slice(),
-        [AgentActionStep::WaitFor { timeout_ms: 0, .. }]
+        [AgentActionStep::WaitFor { timeout_ms: 0, .. } | AgentActionStep::AssertImage { .. }]
     );
     let observes_screen = batch_needs_private_scope(&request);
     match claim_phone_owner(&state, &headers) {
@@ -14711,11 +14715,15 @@ async fn agent_actions_scoped(
     // Control priority first: a health probe must not hold the runner while
     // the focus step (or the action after it) waits for it.
     let _priority = state.begin_runner_control();
-    let single_read_only = matches!(request.steps.as_slice(), [AgentActionStep::WaitFor {timeout_ms: 0, ..}]);
+    let single_read_only = matches!(request.steps.as_slice(), [AgentActionStep::WaitFor {timeout_ms: 0, ..} | AgentActionStep::AssertImage { .. }]);
     let system_request_only = request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if is_capture_or_volume(action) || is_lock_shortcut(action)))
         && !request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if !is_capture_or_volume(action) && !is_lock_shortcut(action)));
     let has_continuation = request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if is_input_continuation(action)));
-    if !system_request_only && !single_read_only && !has_continuation { engage_agent_focus(&state, runner, first_launch.flatten(), true).await; }
+    // Do not open a Focus helper before a leading visual guard: that would
+    // change the very screen the precondition must observe.
+    let image_before_input=request.steps.iter().take_while(|step| !matches!(step,AgentActionStep::Action {..}))
+        .any(|step|matches!(step,AgentActionStep::AssertImage {..}));
+    if !system_request_only && !single_read_only && !has_continuation && !image_before_input { engage_agent_focus(&state, runner, first_launch.flatten(), true).await; }
     // Long text steps add their typing time (zero for text up to one chunk).
     let typing_allowance: std::time::Duration = request
         .steps
@@ -14727,7 +14735,9 @@ async fn agent_actions_scoped(
         .sum();
     // A standalone single-read wait also bounds waiting for the runner mutex.
     // In a longer batch its read window starts when that step is reached.
-    let batch_budget = if single_read_only {
+    let batch_budget = if matches!(request.steps.as_slice(),[AgentActionStep::AssertImage {..}]) {
+        std::time::Duration::from_secs(5)
+    } else if single_read_only {
         std::time::Duration::from_millis(core::SINGLE_READ_WAIT_BUDGET_MS)
     } else { AGENT_ACTIONS_DEADLINE + typing_allowance };
     let batch_deadline = tokio::time::Instant::now() + batch_budget;
@@ -15158,6 +15168,40 @@ async fn agent_actions_scoped(
                         &step_results,
                         None,
                     );
+                }
+            }
+            AgentActionStep::AssertImage { expect } => {
+                let prepared=match crate::image_assertion::prepare(expect) {
+                    Ok(prepared)=>prepared,
+                    Err(_) => return agent_actions_failure(StatusCode::UNPROCESSABLE_ENTITY,index,completed,applied_actions,
+                        "image_reference_invalid","not_sent",applied_actions==0,&step_results,None),
+                };
+                let deadline=std::cmp::min(batch_deadline,tokio::time::Instant::now()+std::time::Duration::from_secs(5));
+                let capture=scoped_observation(&state,&capture_scope,async {
+                    let shot=crate::runner::ShotRequest {max_side:Some(1600),jpeg:false,quality:crate::runner::ShotRequest::DEFAULT_QUALITY};
+                    tokio::time::timeout_at(deadline,w.screenshot_sized(shot,deadline.saturating_duration_since(tokio::time::Instant::now()))).await
+                }).await;
+                if batch_privacy_revoked(&state,true,privacy_generation,&capture_scope) {
+                    return private_batch_refusal_with_steps(index,completed,applied_actions,&step_results);
+                }
+                let mut observation=match capture {
+                    Ok(Ok(capture)) => match crate::image_assertion::compare(&prepared,&capture.bytes) {
+                        Ok(observation)=>observation,
+                        Err(reason)=>serde_json::json!({"read":false,"source":"fresh_region_image","reason":reason}),
+                    },
+                    _=>serde_json::json!({"read":false,"source":"fresh_region_image","reason":"capture_unavailable"}),
+                };
+                observation["checked_region"]=serde_json::json!(expect.region());
+                observation["min_similarity"]=expect.threshold().into();
+                if observation.get("similarity").is_none() { observation["similarity"]=serde_json::Value::Null; }
+                if observation.get("matched").is_none() { observation["matched"]=false.into(); }
+                if observation.get("matched_region").is_none() { observation["matched_region"]=serde_json::Value::Null; }
+                let matched=observation["matched"]==true;
+                step_results.push(serde_json::json!({"index":index,"kind":"assert_image","ok":matched,"observation":observation}));
+                if !matched {
+                    let error=if observation["read"]==true {"image_mismatch"} else {"image_unreadable"};
+                    return agent_actions_failure(StatusCode::CONFLICT,index,completed,applied_actions,error,"not_sent",
+                        applied_actions==0,&step_results,Some(observation));
                 }
             }
             AgentActionStep::Pause { ms } => {
@@ -18372,7 +18416,7 @@ fn flow_after_actions(
                     }
                 }
             }
-            Some("wait_for" | "pause") => {
+            Some("wait_for" | "pause" | "assert_image") => {
                 recover(state.flow_trail.lock()).record_step(step.clone(), now)
             }
             _ => {}

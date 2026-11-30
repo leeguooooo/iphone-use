@@ -353,6 +353,15 @@ carries a `registry.hint` to save it as a flow, and a failed `phone_flow_run` na
 | `phone_install_app` | `path?` \| `url?`, `fresh?` | Install an `.ipa`/`.app` from a path on the daemon's Mac or an https URL (≤ 2 GB); `fresh=true` uninstalls first. Apps in `IPHONE_USE_BLOCKED_APPS` are refused |
 | `phone_app_notes` | `bundle`, `text?` | Per-app notes kept by the daemon across sessions: read without `text`, replace with it (Markdown, ≤ 16 KB). Also shown in the `registry` block when the agent enters the app |
 
+Canvas flows can place an `assert_image` step before a coordinate action:
+`{"kind":"assert_image","expect":{"reference_png":"<base64 PNG>","region":[x,y,w,h],"min_similarity":0.98}}`.
+It checks one fresh screenshot's fixed normalized region; no full image is
+returned. `image_mismatch` and `image_unreadable` stop before the next input and
+retain earlier delivery receipts. References must be opaque/detailed PNG crops
+(at most 48 KiB base64 and 1 megapixel); configure the threshold and region to
+distinguish the intended menu from alternate layouts. See [canvas image
+preconditions](../../docs/agent-reference.md#canvas-image-preconditions).
+
 ### Tool profiles and annotations
 
 Every tool carries MCP `annotations`: `readOnlyHint`, `openWorldHint`, and for

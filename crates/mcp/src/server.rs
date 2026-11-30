@@ -587,6 +587,8 @@ pub enum PhoneStep {
         #[serde(default = "default_phone_poll_ms")]
         poll_ms: u64,
     },
+    /// Check a fresh fixed screen region against a PNG reference before later input.
+    AssertImage { expect: iu_core::image_assertion::ImageAssertion },
     /// Fixed pause, 1..3000 ms; prefer `wait_for`.
     Pause { ms: u64 },
 }
@@ -4677,6 +4679,10 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                     "timeout_ms": timeout_ms,
                     "poll_ms": poll_ms
                 })
+            }
+            PhoneStep::AssertImage { expect } => {
+                expect.validate().map_err(|hint|format!("steps[{index}]: {hint}; no action was sent"))?;
+                serde_json::json!({"kind":"assert_image","expect":expect})
             }
             PhoneStep::Pause { ms } => {
                 if ms == 0 || ms > MAX_AFTER_MS {

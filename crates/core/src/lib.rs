@@ -20,3 +20,5 @@ pub mod match_ordinal;
 
 /// Maximum duration of the single observation selected by a tree wait timeout of zero.
 pub const SINGLE_READ_WAIT_BUDGET_MS: u64 = 500;
+
+pub mod image_assertion;
