@@ -1,0 +1,94 @@
+{
+  "scope": "simulator_only",
+  "production_base": "e4b9be902626bf56956d2705f3bb61ce7b9d7f48",
+  "physical_device_acceptance": false,
+  "runtime": "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+  "xcode": "Xcode 27.2\nBuild version 27B52",
+  "run_id": "31ae92e1-ac15-4fe4-a64f-377bc13d04a4",
+  "passed": true,
+  "cases": [
+    {
+      "name": "input-500",
+      "passed": true,
+      "characters": 500,
+      "sha256": "c43a1b625b24cab8ef3f948d824e24c9268e260a03dde211618e22fa190b4f40",
+      "continuation_calls": 2,
+      "continuation_exercised": true,
+      "consumed_token_replay_checked": true
+    },
+    {
+      "name": "literal-private-unicode",
+      "passed": true,
+      "characters": 14,
+      "sha256": "2361926a3cb469d6c9236c5cdcb332f26f8c8cde774ca1667029d26cb2f85d7a",
+      "return_events": 0,
+      "continuation_calls": 0,
+      "replacement_from_middle": true
+    },
+    {
+      "name": "singleline-newline",
+      "passed": true,
+      "error": "newline_requires_multiline_field",
+      "seed_preserved": true,
+      "return_events": 0
+    },
+    {
+      "name": "oversized-before-clear",
+      "passed": true,
+      "error": "invalid_text_request",
+      "seed_preserved": true,
+      "return_events": 0
+    },
+    {
+      "name": "multiline-textview",
+      "passed": true,
+      "characters": 336,
+      "utf16_length": 348,
+      "newlines": 12,
+      "sha256": "a4d690e955d35c137c4873e38ff2b60908f03c8c34af5c602ac30c5f87fa37b0",
+      "continuation_calls": 1,
+      "singleline_unchanged": true,
+      "other_field_unchanged": true
+    }
+  ],
+  "cleanup_errors": [],
+  "simulator_cleanup": {
+    "passed": true,
+    "shutdown_attempts": 1,
+    "delete_attempts": 1,
+    "observations": [
+      "Booted",
+      "Shutdown",
+      "absent"
+    ],
+    "commands": [
+      {
+        "action": "shutdown",
+        "state": "client_completed"
+      },
+      {
+        "action": "delete",
+        "state": "client_completed"
+      }
+    ],
+    "final_state": "absent"
+  },
+  "mcp_process_stopped": true,
+  "fixture_absent_after_cleanup": true,
+  "oversize_refusal": {
+    "error": "invalid_text_request",
+    "ok": false,
+    "outcome": "not_sent",
+    "reason": "invalid_text_request",
+    "retry_safe": true,
+    "summary": "Provide text up to 20000 scalars with optional clear/budget_ms (6000..15000), or continue_token alone. Nothing was sent."
+  },
+  "daemon_sha256": "1c8c302e4950075043997608418b258137231715b21c77cac30519d2e2cd8a50",
+  "mcp_sha256": "3be8da9466e27a7f6b43b8f59845ab9326f8bdad807993a462bfd98310ff9806",
+  "probe_script_sha256": "174f5f368a5d8be7d347c28bff738ccaf4792c8a0e321dedde0c1fae5a7509e2",
+  "working_source_sha256": {
+    "scripts/fixtures/state-availability/main.swift": "be5bf8b327f03d54fd95b7efff5167ff56cbda0bc5748b3ac30bfe872d88d2fc",
+    "scripts/test-state-simulator.py": "174f5f368a5d8be7d347c28bff738ccaf4792c8a0e321dedde0c1fae5a7509e2",
+    "scripts/run-collect-simulator.py": "9226c613fc802d17e3b49a9cbcc6657db86d8cab5f172b7ef790070b478a2d81"
+  }
+}
