@@ -25,6 +25,7 @@ NSString *const IPURTreeErrorKey = @"error";
 NSString *const IPURTreeNodeCountKey = @"nodeCount";
 NSString *const IPURTreeDepthKey = @"depth";
 NSString *const IPURTreeTruncatedKey = @"truncated";
+NSString *const IPURTreeTimedOutKey = @"timedOut";
 NSString *const IPURTreeBudgetExhaustedKey = @"budgetExhausted";
 NSString *const IPURTreeExtensionCallsKey = @"extensionCalls";
 NSString *const IPURNodeAXElementKey = @"__axElement";
@@ -88,6 +89,46 @@ static BOOL IPURPointHitTestAvailable(id client)
 }
 
 @implementation IPURBridge
+
+// MARK: - AX timeout configuration
+
++ (NSDictionary<NSString *, id> *)configureAXTimeout:(double)seconds
+{
+  if (!isfinite(seconds) || seconds <= 0 || seconds > 30) return @{@"supported": @NO, @"reason": @"invalid_timeout"};
+  typedef double (*GetTimeout)(void);
+  typedef void (*SetTimeout)(double);
+  GetTimeout get = (GetTimeout)dlsym(RTLD_DEFAULT, "_XCTAXIPCTimeout");
+  SetTimeout set = (SetTimeout)dlsym(RTLD_DEFAULT, "_XCTSetAXIPCTimeout");
+  id client = [self axClient];
+  SEL selector = NSSelectorFromString(@"_setAXTimeout:error:");
+  if (get == NULL || set == NULL || client == nil || ![client respondsToSelector:selector]) {
+    return @{@"supported": @NO, @"reason": @"timeout_api_unavailable"};
+  }
+  NSMethodSignature *signature = [client methodSignatureForSelector:selector];
+  if (signature.numberOfArguments != 4 || strcmp(signature.methodReturnType, @encode(BOOL)) != 0
+      || strcmp([signature getArgumentTypeAtIndex:2], @encode(double)) != 0
+      || strcmp([signature getArgumentTypeAtIndex:3], "^@") != 0) {
+    return @{@"supported": @NO, @"reason": @"timeout_api_signature_unproven"};
+  }
+  double before = NAN;
+  NSError *error = nil;
+  BOOL remote = NO;
+  @try {
+    before = get();
+    if (!isfinite(before) || before <= 0) return @{@"supported": @NO, @"reason": @"timeout_state_unproven"};
+    remote = ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(client, selector, seconds, &error);
+    if (!remote) return @{@"supported": @YES, @"remote_acknowledged": @NO, @"client_before": @(before)};
+    // The C setter changes the client Future wrapper as well as sending the
+    // server setting. Its void return alone must not be treated as remote ACK.
+    set(seconds);
+    double after = get();
+    return @{@"supported": @YES, @"remote_acknowledged": @YES, @"client_before": @(before),
+             @"client_after": isfinite(after) ? @(after) : (id)NSNull.null,
+             @"requested": @(seconds), @"client_matches": @((BOOL)(isfinite(after) && fabs(after-seconds)<0.001))};
+  } @catch (__unused NSException *exception) {
+    return @{@"supported": @YES, @"remote_acknowledged": @(remote), @"reason": @"timeout_configuration_exception"};
+  }
+}
 
 // MARK: - Small runtime helpers
 
@@ -1157,10 +1198,14 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
     }
     lastError = error ?: lastError;
     NSLog(@"ipu-runner: ax snapshot rejected at depth %ld: %@", (long)depth.integerValue, lastError);
+    // IPC timeout is not a depth-limit rejection. Another request would
+    // repeat work against the same unresponsive app.
+    if ([lastError containsString:@"kAXErrorIPCTimeout"]) break;
   }
   if (root == nil) {
     return @{IPURTreeOkKey: @NO, IPURTreeErrorKey: lastError,
-             IPURTreeBudgetExhaustedKey: @(expired())};
+             IPURTreeBudgetExhaustedKey: @(expired()),
+             IPURTreeTimedOutKey: @((BOOL)[lastError containsString:@"kAXErrorIPCTimeout"])};
   }
   if (rememberKey != nil && acceptedDepth < maxDepth) {
     @synchronized(IPURAcceptedDepths()) {

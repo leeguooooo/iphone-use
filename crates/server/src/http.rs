@@ -19239,6 +19239,11 @@ async fn agent_elements_inner(
                     // An overlay ambiguity is not a dead session. Do not
                     // queue alert probes or rebuild/retry the same AX query.
                     if foreground_unproven(&error) { return Err(error); }
+                    if native_source_deadline(&error) {
+                        return Err(anyhow::Error::new(NativeSourceDeadline {
+                            elapsed_ms: read_started.elapsed().as_millis() as u64,
+                        }));
+                    }
                     let error = format!("{error:#}");
                     source_failures += 1;
                     if first_source_error.is_none() {
@@ -19343,6 +19348,18 @@ async fn agent_elements_inner(
     let (rows, screen, alert, geometric, coverage) = match result {
         Ok(Ok(result)) => result,
         Ok(Err(error)) if foreground_unproven(&error) => return foreground_read_refusal(),
+        Ok(Err(error)) if error.downcast_ref::<NativeSourceDeadline>().is_some() => {
+            // A completed native timeout is a slow app, not a dead Runner.
+            // begin_element_read already revoked the reused tree; no recovery
+            // mark, alert probe, session reset or second query is needed.
+            let timeout = error.downcast_ref::<NativeSourceDeadline>().expect("checked above");
+            return json_body(StatusCode::GATEWAY_TIMEOUT, serde_json::json!({
+                "elements": [], "error": "runner_source_timeout", "native_timeout": true,
+                "source_attempts": 1, "elapsed_ms": timeout.elapsed_ms,
+                "retry_after_secs": RUNNER_SOURCE_TIMEOUT_RETRY_AFTER_SECS,
+                "hint": "the native snapshot reached its AX/work deadline; no retry, alert probe or restart was queued. Use read_mode=bounded for this screen, or bring a lighter screen forward before another read"
+            }).to_string());
+        }
         Ok(Err(error)) if error.downcast_ref::<BlockingAlert>().is_some() => {
             // The phone is fine; an alert is waiting for an answer.
             let BlockingAlert(alert) = error.downcast::<BlockingAlert>().expect("checked above");
@@ -20365,6 +20382,19 @@ async fn wait_runner_idle(
         tokio::time::sleep(RUNNER_IDLE_POLL).await;
     }
 }
+
+fn native_source_deadline(error: &anyhow::Error) -> bool {
+    crate::runner::runner_http_error(error).is_some_and(|error|
+        error.code.as_deref() == Some("unknown error") && error.message.as_deref().is_some_and(|message|
+            message.starts_with("source_ax_timeout;") || message.starts_with("source_work_budget_exhausted;")))
+}
+
+#[derive(Debug)]
+struct NativeSourceDeadline { elapsed_ms: u64 }
+impl std::fmt::Display for NativeSourceDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "native source deadline") }
+}
+impl std::error::Error for NativeSourceDeadline {}
 
 const RUNNER_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 

@@ -51,6 +51,7 @@ mock = r'''
 + (NSString *)elementTypeName:(NSInteger)t { return @"XCUIElementTypeOther"; }
 + (id)requestSnapshotForElement:(id)e maxDepth:(NSInteger)d maxNodes:(NSInteger)n error:(NSString **)err {
   providerCalls++;
+  if (providerMode==8) { if (err) *err=@"Error getting main window kAXErrorIPCTimeout"; return nil; }
   if (providerMode==4 || providerMode==5) testUptime += 0.02;
   if (providerMode==4 || (providerMode==6 && providerCalls==1)) return nil;
   if (d<=1) return @{@"accessibilityElement":e};
@@ -99,7 +100,10 @@ int main(void) { @autoreleasepool {
   providerMode=7; providerCalls=0;
   NSDictionary *expanded=[IPURBridge runnerTreeForAXElement:@"app" maxDepth:3 maxNodes:20 extensionCallLimit:4 rememberKey:nil includeElements:NO budgetMs:1];
   if (providerCalls!=2 || ![expanded[@"ok"] boolValue] || ![expanded[@"truncated"] boolValue] || ![expanded[@"budgetExhausted"] boolValue] || [expanded[@"extensionCalls"] integerValue]!=1) abort();
-  puts("native snapshot coverage: 12 cases passed (synthetic AX, no UI; includes slow-call retry/expansion budget)");
+  providerMode=8; providerCalls=0;
+  NSDictionary *ipc=[IPURBridge runnerTreeForAXElement:@"app" maxDepth:64 maxNodes:20 extensionCallLimit:4 rememberKey:nil includeElements:NO budgetMs:1000];
+  if (providerCalls!=1 || [ipc[@"ok"] boolValue] || ![ipc[@"timedOut"] boolValue] || [ipc[@"budgetExhausted"] boolValue]) abort();
+  puts("native snapshot coverage: 13 cases passed (synthetic AX, no UI; includes slow-call retry/expansion budget)");
 } return 0; }
 '''
 with tempfile.TemporaryDirectory(prefix='ipu-native-coverage-') as work:

@@ -117,6 +117,67 @@ final class RunnerTests: XCTestCase {
     #endif
   }
 
+  func testAXTimeoutProbe() throws {
+    serveEnded = true
+    #if !targetEnvironment(simulator)
+    throw XCTSkip("owned Simulator snapshot timeout probe only")
+    #else
+    let env = ProcessInfo.processInfo.environment
+    guard let runID = env["IPU_AX_TIMEOUT_PROBE_RUN_ID"], UUID(uuidString: runID) != nil else {
+      throw XCTSkip("requires an explicit snapshot timeout probe run")
+    }
+    _ = IPURBridge.installQuiescenceBypass()
+    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    func write(_ name: String, _ data: [String: Any]) throws {
+      var data = data; data["run_id"] = runID
+      try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys]).write(to: docs.appendingPathComponent(name), options: .atomic)
+    }
+    let app = XCUIApplication(bundleIdentifier: "com.leeguoo.iphone-use.snapshot-fixture")
+    app.launchArguments = [runID]
+    app.launch()
+    XCTAssertTrue(app.staticTexts["snapshot-probe-ready"].waitForExistence(timeout: 10))
+    for phase in 0...1 {
+      if phase == 1 { app.activate() }
+      let pid = IPURBridge.pid(for: app)
+      guard pid > 0, let element = IPURBridge.activeApplicationElement(forPID: pid),
+            IPURBridge.pid(forAXElement: element) == pid else { XCTFail("owned fixture AX root unavailable"); return }
+      var config: [String: Any] = ["baseline": true]
+      if phase == 1 {
+        config = IPURBridge.configureAXTimeout(5)
+        XCTAssertEqual(config["remote_acknowledged"] as? Bool, true)
+        XCTAssertEqual(config["client_matches"] as? Bool, true)
+      }
+      try write("ax-ready-\(phase).json", ["phase":phase, "pid":Int(pid), "config":config])
+      let trigger = docs.appendingPathComponent("ax-trigger-\(phase).json")
+      let deadline = ProcessInfo.processInfo.systemUptime + 40
+      while !FileManager.default.fileExists(atPath: trigger.path) && ProcessInfo.processInfo.systemUptime < deadline {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+      }
+      let triggerBody = try JSONSerialization.jsonObject(with: Data(contentsOf: trigger)) as? [String: Any]
+      guard triggerBody?["run_id"] as? String == runID else { XCTFail("stale fault trigger"); return }
+      let started = ProcessInfo.processInfo.systemUptime
+      let tree = IPURBridge.runnerTree(forAXElement: element, maxDepth: 8, maxNodes: 500,
+        extensionCallLimit: 0, rememberKey: nil, includeElements: false, budgetMs: 1500)
+      let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000
+      XCUIDevice.shared.press(.home)
+      IPURBridge.invalidateRequestCache()
+      let recoveryStart = ProcessInfo.processInfo.systemUptime
+      var recovered: [String: Any] = [:]
+      if let system = IPURBridge.systemApplicationElement() {
+        recovered = IPURBridge.runnerTree(forAXElement: system, maxDepth: 2, maxNodes: 50,
+          extensionCallLimit: 0, rememberKey: nil, includeElements: false, budgetMs: 1500)
+      }
+      try write("ax-result-\(phase).json", ["phase":phase, "pid":Int(pid), "config":config,
+        "snapshot_ms":elapsed, "snapshot_ok":tree[IPURTreeOkKey] ?? false,
+        "snapshot_error":tree[IPURTreeErrorKey] ?? NSNull(), "budget_exhausted":tree[IPURTreeBudgetExhaustedKey] ?? false,
+        "recovery_ms":(ProcessInfo.processInfo.systemUptime-recoveryStart)*1000,
+        "recovery_ok":recovered[IPURTreeOkKey] ?? false])
+    }
+    #endif
+  }
+
+  var axTimeoutConfiguration: [String: Any] = ["supported": false]
+
   func testServe() throws {
     let patched = IPURBridge.installQuiescenceBypass()
     NSLog("ipu-runner: quiescence bypass installed on %@", patched.joined(separator: ", "))
@@ -124,6 +185,10 @@ final class RunnerTests: XCTestCase {
           IPURBridge.axClient() == nil ? "MISSING" : "available",
           IPURBridge.eventSynthesisAvailable() ? "available" : "MISSING")
 
+    // Per-Runner XCTest process only. The remote setter must acknowledge;
+    // unsupported SDKs retain their existing behavior and report that fact.
+    axTimeoutConfiguration = IPURBridge.configureAXTimeout(5)
+    NSLog("ipu-runner: AX timeout configured=%d", axTimeoutConfiguration["client_matches"] as? Bool == true ? 1 : 0)
     let environment = ProcessInfo.processInfo.environment
     let port = environment["IPU_RUNNER_PORT"].flatMap { UInt16($0) } ?? Self.defaultPort
     // Never logged: only whether there is one.
@@ -292,7 +357,7 @@ final class RunnerTests: XCTestCase {
     let synthesis = IPURBridge.eventSynthesisAvailable()
     var value: [String: Any] = [
       "ready": axClient,
-      "capabilities": ["axClient": axClient, "eventSynthesis": synthesis],
+      "capabilities": ["axClient": axClient, "eventSynthesis": synthesis, "axTimeout": axTimeoutConfiguration],
       "message": axClient
         ? "iphone-use native runner is ready to accept commands"
         : "iphone-use native runner is up but cannot read the screen (accessibility client unavailable)",
@@ -534,6 +599,9 @@ final class RunnerTests: XCTestCase {
         return .value(root, headers: headers)
       }
       privateError = tree[IPURTreeErrorKey] as? String ?? "private AX snapshot failed"
+      if (tree[IPURTreeTimedOutKey] as? Bool) == true {
+        throw RunnerError.failed("source_ax_timeout; no further depth retry or XCUI fallback was requested")
+      }
       if (tree[IPURTreeBudgetExhaustedKey] as? Bool) == true {
         throw RunnerError.failed("source_work_budget_exhausted; no further native snapshot or XCUI fallback was requested")
       }
