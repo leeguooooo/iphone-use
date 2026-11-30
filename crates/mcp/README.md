@@ -547,8 +547,11 @@ fields and unsupported Runners refuse. The value appears once in tool text.
 Password fields refuse `phone_type` and `type` steps with
 `secure_field_use_set_value`. Use `phone_login` for an existing-account login
 from the user's vault. For signup, change-password or other non-login password
-entry, use `phone_hold(secs=120, private=true)` and let the user enter it; resume after the
-private hold ends. `set_value` is HTTP-only (`POST /agent/input` with
+entry, use `phone_hold(secs=120, private=true)` and let the user enter it.
+Wait for the user to explicitly confirm completion, then clear the hold with
+`phone_hold(secs=0)` before resuming screen reads. Timer expiry is not confirmation;
+if entry is still in progress, renew the private hold without reading the screen.
+`set_value` is HTTP-only (`POST /agent/input` with
 `type: "set_value"`, `element` and `snapshot`), not a `phone_run_steps` kind or an
 MCP tool. Do not tap password characters on the on-screen keyboard.
 
