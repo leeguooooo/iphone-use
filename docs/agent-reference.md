@@ -730,7 +730,7 @@ is no longer cached). The action result and the observation are separate facts:
 - Password fields (`SecureTextField`) refuse free typing with
   `secure_field_use_set_value`. In MCP, use `phone_login` for an existing-account
   login from the user's vault. For signup, change-password or other non-login
-  password entry, call `phone_hold` with `private=true`, let the user enter it,
+  password entry, call `phone_hold` with `secs=120, private=true`, let the user enter it,
   and resume after the private hold ends. `set_value` is HTTP-only, not a
   `phone_run_steps` kind or an MCP tool. HTTP clients can send `POST /agent/input`
   with `type: "set_value"`, the field's element and snapshot. When a web view ignores the direct write and the field stays empty,
