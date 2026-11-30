@@ -140,7 +140,8 @@ pub struct HomeLayoutParams {
 #[serde(deny_unknown_fields)]
 pub struct AppsParams {
     /// The app's name as a person would say it (微信, WeChat, 招商银行, Settings)
-    /// or a bundle id. 1–100 characters.
+    /// or a bundle id. 1–100 characters. Omit to list this phone's installed apps.
+    #[serde(default)]
     pub query: String,
     /// `auto` (default: the phone's own app list, then the bundled catalog,
     /// then the App Store), `installed`, `catalog` (offline), or `apple`.
@@ -1645,12 +1646,11 @@ impl PhoneHandler {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "Find an app's bundle id by name. Read-only: no screen access, no owner lease. Searches the \
-        phone's installed apps, then a verified catalog of popular apps and Apple's built-ins, then \
-        the App Store only when neither matched; exact matches hide partial ones. Candidates carry \
-        name, bundle_id, source (installed|catalog|apple), installed_verified and publisher; \
-        installed_verified=false with installation_checked=false means unknown, not absent. Then \
-        launch_app bundle (or `app` with the exact name)."
+        description = "Omit query to list this phone's installed apps (no country/limit; source omitted or installed). \
+        With query, find an app by name: installed apps, then catalog, then App Store; exact matches hide partial ones. \
+        Candidates include name, bundle_id, source, installed_verified and publisher. \
+        installation_checked=false means installation is unknown. Read-only, no screen access or owner lease. \
+        Launch the chosen bundle_id with launch_app."
     )]
     async fn phone_apps(
         &self,
@@ -5557,6 +5557,47 @@ mod tests {
 
         assert_ne!(result.is_error, Some(true));
         assert_eq!(text_of(&result), "ok");
+    }
+
+    #[test]
+    fn the_known_auth_rate_limit_is_not_an_unknown_action_or_batch() {
+        for batch in [false, true] {
+            let (url, task) = scripted_daemon("429 Too Many Requests", b"too many attempts".to_vec());
+            let handler = handler_for(&url);
+            let result = if batch {
+                block(handler.phone_run_steps(Parameters(serde_json::from_value(serde_json::json!({
+                    "steps":[{"kind":"tap","x":0.5,"y":0.5}]
+                })).unwrap())))
+            } else {
+                block(handler.phone_tap(Parameters(TapParams { x:0.5, y:0.5, observe:None })))
+            };
+            task.join().unwrap();
+            let value = result.structured_content.unwrap();
+            assert_eq!(value["error"], "auth_rate_limited");
+            assert_eq!(value["outcome"], "not_sent");
+            assert_eq!(value["retry_safe"], true);
+        }
+    }
+
+    #[test]
+    fn an_unrecognized_429_body_does_not_authorize_replay() {
+        for body in [b"upstream error".to_vec(), br#"{"ok":false,"error":"outcome_unknown","outcome":"unknown","retry_safe":false}"#.to_vec()] {
+            let (url, task) = scripted_daemon("429 Too Many Requests", body);
+            let result = block(handler_for(&url).phone_tap(Parameters(TapParams { x:0.5, y:0.5, observe:None })));
+            task.join().unwrap();
+            assert_eq!(result.structured_content.unwrap()["retry_safe"], false);
+        }
+    }
+
+    #[test]
+    fn apps_query_can_be_omitted_to_list_installed_apps() {
+        let params: AppsParams = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(params.query.is_empty());
+        let (url, task) = scripted_daemon("200 OK", br#"{"apps":[{"bundle":"com.example.notes","name":"Notes"}]}"#.to_vec());
+        let result = block(handler_for(&url).phone_apps(Parameters(params)));
+        task.join().unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(result.structured_content.unwrap()["apps"][0]["bundle"], "com.example.notes");
     }
 
     /// A refusal must arrive with the fields a caller decides on, not as prose.

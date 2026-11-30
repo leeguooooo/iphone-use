@@ -531,3 +531,14 @@ entry, use `phone_hold(secs=120, private=true)` and let the user enter it; resum
 private hold ends. `set_value` is HTTP-only (`POST /agent/input` with
 `type: "set_value"`, `element` and `snapshot`), not a `phone_run_steps` kind or an
 MCP tool. Do not tap password characters on the on-screen keyboard.
+
+`phone_apps()` with no `query` lists the selected phone's installed inventory.
+Use no `country` or `limit` for that listing; `source` may be omitted or
+`installed`. With `query`, search and its source/country/limit options behave
+as before. Listing does not wake the Runner or claim ownership.
+
+The historical daemon authentication limiter's plain-text `429 too many
+attempts` reply is a pre-dispatch refusal: action and batch tools report
+`auth_rate_limited`, `outcome: "not_sent"`, `retry_safe: true`, and
+`retry_after_secs`. Arbitrary proxy/Runner 429 responses retain their own
+verdict or an unknown outcome; status alone does not authorize replay.
