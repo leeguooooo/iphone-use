@@ -4,6 +4,7 @@
 extern crate std as core;
 
 pub mod auth;
+pub mod owner_process;
 pub mod clock;
 pub mod control;
 pub mod drag;

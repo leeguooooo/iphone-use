@@ -542,3 +542,11 @@ attempts` reply is a pre-dispatch refusal: action and batch tools report
 `auth_rate_limited`, `outcome: "not_sent"`, `retry_safe: true`, and
 `retry_after_secs`. Arbitrary proxy/Runner 429 responses retain their own
 verdict or an unknown outcome; status alone does not authorize replay.
+
+Default MCP owners carry public process correlation (boot/PID namespace, PID,
+start stamp) in addition to their owner name. Updated macOS/Linux daemons can
+reclaim verified local leases after process exit or PID reuse without guessing
+from a PID alone. Foreign/legacy identities and OS-inspection failures retain
+normal lease rules. Active private handoffs defer reclamation; the process
+reaper does not clear holds, privacy, or restart the Runner. Restart both MCP
+and daemon after upgrading to register correlation for new leases.

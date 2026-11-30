@@ -424,6 +424,10 @@ impl DaemonClient {
         // the lease, reads and polls for attribution (task metrics, the
         // owner's last screen).
         let req = req.header("x-phone-owner", &self.owner);
+        let req = match iu_core::owner_process::current_header(&self.owner) {
+            Some(identity) => req.header(iu_core::owner_process::HEADER, identity),
+            None => req,
+        };
         let req = match self.call_kind {
             Some(kind) => req.header("x-agent-call", kind),
             None => req,
@@ -1478,6 +1482,26 @@ pub(crate) mod tests {
             }
         }
         String::from_utf8_lossy(&request).to_string()
+    }
+
+    #[test]
+    #[cfg(any(target_os="macos",target_os="linux"))]
+    fn process_headers_bind_only_this_mcp_pid_and_preserve_session_suffixes() {
+        let pid=std::process::id();
+        let own=DaemonClient::new("http://127.0.0.1:1",None).with_owner(format!("mcp-{pid}"));
+        for client in [own.clone(),own.for_session(7)] {
+            let request=client.auth(reqwest::Client::new().get("http://127.0.0.1:1/agent/status")).build().unwrap();
+            let proof=request.headers().get(iu_core::owner_process::HEADER).unwrap().to_str().unwrap();
+            let identity=iu_core::owner_process::Identity::parse(client.owner(),proof).unwrap();
+            assert_eq!(identity.pid,pid);
+            assert_eq!(Some(identity.domain.as_str()),iu_core::owner_process::domain());
+            assert!(identity.started>0);
+        }
+        for owner in ["custom-owner".to_string(),format!("mcp-{}",if pid>1 {pid-1} else {pid+1})] {
+            let client=own.clone().with_owner(owner);
+            let request=client.auth(reqwest::Client::new().get("http://127.0.0.1:1/agent/status")).build().unwrap();
+            assert!(request.headers().get(iu_core::owner_process::HEADER).is_none());
+        }
     }
 
     fn mock_daemon(status: &str, body: &str) -> (String, JoinHandle<()>) {
