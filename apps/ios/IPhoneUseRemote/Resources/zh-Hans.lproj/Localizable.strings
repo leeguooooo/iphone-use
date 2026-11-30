@@ -381,3 +381,8 @@
 "连上自己的 Mac 后，键盘会把文字实时打到手机上" = "连上自己的 Mac 后，键盘会把文字实时打到手机上";
 "iPhone 重启后还没解锁" = "iPhone 重启后还没解锁";
 "这台 iPhone 重启后还没解锁过：需要有人在手机上输入一次密码，之后会自动连上。" = "这台 iPhone 重启后还没解锁过：需要有人在手机上输入一次密码，之后会自动连上。";
+
+/* App Store phone-to-phone capability boundary. */
+"连接已设置好的 iphone-use 服务，在这里操作它控制的 iPhone。两台手机仅安装 App Store 版，不能直接互相控制。" = "连接已设置好的 iphone-use 服务，在这里操作它控制的 iPhone。两台手机仅安装 App Store 版，不能直接互相控制。";
+"两台 iPhone 仅安装 App Store 版，不能直接配对后跨 App 控制。这里连接的是已设置好的 iphone-use 控制服务。" = "两台 iPhone 仅安装 App Store 版，不能直接配对后跨 App 控制。这里连接的是已设置好的 iphone-use 控制服务。";
+"此版本用于连接已有的控制服务。仅安装 App Store 版，不能让这台 iPhone 接受其他手机的跨 App 操作。被控端需要先通过电脑完成设置。" = "此版本用于连接已有的控制服务。仅安装 App Store 版，不能让这台 iPhone 接受其他手机的跨 App 操作。被控端需要先通过电脑完成设置。";
