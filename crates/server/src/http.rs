@@ -11493,7 +11493,7 @@ fn input_target_refusal(error: &anyhow::Error) -> Option<RunnerControlOutcome> {
     } else if message.starts_with("input_target_secure_field_requires_human") {
         Some(RunnerControlOutcome::Refused(
             "secure_field_use_set_value",
-            "the focused field is a password field, so nothing was typed. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with secs=120 and private=true and let the user enter it, then resume after the private hold ends. set_value is HTTP-only (POST /agent/input with type=set_value, element and snapshot); it is not a phone_run_steps kind or an MCP tool. Do not tap password characters on the keyboard",
+            "the focused field is a password field, so nothing was typed. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with secs=120 and private=true and let the user enter it, wait for the user to explicitly confirm completion, then call phone_hold with secs=0 before resuming screen reads. Timer expiry is not confirmation; if entry is still in progress, renew the private hold without reading the screen. set_value is HTTP-only (POST /agent/input with type=set_value, element and snapshot); it is not a phone_run_steps kind or an MCP tool. Do not tap password characters on the keyboard",
         ))
     } else if message.starts_with("newline_requires_multiline_field") {
         Some(RunnerControlOutcome::Refused(
