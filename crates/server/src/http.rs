@@ -12269,6 +12269,30 @@ async fn direct_agent_action(
         .get("type")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
+    if typ == "tap" && value.get("confirm_checkout").is_some_and(|value| !value.is_boolean()) {
+        return RunnerControlOutcome::InvalidValue("confirm_checkout must be a boolean");
+    }
+    let raw_tap = typ == "tap" && value.get("element").is_none() && value.get("label").is_none()
+        && value.get("x").and_then(serde_json::Value::as_f64).is_some_and(|x| x.is_finite() && (0.0..=1.0).contains(&x))
+        && value.get("y").and_then(serde_json::Value::as_f64).is_some_and(|y| y.is_finite() && (0.0..=1.0).contains(&y));
+    if raw_tap && crate::checkout_guard::enabled() && value.get("confirm_checkout") != Some(&serde_json::Value::Bool(true)) {
+        // Use the existing action permit and a fresh tree: a previous batch
+        // step may have opened a paywall. Never infer safety from stale pixels.
+        let snapshot = tokio::time::timeout_at(deadline, w.element_snapshot()).await;
+        if dispatch_allowed.is_some_and(|allowed| !allowed()) {
+            return RunnerControlOutcome::Refused("control_scope_changed",
+                "control or privacy scope changed during checkout inspection; the decision was withheld and no tap was sent");
+        }
+        match snapshot {
+            Ok(Ok(snapshot)) if crate::checkout_guard::has_checkout_cues(&snapshot.rows) => {
+                return RunnerControlOutcome::Refused("checkout_confirmation_required",
+                    "Visible billing cues: no coordinate tap was sent. Use element+snapshot for Close or another semantic target; confirm_checkout:true requires the user's explicit authorization of the actual coordinate action.");
+            }
+            Ok(Ok(snapshot)) if snapshot.coverage == crate::runner::SnapshotCoverage::Complete => {}
+            _ => return RunnerControlOutcome::Refused("checkout_screen_unproven",
+                "Checkout protection could not obtain a complete current screen; no coordinate tap was sent. Read the screen and use a snapshot-bound element, or confirm only the actual action explicitly authorized by the user."),
+        }
+    }
     if !is_input_continuation(value) { w.discard_input_continuation(); }
     let custom_result: Option<anyhow::Result<()>> = match typ {
         "launch_app" => {
@@ -13259,6 +13283,10 @@ fn validate_agent_action_value(
     let invalid = |detail: &str| Err(format!("steps[{index}].action {detail}"));
     match typ {
         "tap" => {
+            if action.get("confirm_checkout").is_some_and(|value| !value.is_boolean()) {
+                return invalid("tap confirm_checkout must be a boolean");
+            }
+
             let modes = usize::from(action.contains_key("label"))
                 + usize::from(action.contains_key("element"))
                 + usize::from(action.contains_key("x") || action.contains_key("y"));
@@ -14409,7 +14437,11 @@ fn private_batch_refusal_with_steps(index: usize, completed: usize, applied: usi
 }
 
 fn batch_needs_private_scope(request: &AgentActionsRequest) -> bool {
-    request.observe || request.steps.iter().any(|step|
+    (crate::checkout_guard::enabled() && request.steps.iter().any(|step|
+        matches!(step, AgentActionStep::Action {action,..} if action["type"]=="tap"
+            && action.get("element").is_none() && action.get("label").is_none()
+            && action.get("confirm_checkout") != Some(&serde_json::Value::Bool(true)))))
+        || request.observe || request.steps.iter().any(|step|
         matches!(step, AgentActionStep::WaitFor { .. })
             || matches!(step, AgentActionStep::Action { action, .. } if is_capture_or_volume(action) || action.get("type").and_then(serde_json::Value::as_str) == Some("set_value")))
 }
@@ -17648,7 +17680,16 @@ async fn agent_input_inner(
             hinted_control_response(StatusCode::CONFLICT, error, "no_effect", hint)
         }
         RunnerControlOutcome::Refused(error, hint) => {
-            with_scroll_alert_detail(hinted_control_response(StatusCode::CONFLICT, error, "not_sent", hint), detail.as_ref()).await
+            let mut response = with_scroll_alert_detail(
+                hinted_control_response(StatusCode::CONFLICT, error, "not_sent", hint), detail.as_ref()).await;
+            if matches!(error, "checkout_confirmation_required" | "checkout_screen_unproven") {
+                response.extensions_mut().insert(ValueReadFence {
+                    state: state.clone(), scope: capture_scope.clone(), max_bytes: 4096,
+                    failure: serde_json::json!({"ok":false,"error":"control_scope_changed","outcome":"not_sent",
+                        "retry_safe":true,"hint":"checkout inspection was withheld after control/privacy scope changed; no coordinate tap was sent"})
+                });
+            }
+            response
         }
         RunnerControlOutcome::NoAlert if optional_alert(&value) => with_security_headers(
             Response::builder()

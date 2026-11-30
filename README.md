@@ -239,12 +239,15 @@ For app developers and testers the same tools also read the phone's logs and cra
 
 No phone at hand? While you develop, drive an iOS Simulator the same way (preview, needs Xcode): `iphone-use simulator start "iPhone 16 Pro"` builds and starts everything, then point the agent at it with `claude mcp add iphone-sim -e IPHONE_USE_INSTANCE=sim -- iphone-use-mcp`. See [Simulators](docs/guide.md#simulators-preview).
 
+For duplicate accessible target labels, `phone_elements` includes `normalized_bounds` in full structured results and `bounds=[x,y,w,h]` in compact text. These are calculated from the returned row rect and screen dimensions. Keep using the original element index and snapshot; bounds distinguish targets without guessing pixels.
+
 See the [MCP tools](crates/mcp/README.md) and the [Agent API reference](docs/agent-api.html).
 
 ## Safety and privacy
 
 - **Secrets stay with you.** For logins, passcodes and Face ID the agent stops and asks you to finish on the phone. It never asks for the password or the code.
 - **Limits the agent cannot talk its way past.** The daemon refuses apps you block (`IPHONE_USE_BLOCKED_APPS`, for example `Wallet, Passwords`) and caps the actions per task (`IPHONE_USE_MAX_ACTIONS`), whatever the agent's prompt says ([details](docs/agent-reference.md#owner-limits-and-the-activity-feed)).
+- **Optional checkout tap protection.** Start the daemon with `IPHONE_USE_CHECKOUT_TAP_GUARD=1` to check a fresh accessibility tree before every raw agent coordinate tap. Visible purchase controls or currency plus subscription-period cues block the tap; an incomplete or failed read also blocks it. Use a snapshot-bound element for Close. Only after the user explicitly authorizes the actual coordinate action, pass `confirm_checkout:true` to `phone_tap`, a tap in `phone_run_steps`, or the Agent API. This label-based safeguard cannot recognize every payment screen and does not cover manual viewer controls or other gesture types. Restart the daemon after changing the setting.
 - **You see what it does.** The web page shows each action over the live screen in plain words, for example `Tapped “Wi-Fi”`. Typed text is never kept, only its length.
 - **Local by default.** The daemon listens on `127.0.0.1:44321` behind a password, and the runner on the phone accepts only requests signed with a per-launch token. The iOS 15/16 LAN path is unencrypted ([security](docs/guide.md#security)).
 - **No telemetry.** This build sends no usage data ([telemetry](docs/telemetry.md) · [privacy policy](docs/privacy.md)).

@@ -44,6 +44,10 @@ pub struct MetricsParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TapParams {
+    /// Only after the user explicitly authorizes the actual coordinate
+    /// action on a checkout screen. Bypasses the optional checkout guard.
+    #[serde(default)]
+    pub confirm_checkout: bool,
     /// Horizontal position, normalized 0–1 (0 = left edge, 1 = right edge).
     #[schemars(range(min = 0.0, max = 1.0))]
     pub x: f64,
@@ -346,6 +350,9 @@ pub enum PhoneStep {
     /// Tap normalized coordinates; prefer `tap_locator` when the target has
     /// a label or identifier.
     Tap {
+        /// Explicit user authorization of this coordinate action on checkout.
+        #[serde(default)]
+        confirm_checkout: bool,
         x: f64,
         y: f64,
         /// Pause after this step, ms.
@@ -1747,19 +1754,26 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Tap a pixel target using normalized x,y from 0–1, with (0,0) at top-left. Prefer phone_tap_element \
-        for an accessible control; use phone_screenshot to locate a pixel-only target. Requires \
-        phone_status.drivable=true and current screen evidence: a tap may send, buy, delete or toggle \
-        whatever occupies that point, so authorize its actual effect first. observe defaults on and returns \
-        the settled screen change. Read outcome/retry_safe; if delivery is unknown, inspect the current \
-        state or receipt before considering another tap."
+        description = "Tap normalized x,y (0–1, top-left origin). Prefer phone_tap_element for accessible targets. \
+        Requires drivable=true and current screen evidence: authorize the actual effect first. \
+        On checkout screens, confirm_checkout=true bypasses the optional coordinate guard only after explicit user authorization; \
+        use element+snapshot to close a paywall. observe defaults on. If delivery is unknown, inspect the screen before another tap."
     )]
     async fn phone_tap(
         &self,
-        Parameters(TapParams { x, y, observe }): Parameters<TapParams>,
+        Parameters(TapParams { x, y, observe, confirm_checkout }): Parameters<TapParams>,
     ) -> CallToolResult {
         let guard = self.progress_guard(&crate::hints::Action::TapPoint { x, y });
-        let result = send_input_observed(&self.daemon, &InputMsg::Tap { x, y }, observe).await;
+        let result = if confirm_checkout {
+            let observe = observe.unwrap_or(true);
+            let action = serde_json::json!({"type":"tap","x":x,"y":y,"confirm_checkout":true});
+            match self.daemon.input_value_observed(&action, observe).await {
+                Ok(response) => daemon_action_result(&response, observe, "ok"),
+                Err(error) => unknown_action_result("transport_error", format!("tap failed: {error:#}")),
+            }
+        } else {
+            send_input_observed(&self.daemon, &InputMsg::Tap { x, y }, observe).await
+        };
         self.note_progress(guard, result)
     }
 
@@ -2164,11 +2178,10 @@ impl PhoneHandler {
     #[tool(
         annotations(read_only_hint = true, open_world_hint = true),
         description = "The current screen as text — use instead of screenshots. Rows carry kind, label, identifier, \
-        value, rect, state and a `snapshot` token for phone_tap_element, valid for this read only. \
-        query/limit/selector narrow rows but keep their indexes. Max 200 rows / 32 KiB; an omission \
-        notice means a partial view. `registry` lists saved flows for a newly entered app: prefer \
-        phone_flow_run. `alert` = a system alert is up: use an `alert` step, taps on alerts do not \
-        act. OCR rows: phone_tap their x/y."
+        value, rect, state and a `snapshot` token for phone_tap_element. Duplicate targets include \
+        bounds=[x,y,w,h] normalized to the screen. query/limit/selector keep original indexes. \
+        Max 200 rows / 32 KiB; omissions mean a partial view. `registry` lists saved flows: prefer \
+        phone_flow_run. `alert` = system alert: use an `alert` step. OCR rows: phone_tap their x/y."
     )]
     async fn phone_elements(
         &self,
@@ -2204,6 +2217,7 @@ impl PhoneHandler {
                 // One line per row for the model; the JSON rides along as
                 // structured content for programs.
                 let mut parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+                if let Some(json) = parsed.as_mut() { crate::compact::add_normalized_bounds(json); }
                 // The daemon decided (image=auto): an image only when the tree
                 // is unusable, fresh and within the response budget. Lift it
                 // out once as image content; the text and the structured copy
@@ -4152,7 +4166,7 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
             }
         };
         let encoded_step = match step {
-            PhoneStep::Tap { x, y, after_ms } => {
+            PhoneStep::Tap { x, y, after_ms, confirm_checkout } => {
                 validate_after(after_ms)?;
                 if !x.is_finite()
                     || !y.is_finite()
@@ -4163,7 +4177,9 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                         "steps[{index}] tap coordinates must be finite values from 0 to 1; no action was sent"
                     ));
                 }
-                action_step(serde_json::json!({"type":"tap","x":x,"y":y}), after_ms)
+                let mut action=serde_json::json!({"type":"tap","x":x,"y":y});
+                if confirm_checkout { action["confirm_checkout"]=true.into(); }
+                action_step(action, after_ms)
             }
             PhoneStep::Longpress {
                 x,
@@ -5438,6 +5454,7 @@ mod tests {
             x: 0.5,
             y: 0.5,
             observe: Some(true),
+            confirm_checkout: false,
         })));
         task.join().unwrap();
 
@@ -5556,6 +5573,7 @@ mod tests {
             x: 0.5,
             y: 0.5,
             observe: Some(false),
+            confirm_checkout: false,
         })));
         task.join().unwrap();
 
@@ -5573,7 +5591,7 @@ mod tests {
                     "steps":[{"kind":"tap","x":0.5,"y":0.5}]
                 })).unwrap())))
             } else {
-                block(handler.phone_tap(Parameters(TapParams { x:0.5, y:0.5, observe:None })))
+                block(handler.phone_tap(Parameters(TapParams { x:0.5, y:0.5, observe:None, confirm_checkout:false })))
             };
             task.join().unwrap();
             let value = result.structured_content.unwrap();
@@ -5587,7 +5605,7 @@ mod tests {
     fn an_unrecognized_429_body_does_not_authorize_replay() {
         for body in [b"upstream error".to_vec(), br#"{"ok":false,"error":"outcome_unknown","outcome":"unknown","retry_safe":false}"#.to_vec()] {
             let (url, task) = scripted_daemon("429 Too Many Requests", body);
-            let result = block(handler_for(&url).phone_tap(Parameters(TapParams { x:0.5, y:0.5, observe:None })));
+            let result = block(handler_for(&url).phone_tap(Parameters(TapParams { x:0.5, y:0.5, observe:None, confirm_checkout:false })));
             task.join().unwrap();
             assert_eq!(result.structured_content.unwrap()["retry_safe"], false);
         }
@@ -5617,6 +5635,7 @@ mod tests {
             x: 0.5,
             y: 0.5,
             observe: None,
+            confirm_checkout: false,
         })));
         task.join().unwrap();
 
@@ -5651,6 +5670,7 @@ mod tests {
                 x: 0.5,
                 y: 0.5,
                 after_ms: 0,
+                confirm_checkout: false,
             }],
             observe: None,
         })));
@@ -5787,6 +5807,7 @@ mod tests {
             x: 0.5,
             y: 0.5,
             observe: None,
+            confirm_checkout: false,
         })));
         task.join().unwrap();
 
@@ -5819,6 +5840,7 @@ mod tests {
                 x: 0.5,
                 y: 0.5,
                 observe: None,
+                confirm_checkout: false,
             })));
             task.join().unwrap();
 

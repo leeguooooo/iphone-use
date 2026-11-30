@@ -938,6 +938,18 @@ where they stopped.
 
 ## Gestures and controls
 
+- **Optional checkout coordinate guard**: start the daemon with
+  `IPHONE_USE_CHECKOUT_TAP_GUARD=1` (default off; exposed in `guard`). Before
+  each raw `tap` in `/agent/input` or `/agent/actions`, a fresh tree checks
+  visible purchase/payment labels and currency plus subscription periods.
+  HTTP 409 `checkout_confirmation_required` means billing cues were found;
+  `checkout_screen_unproven` means a complete current tree was unavailable.
+  Both send no tap. A batch retains earlier applied-action receipts and must
+  not be replayed wholesale. Use `element` + `snapshot` for Close; add
+  `"confirm_checkout":true` only when the user explicitly authorized the
+  actual coordinate action. Non-boolean flags are rejected before a batch
+  starts. This heuristic does not cover unlabeled payment UI, other gesture
+  types, or manual viewer controls.
 - **System alerts** show up as `alert:{text,buttons}` on elements. A coordinate or
   element tap on an alert button is acknowledged but often does nothing — use the
   `alert` action (MCP: an `alert` step in `phone_run_steps`).

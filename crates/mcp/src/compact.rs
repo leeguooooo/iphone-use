@@ -118,7 +118,43 @@ fn row_line_with_ids(index: u64, row: &Value, show_id: bool, full_id: bool) -> S
     if let Some(overlay) = text(row, "overlay") {
         line.push_str(&format!(" overlay={overlay}"));
     }
+    if let Some(bounds) = row.get("normalized_bounds").and_then(Value::as_array) {
+        if let Some(numbers) = bounds.iter().map(Value::as_f64).collect::<Option<Vec<_>>>().filter(|n| n.len()==4) {
+            line.push_str(&format!(" bounds=[{:.4},{:.4},{:.4},{:.4}]",numbers[0],numbers[1],numbers[2],numbers[3]));
+        }
+    }
     line
+}
+
+/// Coordinates are scaled from the daemon's reported viewport, never pixels
+/// guessed from a screenshot. Keep complete row indexes and original bounds.
+fn rows_with_normalized_bounds(rows: &[Value], json: &Value) -> Vec<Value> {
+    let screen = json.get("screen");
+    let dimensions = screen.and_then(|screen| Some((
+        screen.get("width")?.as_f64()?, screen.get("height")?.as_f64()?)));
+    let counts = label_counts(rows.iter());
+    rows.iter().map(|row| {
+        let mut row = row.clone();
+        let Some(object) = row.as_object_mut() else { return row; };
+        object.remove("normalized_bounds");
+        let label = object.get("label").and_then(Value::as_str).unwrap_or("");
+        if counts.get(label).copied().unwrap_or(0) < 2 { return row; }
+        let Some((sw, sh)) = dimensions.filter(|(w,h)| w.is_finite() && h.is_finite() && *w>0.0 && *h>0.0) else { return row; };
+        let Some(rect) = object.get("rect").and_then(Value::as_array).filter(|rect| rect.len()==4) else { return row; };
+        let Some(rect) = rect.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()
+            .filter(|rect| rect.iter().all(|n| n.is_finite()) && rect[2]>0.0 && rect[3]>0.0) else { return row; };
+        let bounds = [rect[0]/sw, rect[1]/sh, rect[2]/sw, rect[3]/sh];
+        if bounds.iter().all(|n| n.is_finite()) {
+            object.insert("normalized_bounds".into(), serde_json::json!(bounds));
+        }
+        row
+    }).collect()
+}
+
+pub fn add_normalized_bounds(json: &mut Value) {
+    let Some(rows) = json.get("elements").and_then(Value::as_array) else { return; };
+    let rows = rows_with_normalized_bounds(rows, json);
+    json["elements"] = Value::Array(rows);
 }
 
 /// Kinds a person taps; their label already names the text and icons inside.
@@ -376,7 +412,8 @@ pub fn elements_with_hidden(json: &Value, include_hidden: bool) -> Option<String
     if include_hidden && rows.iter().any(is_hidden) {
         out.push("hidden = off-screen or not drawn; scroll into view before acting".into());
     }
-    rows_block_with_hidden(rows, &mut out, include_hidden);
+    let normalized = rows_with_normalized_bounds(rows, json);
+    rows_block_with_hidden(&normalized, &mut out, include_hidden);
     extra_blocks(json, &mut out);
     Some(out.join("\n"))
 }
@@ -480,7 +517,8 @@ pub fn observed(json: &Value) -> Option<String> {
         out.push(format!("- {removed} removed · = {unchanged} unchanged"));
     } else if let Some(rows) = json.get("elements").and_then(Value::as_array) {
         out.push(format!("{} rows (no baseline: whole screen)", rows.len()));
-        rows_block(rows, &mut out);
+        let normalized = rows_with_normalized_bounds(rows, json);
+        rows_block(&normalized, &mut out);
     } else {
         return None;
     }
@@ -954,6 +992,27 @@ pub fn found_label(json: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duplicate_targets_use_actual_viewport_and_preserve_snapshot_identity() {
+        let mut body = serde_json::json!({"ok":true,"snapshot":"original","screen":{"width":400,"height":800},
+            "elements":[{"index":7,"kind":"Button","label":"Close","rect":[20,40,40,80]},
+                {"index":12,"kind":"Button","label":"Close","rect":[320,640,40,80]},
+                {"index":19,"kind":"Button","label":"Next","rect":[1,2,3,4]}]});
+        add_normalized_bounds(&mut body);
+        assert_eq!(body["snapshot"], "original");
+        assert_eq!(body["elements"][0]["index"], 7);
+        assert_eq!(body["elements"][1]["rect"], serde_json::json!([320,640,40,80]));
+        assert_eq!(body["elements"][0]["normalized_bounds"], serde_json::json!([0.05,0.05,0.1,0.1]));
+        assert!(body["elements"][2].get("normalized_bounds").is_none());
+        let text = elements(&body).unwrap();
+        assert!(text.contains("bounds=[0.0500,0.0500,0.1000,0.1000]"), "{text}");
+        assert!(text.contains("bounds=[0.8000,0.8000,0.1000,0.1000]"), "{text}");
+        body["screen"]["width"] = 0.into();
+        add_normalized_bounds(&mut body);
+        assert!(body["elements"][0].get("normalized_bounds").is_none());
+        assert!(!elements(&body).unwrap().contains("bounds="));
+    }
+
     #[test]
     fn redacted_batch_failure_does_not_render_a_blank_step_number() {
         let result = super::failed_batch(&serde_json::json!({

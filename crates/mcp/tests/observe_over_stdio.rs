@@ -749,3 +749,45 @@ fn ownership_process_diagnostics_survive_mcp_output_modes() {
         assert!(text.contains("owner_pid") && text.contains("ask the owning session"),"{reply}");
     }
 }
+
+#[test]
+fn checkout_confirmation_reaches_daemon_for_single_and_batch_taps() {
+    for batch in [false,true] {
+        for confirmed in [false,true] {
+            let daemon=ScriptedDaemon::start("200 OK",br#"{"ok":true,"outcome":"applied"}"#.to_vec());
+            let mut child=McpChild::start_with(&daemon.url,"full");
+            let tap=serde_json::json!({"kind":"tap","x":0.5,"y":0.5,"confirm_checkout":confirmed});
+            let (tool,params)=if batch {("phone_run_steps",serde_json::json!({"steps":[tap],"observe":false}))}
+                else {("phone_tap",serde_json::json!({"x":0.5,"y":0.5,"confirm_checkout":confirmed,"observe":false}))};
+            child.call_tool(2,tool,params);
+            let requests=daemon.requests.lock().unwrap();
+            assert_eq!(requests.len(),1,"{requests:?}");
+            let body:serde_json::Value=serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let action=if batch {&body["steps"][0]["action"]} else {&body};
+            if confirmed {assert_eq!(action["confirm_checkout"],true,"{body}");}
+            else {assert!(action.get("confirm_checkout").is_none(),"{body}");}
+        }
+    }
+}
+
+#[test]
+fn duplicate_target_bounds_survive_every_mcp_output_mode() {
+    for mode in ["full","slim","off"] {
+        let daemon=ScriptedDaemon::start("200 OK",serde_json::json!({"ok":true,"snapshot":"snapshot-original",
+            "screen":{"width":400,"height":800},"elements":[
+                {"index":7,"kind":"Button","label":"Close","rect":[20,40,40,80]},
+                {"index":12,"kind":"Button","label":"Close","rect":[320,640,40,80]}]}).to_string().into_bytes());
+        let mut child=McpChild::start_with(&daemon.url,mode);
+        let reply=child.call_tool(2,"phone_elements",serde_json::json!({}));
+        let result=&reply["result"];
+        if mode=="full" {
+            assert_eq!(result["structuredContent"]["elements"][0]["normalized_bounds"],serde_json::json!([0.05,0.05,0.1,0.1]),"{reply}");
+            assert_eq!(result["structuredContent"]["elements"][1]["index"],12);
+            assert_eq!(result["structuredContent"]["snapshot"],"snapshot-original");
+        } else {
+            let text=if mode=="slim" {result["structuredContent"]["summary"].as_str().unwrap()}
+                else {result["content"][0]["text"].as_str().unwrap()};
+            assert!(text.contains("bounds=[0.8000,0.8000,0.1000,0.1000]"),"{reply}");
+        }
+    }
+}
