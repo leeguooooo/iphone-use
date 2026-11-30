@@ -1284,6 +1284,36 @@ async fn next_screen(
     last.unwrap_or_default()
 }
 
+/// A spinner or layout settling is not the next credential step. Wait for
+/// the password/code role itself, within one bounded read budget.
+async fn credential_step(w: &mut RunnerClient, budget: Duration) -> Result<Vec<ElementRow>,LoginError> {
+    let deadline=tokio::time::Instant::now()+budget;
+    loop {
+        let read=tokio::time::timeout_at(deadline,w.elements()).await;
+        if let Ok(Ok(rows))=read {
+            let form=read_form(&rows);
+            if !autofill_sheet_up(&rows) && (form.password.is_some()||form.code.is_some()||form.not_a_login()) {return Ok(rows);}
+        }
+        if tokio::time::Instant::now()>=deadline {break;}
+        tokio::time::sleep(std::cmp::min(Duration::from_millis(250),deadline.saturating_duration_since(tokio::time::Instant::now()))).await;
+    }
+    Err(LoginError::new(409,"credential_step_not_ready",
+        "the account was submitted but no usable password or verification-code field appeared; no password was typed. Inspect the current screen before another login attempt")
+        .with("account_submitted",true.into()).with("password_submitted",false.into()).with("retry_safe",false.into()))
+}
+
+/// Keep the originally selected entry through a transition, and apply the
+/// same current app/page binding again before a password can leave the vault.
+async fn current_entry_context(w:&mut RunnerClient,rows:&[ElementRow],entry:&VaultEntry)->Result<Value,LoginError> {
+    let active=w.active_bundles().await.map_err(|_|phone_error("current login context"))?;
+    let (bundle,web_sheet)=presenting_app(&active);
+    let host=if web_sheet {sheet_host(rows)} else {None};
+    let app=rows.iter().find(|row|row.kind=="Application").map(|row|row.label.as_str()).unwrap_or("");
+    let request=LoginRequest {item:Some(entry.id.clone()),..Default::default()};
+    pick_entry(std::slice::from_ref(entry),&request,bundle.as_deref(),app,host.as_slice())?;
+    Ok(matched_app(bundle.as_deref(),web_sheet,host.as_deref()))
+}
+
 // ---------------------------------------------------------------------------
 // The login, and its second factor
 // ---------------------------------------------------------------------------
@@ -1485,6 +1515,10 @@ fn pick_entry<'a>(
     }
 }
 
+fn account_matches(row:&ElementRow,username:&Secret)->bool {
+    !row.value_unavailable && row.value_truncated!=Some(true) && row.value.as_deref()==Some(username.expose())
+}
+
 /// Fill and submit the login form on screen.
 pub async fn sign_in(
     w: &mut RunnerClient,
@@ -1510,7 +1544,7 @@ pub async fn sign_in(
     let active = w.active_bundles().await.unwrap_or_default();
     let (bundle, web_sheet) = presenting_app(&active);
     let page_host = if web_sheet { sheet_host(&rows) } else { None };
-    let matched = matched_app(bundle.as_deref(), web_sheet, page_host.as_deref());
+    let mut matched = matched_app(bundle.as_deref(), web_sheet, page_host.as_deref());
     let mut form = read_form(&rows);
     if form.not_a_login() {
         return Err(not_a_login_form(&rows));
@@ -1545,6 +1579,7 @@ pub async fn sign_in(
     let credentials = vault.credentials(&entry.id).await?;
     let submit = request.submit.unwrap_or(true);
     let mut filled: Vec<&str> = Vec::new();
+    let mut account_already_present=false;
 
     if let (Some(index), Some(username)) = (form.account, &credentials.username) {
         // Found on hardware: a site username typed into a phone-number field
@@ -1556,8 +1591,14 @@ pub async fn sign_in(
                 "this app's account field takes a phone number, but the vault entry's username is not one; nothing was typed. Pick an entry that holds the phone number, or use another way to sign in that the app offers",
             ));
         }
-        fill(w, &rows[index], username, "account").await?;
-        filled.push("account");
+        // A second page can retain its email field. Do not clear/retype the
+        // already matching account while the password is ready to be filled.
+        if form.password.is_some() && account_matches(&rows[index],username) {
+            account_already_present=true;
+        } else {
+            fill(w, &rows[index], username, "account").await?;
+            filled.push("account");
+        }
         if form.password.is_some() {
             // Focusing a small-font web input zooms Safari (hardware: an admin
             // login), which moves and resizes the password field. Find it again
@@ -1566,6 +1607,11 @@ pub async fn sign_in(
             form = read_form(&rows);
             if form.not_a_login() {
                 return Err(not_a_login_form(&rows));
+            }
+            if account_already_present && !form.account.is_some_and(|index|account_matches(&rows[index],username)) {
+                return Err(LoginError::new(409,"account_context_changed",
+                    "the previously matching account is no longer proven on this password page; no password was typed. Inspect the current account before another attempt")
+                    .with("password_submitted",false.into()).with("retry_safe",false.into()));
             }
         }
     }
@@ -1607,7 +1653,7 @@ pub async fn sign_in(
                 "filled the account; the password page comes after Next",
             ));
         }
-        let Some(before) = press(w, LOGIN_VERBS).await? else {
+        let Some(_before) = press(w, LOGIN_VERBS).await? else {
             return Ok(done(
                 &entry,
                 &matched,
@@ -1618,14 +1664,23 @@ pub async fn sign_in(
                 "filled the account but found no Next or Log in button; read the screen",
             ));
         };
-        rows = next_screen(w, &before, Duration::from_secs(6)).await;
+        rows = credential_step(w, Duration::from_secs(8)).await
+            .map_err(|error|error.with("filled",json!(filled)))?;
         form = read_form(&rows);
         if form.not_a_login() {
             return Err(not_a_login_form(&rows));
         }
     }
+    if form.code.is_some() && form.password.is_none() {
+        matched=current_entry_context(w,&rows,&entry).await?;
+        remember_session(&entry);
+        return Ok(done(&entry,&matched,&filled,true,&rows,Some(code_channel(&rows)),
+            "the account step reached a verification-code page; confirm the app sent the code, then use phone_login with code_via to continue"));
+    }
     let mut submitted = false;
     if let (Some(index), Some(password)) = (form.password, &credentials.password) {
+        matched=current_entry_context(w,&rows,&entry).await.map_err(|error|error
+            .with("filled",json!(filled)).with("password_submitted",false.into()).with("retry_safe",false.into()))?;
         fill(w, &rows[index], password, "password").await?;
         filled.push("password");
         if submit {
@@ -1680,9 +1735,9 @@ pub async fn sign_in(
         Some(_) => "the app asks for a verification code: call POST /agent/login/code with via sms or mail (and from: the sender) right after it was sent",
         None => "read the screen to confirm the login went through",
     };
-    Ok(done(
-        &entry, &matched, &filled, submitted, &rows, needs_code, hint,
-    ))
+    let mut result=done(&entry,&matched,&filled,submitted,&rows,needs_code,hint);
+    if account_already_present {result["account_already_present"]=true.into();}
+    Ok(result)
 }
 
 const CODE_LOGIN_HINT: &str = "this login uses a one-time code instead of a password: the account is filled and nothing was submitted; send the code with the app's own button (it may sign up a number it does not know — check the screen's wording with the user first), then call POST /agent/login/code";
@@ -1965,6 +2020,16 @@ pub fn mail_code(stdout: &[u8], from: Option<&str>) -> Option<Secret> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_account_requires_a_complete_known_value() {
+        let username=Secret::new("fixture@example.test".into());
+        let mut row=ElementRow {value:Some("fixture@example.test".into()),..Default::default()};
+        assert!(account_matches(&row,&username));
+        row.value_truncated=Some(true);assert!(!account_matches(&row,&username));
+        row.value_truncated=None;row.value_unavailable=true;assert!(!account_matches(&row,&username));
+        row.value_unavailable=false;row.value=Some("other@example.test".into());assert!(!account_matches(&row,&username));
+    }
 
     #[test]
     fn vault_list_accepts_null_missing_and_empty_uris_without_losing_logins() {
