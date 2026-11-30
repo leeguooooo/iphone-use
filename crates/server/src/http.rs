@@ -15491,6 +15491,8 @@ fn value_scope_failure() -> serde_json::Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ValueReadRequest {
+    element: Option<usize>,
+    snapshot: Option<String>,
     identifier: Option<String>,
     label: Option<String>,
     kind: Option<String>,
@@ -15518,6 +15520,40 @@ fn unsupported_value_read(error: &crate::runner::RunnerHttpError) -> Response {
             "The selected Runner did not provide a usable complete-value endpoint. Check the selected Runner's capabilities or use another permitted read; no preview was promoted to a complete value."),
     };
     unavailable_value_read(reason, hint)
+}
+
+/// A read reference must still name the exact served tree. Never use a
+/// duplicate's ordinal as evidence: resolve its live frame uniquely, or refuse.
+async fn value_read_snapshot_target(
+    client: &mut crate::runner::RunnerClient,
+    rows: &[crate::runner::ElementRow], index: usize, expected: &str,
+) -> anyhow::Result<Result<String, &'static str>> {
+    let live = client.element_snapshot().await?;
+    if !live.coverage.is_complete() { return Ok(Err("target_scope_unproven")); }
+    if element_snapshot_id(&live.rows)? != expected { return Ok(Err("stale_element_snapshot")); }
+    let row = &rows[index];
+    if row.kind.is_empty() || element_center(row).is_none() { return Ok(Err("invalid_element_target")); }
+    let mut selector = format!("type == {}", runner_predicate_literal(&format!("XCUIElementType{}", row.kind)));
+    if let Some(id) = row.identifier.as_deref().filter(|id| !id.is_empty()) {
+        selector.push_str(&format!(" AND identifier == {}", runner_predicate_literal(id)));
+    } else if !row.label.is_empty() {
+        selector.push_str(&format!(" AND label == {}", runner_predicate_literal(&row.label)));
+    }
+    let matches = client.find_element_matches("predicate string", &selector).await?;
+    if !matches.coverage.is_complete() { return Ok(Err("target_scope_unproven")); }
+    if matches.ids.is_empty() { return Ok(Err("element_not_found")); }
+    if matches.ids.len() > SNAPSHOT_PICK_MAX_RECT_READS { return Ok(Err("ambiguous_element")); }
+    let mut selected = None;
+    for id in matches.ids {
+        // Every candidate must be readable; an unreadable frame could be the
+        // selected field too. Do not return another field's contents.
+        let rect = client.element_rect(&id).await?;
+        if rects_match(rect, row.rect) {
+            if selected.is_some() { return Ok(Err("ambiguous_element")); }
+            selected = Some(id);
+        }
+    }
+    Ok(selected.ok_or("stale_element_snapshot"))
 }
 
 async fn agent_value(
@@ -15549,19 +15585,32 @@ async fn agent_value(
         Ok(request) => request,
         Err(_) => return invalid_list_request("invalid value-read request".into()),
     };
-    let selector = match (request.identifier.as_deref(), request.label.as_deref()) {
+    let indexed = request.element.is_some() || request.snapshot.is_some();
+    let retained = if indexed {
+        if request.identifier.is_some() || request.label.is_some() || request.kind.is_some() {
+            return invalid_list_request("element+snapshot cannot be combined with identifier, label or kind".into());
+        }
+        let (Some(index), Some(snapshot)) = (request.element, request.snapshot.as_deref().filter(|id| !id.is_empty())) else {
+            return invalid_list_request("give element and nonempty snapshot together".into());
+        };
+        let Some(rows) = lookup_element_snapshot(&state, snapshot) else { return stale_element_snapshot_response(); };
+        let Some(row) = rows.get(index) else { return invalid_element_snapshot_response(); };
+        if row.kind == "SecureTextField" {
+            return json_response(StatusCode::FORBIDDEN,
+                serde_json::json!({"ok":false,"error":"secure_value_read_requires_human"}));
+        }
+        Some((rows, index))
+    } else { None };
+    let selector = if indexed { String::new() } else { match (request.identifier.as_deref(), request.label.as_deref()) {
         (Some(id), None) if !id.is_empty() && id.chars().count() <= 512 => {
             format!("identifier == {}", runner_predicate_literal(id))
         }
         (None, Some(label)) if !label.is_empty() && label.chars().count() <= 512 => {
             format!("label == {}", runner_predicate_literal(label))
         }
-        _ => {
-            return invalid_list_request(
-                "give exactly one nonempty identifier or label, at most 512 characters".into(),
-            )
-        }
-    };
+        _ => return invalid_list_request(
+            "give element+snapshot, or one nonempty identifier/label (at most 512 characters)".into()),
+    }};
     let limit = request.max_utf16.unwrap_or(8192);
     if !(1..=65536).contains(&limit) {
         return invalid_list_request("max_utf16 must be 1...65536".into());
@@ -15591,15 +15640,17 @@ async fn agent_value(
     let work = scoped_value_read(&state, &scope, async {
         let _priority = state.begin_runner_control();
         let mut client = runner.lock().await;
-        let ids = client.find_elements("predicate string", &selector).await?;
-        if ids.len() != 1 {
-            return Ok::<_, anyhow::Error>(Err(if ids.is_empty() {
-                "element_not_found"
-            } else {
-                "ambiguous_element"
-            }));
-        }
-        client.read_element_value(&ids[0], limit).await.map(Ok)
+        let target = if let Some((rows, index)) = retained.as_ref() {
+            value_read_snapshot_target(&mut client, rows, *index, request.snapshot.as_deref().unwrap_or("")).await?
+        } else {
+            let matches = client.find_element_matches("predicate string", &selector).await?;
+            if !matches.coverage.is_complete() { Err("target_scope_unproven") }
+            else { match matches.ids.as_slice() {
+                [] => Err("element_not_found"), [only] => Ok(only.clone()), _ => Err("ambiguous_element")
+            }}
+        };
+        let id = match target { Ok(id) => id, Err(error) => return Ok::<_, anyhow::Error>(Err(error)) };
+        client.read_element_value(&id, limit).await.map(Ok)
     });
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), work).await;
     let current = || scope.current(&state);
@@ -15612,7 +15663,8 @@ async fn agent_value(
                 json_response(StatusCode::OK, value)
             }
             Ok(Some(Ok(Err(error)))) => json_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
+                if matches!(error, "stale_element_snapshot" | "target_scope_unproven") { StatusCode::CONFLICT }
+                else { StatusCode::UNPROCESSABLE_ENTITY },
                 serde_json::json!({"ok":false,"error":error}),
             ),
             Err(_) => json_response(

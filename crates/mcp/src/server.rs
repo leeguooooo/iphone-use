@@ -275,6 +275,12 @@ pub struct ScreenFrameParams {
 #[derive(Debug,Default,Deserialize,Serialize,JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadValueParams {
+    /// Original phone_elements row index; use together with snapshot, instead of identifier/label/kind.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub element:Option<usize>,
+    /// Snapshot returned by phone_elements for the selected row; stale trees refuse.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub snapshot:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub identifier:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -2129,7 +2135,7 @@ impl PhoneHandler {
     #[tool(
         annotations(read_only_hint=true,open_world_hint=true),
         description="Read one element's AX value without tapping, focusing, waking or a lease. Give exactly one \
-        identifier or exact label from a fresh read, optionally kind; ambiguity refuses. Use when \
+        element+snapshot, or identifier/exact label (optionally kind); stale or ambiguous targets refuse. Use when \
         phone_elements marks value_truncated or the task needs the full field text. Returns one \
         bounded value with source/completeness; complete means this API did not cut it, not that the \
         app exposes its whole document. A smaller max_utf16 gives truncated:true. Secure fields and \
@@ -5488,7 +5494,7 @@ mod tests {
             "hint":"The element did not supply a complete AX attribute; do not infer empty or null.","value":"PREVIEW"});
         let (url,task)=scripted_daemon("501 Not Implemented",body.to_string().into_bytes());
         let result=block(handler_for(&url).phone_read_value(Parameters(ReadValueParams {
-            identifier:Some("field-a".into()),label:None,kind:None,max_utf16:None,
+            identifier:Some("field-a".into()),..Default::default()
         })));
         task.join().unwrap();
         for mode in [StructuredMode::Full,StructuredMode::Slim,StructuredMode::Off] {

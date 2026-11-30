@@ -791,3 +791,24 @@ fn duplicate_target_bounds_survive_every_mcp_output_mode() {
         }
     }
 }
+
+#[test]
+fn snapshot_value_reference_is_forwarded_without_control_in_every_output_mode() {
+    for mode in ["full","slim","off"] {
+        let body=serde_json::json!({"ok":true,"value":"selected","source":"ax_value_attribute",
+            "utf16_length":8,"returned_utf16_length":8,"limit_utf16":128,"complete":true,"truncated":false});
+        let daemon=ScriptedDaemon::start("200 OK",body.to_string().into_bytes());
+        let mut child=McpChild::start_with(&daemon.url,mode);
+        let reply=child.call_tool(2,"phone_read_value",serde_json::json!({"element":17,"snapshot":"original-token","max_utf16":128}));
+        assert_ne!(reply["result"]["isError"],true,"{reply}");
+        let text=reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(text).unwrap()["value"],"selected");
+        assert_eq!(reply.to_string().matches("selected").count(),1,"value must have one copy");
+        let requests=daemon.requests.lock().unwrap();
+        assert_eq!(requests.len(),1);
+        assert!(requests[0].starts_with("POST /agent/value "));
+        assert!(!requests[0].to_ascii_lowercase().contains("x-phone-control:"));
+        let payload:serde_json::Value=serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(payload,serde_json::json!({"element":17,"snapshot":"original-token","max_utf16":128}));
+    }
+}

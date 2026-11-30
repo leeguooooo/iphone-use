@@ -402,3 +402,162 @@ fn an_explicit_complete_null_contract_remains_distinct_from_an_unavailable_value
         assert!(body.get("reason").is_none());
     });
 }
+
+#[test]
+fn snapshot_value_selects_duplicate_and_unlabelled_fields_by_live_bounds_without_input() {
+    block(async {
+        for label in ["Code", ""] {
+            let scene = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let current = scene.clone();
+            let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen = calls.clone();
+            let runner = mock_runner(move |r, _| {
+                seen.lock().unwrap().push(r.into());
+                let scene = current.load(std::sync::atomic::Ordering::SeqCst);
+                let body = if r.contains("/source?") {
+                    let body=json!({"value":{"type":"XCUIElementTypeApplication","label":"Example","rect":{"x":0,"y":0,"width":390,"height":844},"children":[
+                        {"type":"XCUIElementTypeTextField","label":label,"rect":{"x":20,"y":40,"width":100,"height":40},"children":[]},
+                        {"type":"XCUIElementTypeTextField","label":label,"rect":{"x":20,"y":if scene==1 {180}else{100},"width":100,"height":40},"children":[]}]}}).to_string();
+                    if scene == 3 {
+                        return Some((Duration::ZERO,format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-IPU-Tree-Complete: 0\r\nX-IPU-Truncated: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())));
+                    }
+                    body
+                } else if r.contains("/elements") && scene==4 {
+                    let body=base(r,2,true);
+                    return Some((Duration::ZERO,format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-IPU-Tree-Complete: 0\r\nX-IPU-Truncated: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())));
+                } else if r.contains("/window/size") {
+                    json!({"value":{"width":390,"height":844}}).to_string()
+                } else if r.contains("/element/E0/rect") || r.contains("/element/E1/rect") {
+                    let y = if r.contains("/element/E1/") || scene == 2 {
+                        100
+                    } else {
+                        40
+                    };
+                    json!({"value":{"x":20,"y":y,"width":100,"height":40}}).to_string()
+                } else if r.contains("/element/E1/value?") {
+                    json!({"value":contract(128)}).to_string()
+                } else if r.contains("/element/E0/value?") {
+                    panic!("must not read the first look-alike's contents")
+                } else {
+                    base(r, 2, true)
+                };
+                Some((Duration::ZERO, body))
+            });
+            let state = build_state_with_runner(runner.url());
+            let tree = server::http::router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/agent/elements")
+                        .header("x-phone-owner", "reader")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (status, tree) = decode(tree).await;
+            assert_eq!(status, StatusCode::OK, "{tree}");
+            let (position, target) = tree["elements"]
+                .as_array()
+                .unwrap()
+                .iter().enumerate()
+                .filter(|(_,row)| row["kind"] == "TextField")
+                .nth(1)
+                .unwrap();
+            let index = target["index"].as_u64().unwrap_or(position as u64);
+            let payload = json!({"element":index,"snapshot":tree["snapshot"],"max_utf16":128});
+            let (status, result) = decode(response(state.clone(), payload.clone()).await).await;
+            assert_eq!(status, StatusCode::OK, "label={label:?}: {result}");
+            assert_eq!(result["returned_utf16_length"], 128);
+            assert!(
+                state.owner.lock().unwrap().is_none(),
+                "read must not claim control"
+            );
+            for (scene_value, error) in [
+                (1, "stale_element_snapshot"),
+                (2, "ambiguous_element"),
+                (3, "target_scope_unproven"),
+                (4, "target_scope_unproven"),
+            ] {
+                scene.store(scene_value, std::sync::atomic::Ordering::SeqCst);
+                let (_, result) = decode(response(state.clone(), payload.clone()).await).await;
+                assert_eq!(
+                    result["error"], error,
+                    "label={label:?}, scene={scene_value}: {result}"
+                );
+                assert!(result.get("value").is_none());
+            }
+            scene.store(0,std::sync::atomic::Ordering::SeqCst);
+            let queued=response(state.clone(),payload).await;
+            assert_eq!(queued.status(),StatusCode::OK);
+            hold(state.clone()).await;
+            let (_,withheld)=decode(queued).await;
+            assert_eq!(withheld["value_omitted"],true,"{withheld}");
+            assert!(withheld.get("value").is_none());
+            let requests = calls.lock().unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.contains("/value?complete=1"))
+                    .count(),
+                2,
+                "{requests:?}"
+            );
+            assert!(
+                !requests.iter().any(|r| r.contains("/actions ")
+                    || r.contains("/wda/tap")
+                    || r.contains("/wda/keys")
+                    || r.contains("/wda/homescreen")),
+                "read dispatched input: {requests:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn malformed_missing_or_secure_snapshot_references_never_access_runner() {
+    block(async {
+        let runner =
+            mock_runner(|_, _| panic!("invalid or secure reference must not access runner"));
+        let state = build_state_with_runner(runner.url());
+        state.element_snapshots.lock().unwrap().push_back((
+            "secure".into(),
+            Arc::new(vec![server::runner::ElementRow {
+                kind: "SecureTextField".into(),
+                ..Default::default()
+            }]),
+        ));
+        for (payload, expected) in [
+            (json!({"element":0}), StatusCode::BAD_REQUEST),
+            (json!({"snapshot":"secure"}), StatusCode::BAD_REQUEST),
+            (json!({"element":0,"snapshot":""}), StatusCode::BAD_REQUEST),
+            (
+                json!({"element":-1,"snapshot":"secure"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"element":0,"snapshot":"secure","label":"Password"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"element":0,"snapshot":"secure","identifier":"id"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"element":0,"snapshot":"secure","kind":"TextField"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"element":0,"snapshot":"missing"}),
+                StatusCode::CONFLICT,
+            ),
+            (
+                json!({"element":0,"snapshot":"secure"}),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let (status, body) = decode(response(state.clone(), payload.clone()).await).await;
+            assert_eq!(status, expected, "{payload}: {body}");
+            assert!(body.get("value").is_none());
+        }
+    });
+}
