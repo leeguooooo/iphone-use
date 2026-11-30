@@ -10354,6 +10354,7 @@ fn row_is_on_screen(rows: &[crate::runner::ElementRow], index: usize) -> bool {
 /// Kinds that take a touch, or bars pinned over scrolling content.
 const OCCLUDER_KINDS: &[&str] = &[
     "Button",
+    "MenuItem",
     "Link",
     "Cell",
     "Switch",
@@ -10383,6 +10384,31 @@ fn bar_item(rows: &[crate::runner::ElementRow], index: usize) -> bool {
     })
 }
 
+/// A native menu layer is above page content, including content in its
+/// enclosing sheet. Keep same-menu controls, foreign modal layers, keyboard
+/// and SpringBoard overlays as possible covers. AX ordinals are used only
+/// within this one tree, never as durable element identity or draw order.
+fn menu_above_content(rows: &[crate::runner::ElementRow], index: usize, j: usize) -> bool {
+    let (target,other)=(&rows[index],&rows[j]);
+    if target.kind != "MenuItem" || other.kind == "Keyboard" || other.overlay.is_some() { return false; }
+    match (&target.modal_path,&other.modal_path) {
+        (Some(target),Some(other)) if target.last().is_some_and(|(_,kind)|*kind=="MenuItem") => {
+            let parent=&target[..target.len()-1];
+            other.len()<target.len() && target.starts_with(other)
+                && !(parent.last().is_some_and(|(_,kind)|*kind=="Menu") && other==parent)
+        }
+        // Older/manual row fixtures lack provenance: only the edited field's
+        // semantic relationship is known, never arbitrary background buttons.
+        _ => matches!(other.kind.as_str(),"TextField"|"SecureTextField"|"SearchField"|"TextView"),
+    }
+}
+fn foreign_menu_cover(rows: &[crate::runner::ElementRow], index: usize, j: usize) -> bool {
+    rows[index].kind=="MenuItem" && match (&rows[index].modal_path,&rows[j].modal_path) {
+        (Some(target),Some(other)) => !other.is_empty() && !target.starts_with(other),
+        _ => false,
+    }
+}
+
 /// `row` can cover `rows[index]`. A bar item sits on top of the scrolling
 /// content, so only what is drawn above bars covers it: the keyboard or
 /// another bar. Hardware, 17 Pro Max, GitHub's home tab: the content's
@@ -10391,11 +10417,13 @@ fn bar_item(rows: &[crate::runner::ElementRow], index: usize) -> bool {
 /// `element_occluded` (a coordinate tap at the same spot worked).
 fn can_cover(rows: &[crate::runner::ElementRow], index: usize, j: usize) -> bool {
     let row = &rows[j];
-    !inline_siblings(rows, index, j)
-        && !larger_sibling(rows, index, j)
-        && (!bar_item(rows, index)
-            || row.kind == "Keyboard"
-            || (BAR_KINDS.contains(&row.kind.as_str()) && row.rect[3] <= MAX_BAR_HEIGHT))
+    !menu_above_content(rows,index,j)
+        && (foreign_menu_cover(rows,index,j)
+            || (!inline_siblings(rows, index, j)
+                && !larger_sibling(rows, index, j)
+                && (!bar_item(rows, index)
+                    || row.kind == "Keyboard"
+                    || (BAR_KINDS.contains(&row.kind.as_str()) && row.rect[3] <= MAX_BAR_HEIGHT))))
 }
 
 /// The nearest row above `rows[index]` in the tree.
@@ -10469,7 +10497,7 @@ fn occluding_row(rows: &[crate::runner::ElementRow], index: usize) -> Option<&cr
             && row.visible != Some(false)
             && OCCLUDER_KINDS.contains(&row.kind.as_str())
             && contains(row.rect, cx, cy)
-            && !wraps_target(row.rect)
+            && (!wraps_target(row.rect) || foreign_menu_cover(rows,index,j))
             && can_cover(rows, index, j))
         .then_some(row)
     })
@@ -10526,7 +10554,7 @@ fn clear_tap_point(rows: &[crate::runner::ElementRow], index: usize) -> Option<(
                 && !ancestor
                 && row.visible != Some(false)
                 && OCCLUDER_KINDS.contains(&row.kind.as_str())
-                && !wraps_target(row.rect)
+                && (!wraps_target(row.rect) || foreign_menu_cover(rows,index,*j))
                 && can_cover(rows, index, *j)
         })
         .map(|(_, row)| {
@@ -27394,6 +27422,36 @@ mod tests {
                 None,
                 "{unprobed}"
             );
+        }
+    }
+
+    #[test]
+    fn native_edit_menu_items_are_above_the_edited_fields_not_above_everything() {
+        let row=|kind:&str,label:&str,rect:[f64;4],depth:u32|crate::runner::ElementRow {
+            kind:kind.into(),label:label.into(),rect,depth,..Default::default()
+        };
+        for editor in ["TextField","SecureTextField","SearchField","TextView"] {
+            for label in ["Cut","Copy","Paste","复制","ペースト"] {
+                let mut rows=vec![
+                    row("Application","Editor",[0.0,0.0,390.0,844.0],0),
+                    row(editor,"Body",[50.0,200.0,300.0,100.0],1),
+                    row("Menu","Edit menu",[20.0,220.0,240.0,40.0],1),
+                    row("MenuItem",label,[20.0,220.0,80.0,40.0],2)];
+                // The menu is a sibling overlay, not an editor descendant.
+                assert_eq!(clear_tap_point(&rows,3),Some((60.0,240.0)),"{editor}, {label}");
+                assert_eq!(tap_target_refusal(&rows,3,&serde_json::json!({})),None);
+                assert!(!center_covered(&rows,3));
+                // A separate foreground control still blocks the menu item.
+                rows.push(row("Button","Overlay",[40.0,215.0,60.0,50.0],1));
+                assert_eq!(tap_target_refusal(&rows,3,&serde_json::json!({})).map(|(code,_)|code),Some("element_occluded"));
+                rows.pop();
+                rows.push(row("Keyboard","",[40.0,215.0,60.0,50.0],1));
+                assert_eq!(tap_target_refusal(&rows,3,&serde_json::json!({})).map(|(code,_)|code),Some("element_occluded"));
+                rows.pop();rows[3].visible=Some(false);
+                assert_eq!(tap_target_refusal(&rows,3,&serde_json::json!({})).map(|(code,_)|code),Some("element_not_visible"));
+                rows[3].visible=None;rows[3].enabled=Some(false);
+                assert_eq!(tap_target_refusal(&rows,3,&serde_json::json!({})).map(|(code,_)|code),Some("element_disabled"));
+            }
         }
     }
 

@@ -3450,6 +3450,11 @@ fn unsupported_element_read(operation: &str, capability: &str) -> anyhow::Error 
 #[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
 #[serde(into = "ElementRowJson")]
 pub struct ElementRow {
+    /// Internal AX modal ancestry from this tree only. Node ordinals identify
+    /// Menu/MenuItem/Alert/Sheet/Popover layers even when their unlabeled
+    /// containers are omitted from the wire. Never serialized or action refs.
+    pub modal_path: Option<Vec<(usize, &'static str)>>,
+
     /// Element type without the `XCUIElementType` prefix (e.g. `Button`).
     pub kind: String,
     /// User-facing accessibility label. When runner has no label, this falls back
@@ -3659,8 +3664,9 @@ fn non_empty_string(node: &serde_json::Value, key: &str) -> Option<String> {
 /// Element kinds an agent can act on directly. Shared between the tree
 /// flattener (row inclusion) and the `/agent/elements` `ax_stats` block
 /// (`n_interactive`), so the two can never drift apart.
-pub const INTERACTIVE_KINDS: [&str; 11] = [
+pub const INTERACTIVE_KINDS: [&str; 12] = [
     "Button",
+    "MenuItem",
     "Cell",
     "TextField",
     "SecureTextField",
@@ -3786,7 +3792,8 @@ fn flatten_tree_with(
     out: &mut Vec<ElementRow>,
     options: FlattenOptions,
 ) {
-    flatten_node(node, depth, out, options, None);
+    let mut ordinal = 0;
+    flatten_node(node, depth, out, options, None, &[], &mut ordinal);
 }
 
 /// One node of [`flatten_tree_with`]. `overlay` is the system overlay an
@@ -3799,7 +3806,11 @@ fn flatten_node(
     out: &mut Vec<ElementRow>,
     options: FlattenOptions,
     overlay: Option<&'static str>,
+    modal_path: &[(usize, &'static str)],
+    ordinal: &mut usize,
 ) {
+    let node_ordinal = *ordinal;
+    *ordinal += 1;
     // The innermost overlay wins: a notification platter inside the Lock
     // Screen sheet is a `notification`.
     let overlay = node
@@ -3813,6 +3824,12 @@ fn flatten_node(
         .unwrap_or("")
         .trim_start_matches("XCUIElementType")
         .to_string();
+    let modal_kind = match kind.as_str() {
+        "Menu" => Some("Menu"), "MenuItem" => Some("MenuItem"),
+        "Alert" => Some("Alert"), "Sheet" => Some("Sheet"), "Popover" => Some("Popover"), _ => None,
+    };
+    let mut layers = modal_path.to_vec();
+    if let Some(kind) = modal_kind { layers.push((node_ordinal,kind)); }
     let mut label = node
         .get("label")
         .and_then(|l| l.as_str())
@@ -3892,6 +3909,7 @@ fn flatten_node(
         let traits = (options.raw_traits && !traits.is_empty()).then_some(traits);
         let value_truncated = (kind != "SecureTextField").then(||runner_bool(node,"value_truncated").filter(|flag|*flag)).flatten();
         out.push(ElementRow {
+            modal_path: Some(layers.clone()),
             kind,
             label,
             identifier: accessibility_identifier(node),
@@ -3915,7 +3933,7 @@ fn flatten_node(
     }
     if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
         for c in children {
-            flatten_node(c, depth + 1, out, options, overlay);
+            flatten_node(c, depth + 1, out, options, overlay, &layers, ordinal);
         }
     }
 }
@@ -4292,6 +4310,26 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn unlabeled_native_menu_items_preserve_unserialized_modal_context() {
+        let tree=serde_json::json!({"type":"XCUIElementTypeApplication","label":"Editor","children":[
+            {"type":"XCUIElementTypeButton","label":"Page","children":[]},
+            {"type":"XCUIElementTypeMenu","children":[
+                {"type":"XCUIElementTypeMenuItem","rect":{"x":20,"y":220,"width":80,"height":40},"children":[]}]},
+            {"type":"XCUIElementTypeSheet","children":[{"type":"XCUIElementTypeButton","label":"Modal","children":[]}]}]});
+        let mut rows=Vec::new();flatten_tree(&tree,0,&mut rows);
+        assert_eq!(rows.len(),4,"unlabeled modal containers stay off the wire");
+        assert_eq!(rows[2].kind,"MenuItem");assert!(rows[2].label.is_empty());
+        assert!(INTERACTIVE_KINDS.contains(&"MenuItem"));
+        let menu=rows[2].modal_path.as_ref().unwrap();
+        assert_eq!(menu.iter().map(|(_,kind)|*kind).collect::<Vec<_>>(),vec!["Menu","MenuItem"]);
+        assert!(rows[1].modal_path.as_ref().unwrap().is_empty());
+        assert!(!menu.starts_with(rows[3].modal_path.as_ref().unwrap()));
+        let wire=serde_json::to_value(&rows).unwrap();
+        let mut without_context=rows.clone();for row in &mut without_context {row.modal_path=None;}
+        assert_eq!(wire,serde_json::to_value(without_context).unwrap(),"context must not change tokens or client row fields");
+    }
 
     #[test]
     fn unlabeled_app_root_still_supplies_cached_viewport() {

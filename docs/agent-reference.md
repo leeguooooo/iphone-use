@@ -972,6 +972,11 @@ Compact MCP summaries retain the predicates and positions in every output mode.
   `increment`/`decrement` (~10%) or `adjust` with `"value"` 0..1. MCP: a
   `phone_run_steps` step `{"kind":"perform","element":N,"snapshot":"…","action":"toggle"}`.
   Verify the new `value` from a fresh read.
+- **Native edit callouts**: `MenuItem` targets (Cut/Copy/Paste and localized
+  equivalents) are evaluated above the edited field and background page controls.
+  Controls in another AX modal layer, the keyboard and SpringBoard overlays
+  remain possible covers. Same-menu overlaps, hidden or disabled items still
+  refuse. No `allow_occluded` flag or alternate tap is added automatically.
 - **Element taps** answer `409 element_occluded` (not sent) when something covers
   the centre — scroll it clear (`perform scroll_to_visible`) and re-read;
   `"allow_occluded":true` taps whatever is on top. Rows with `visible:false` are
