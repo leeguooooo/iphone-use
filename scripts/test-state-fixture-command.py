@@ -6,10 +6,18 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / 'scripts/fixtures/state-availability/main.swift').read_text()
-start = source.index('  func consumeCommand()')
-end = source.index('  func save()', start)
-method = source[start:end]
-multiline = source[source.index('  func consumeMultilineCommand()'):source.index('  override func viewDidAppear')]
+def method_body(marker):
+    start = source.index(marker)
+    cursor = source.index('{', start) + 1
+    depth = 1
+    while depth:
+        if source[cursor] == '{': depth += 1
+        elif source[cursor] == '}': depth -= 1
+        cursor += 1
+    return source[start:cursor] + '\n'
+
+method = method_body('  func consumeCommand()')
+multiline = method_body('  func consumeMultilineCommand()')
 program = r'''
 import Foundation
 struct Selection {

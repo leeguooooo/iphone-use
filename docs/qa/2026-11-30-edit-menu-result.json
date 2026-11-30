@@ -1,0 +1,150 @@
+{
+  "scope": "owned_simulator_menu_dispatch_only",
+  "production_base": "36f85a206613789eb32224be0f8e870b6a2a1561",
+  "runtime": "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+  "xcode": "Xcode 27.2\nBuild version 27B52",
+  "physical_device_acceptance": false,
+  "system_clipboard_semantics_verified": false,
+  "passed": true,
+  "run_id": "dcdb56ca-ce3a-43e3-b201-ccdf77500588",
+  "cases": [
+    {
+      "name": "native-menu-cut",
+      "passed": true,
+      "label": "Cut",
+      "kind": "MenuItem",
+      "selector_calls": {
+        "cut": 1
+      },
+      "clipboard_intercepted": true,
+      "overlapped_field": true
+    },
+    {
+      "name": "native-menu-copy",
+      "passed": true,
+      "label": "Copy",
+      "kind": "MenuItem",
+      "selector_calls": {
+        "cut": 1,
+        "copy": 1
+      },
+      "clipboard_intercepted": true,
+      "overlapped_field": true
+    },
+    {
+      "name": "native-menu-paste",
+      "passed": true,
+      "label": "Paste",
+      "kind": "MenuItem",
+      "selector_calls": {
+        "cut": 1,
+        "copy": 1,
+        "paste": 1
+      },
+      "clipboard_intercepted": true,
+      "overlapped_field": true
+    }
+  ],
+  "cleanup_errors": [],
+  "simulator_cleanup": {
+    "passed": true,
+    "shutdown_attempts": 1,
+    "delete_attempts": 1,
+    "observations": [
+      "Booted",
+      "Shutdown",
+      "absent"
+    ],
+    "commands": [
+      {
+        "action": "shutdown",
+        "state": "client_completed"
+      },
+      {
+        "action": "delete",
+        "state": "client_completed"
+      }
+    ],
+    "final_state": "absent"
+  },
+  "daemon_sha256": "1c8c302e4950075043997608418b258137231715b21c77cac30519d2e2cd8a50",
+  "mcp_sha256": "3be8da9466e27a7f6b43b8f59845ab9326f8bdad807993a462bfd98310ff9806",
+  "probe_script_sha256": "f99ccea83efa2b1a7300b4fa09961b87a9e5289452850f9e1466860a636d1b34",
+  "working_source_sha256": {
+    "scripts/fixtures/state-availability/main.swift": "7dba541244eafb379226f6a06157e5c49e5c9144b95e4931160110f26fd31c35",
+    "scripts/run-collect-simulator.py": "46b4cce631e79f1452e460c5e8d4e46fc0d2d17907435cf12ce6ec869c0671d8",
+    "scripts/test-state-simulator.py": "f99ccea83efa2b1a7300b4fa09961b87a9e5289452850f9e1466860a636d1b34"
+  },
+  "input_regression": {
+    "passed": true,
+    "run_id": "5e6d5088-9ebb-41fe-be2f-acdab4498a58",
+    "cases": [
+      {
+        "name": "input-500",
+        "passed": true,
+        "characters": 500,
+        "sha256": "c43a1b625b24cab8ef3f948d824e24c9268e260a03dde211618e22fa190b4f40",
+        "continuation_calls": 2,
+        "continuation_exercised": true,
+        "consumed_token_replay_checked": true
+      },
+      {
+        "name": "literal-private-unicode",
+        "passed": true,
+        "characters": 14,
+        "sha256": "2361926a3cb469d6c9236c5cdcb332f26f8c8cde774ca1667029d26cb2f85d7a",
+        "return_events": 0,
+        "continuation_calls": 0,
+        "replacement_from_middle": true
+      },
+      {
+        "name": "singleline-newline",
+        "passed": true,
+        "error": "newline_requires_multiline_field",
+        "seed_preserved": true,
+        "return_events": 0
+      },
+      {
+        "name": "oversized-before-clear",
+        "passed": true,
+        "error": "invalid_text_request",
+        "seed_preserved": true,
+        "return_events": 0
+      },
+      {
+        "name": "multiline-textview",
+        "passed": true,
+        "characters": 336,
+        "utf16_length": 348,
+        "newlines": 12,
+        "sha256": "a4d690e955d35c137c4873e38ff2b60908f03c8c34af5c602ac30c5f87fa37b0",
+        "continuation_calls": 1,
+        "singleline_unchanged": true,
+        "other_field_unchanged": true
+      }
+    ],
+    "cleanup_errors": [],
+    "simulator_cleanup": {
+      "passed": true,
+      "shutdown_attempts": 1,
+      "delete_attempts": 1,
+      "observations": [
+        "Booted",
+        "Shutdown",
+        "absent"
+      ],
+      "commands": [
+        {
+          "action": "shutdown",
+          "state": "client_completed"
+        },
+        {
+          "action": "delete",
+          "state": "client_completed"
+        }
+      ],
+      "final_state": "absent"
+    },
+    "probe_script_sha256": "f99ccea83efa2b1a7300b4fa09961b87a9e5289452850f9e1466860a636d1b34"
+  }
+}

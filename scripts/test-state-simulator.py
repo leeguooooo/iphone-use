@@ -177,11 +177,13 @@ def main():
     parser.add_argument('--type-text', action='store_true')
     parser.add_argument('--mcp-input', action='store_true')
     parser.add_argument('--multiline', action='store_true')
+    parser.add_argument('--edit-menu', action='store_true')
     parser.add_argument('--selected-replacement', action='store_true')
     args = parser.parse_args()
     assert not args.mcp_input or args.type_text
     assert not args.multiline or (args.type_text and args.mcp_input)
     assert not args.selected_replacement or not args.type_text
+    assert not args.edit_menu or not (args.type_text or args.selected_replacement)
     uuid.UUID(args.udid)
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     base = urllib.parse.urlparse(args.base)
@@ -464,6 +466,53 @@ def main():
                     'utf16_length':len(payload.encode('utf-16-le'))//2,'newlines':payload.count('\n'),
                     'sha256':hashlib.sha256(payload.encode()).hexdigest(),'continuation_calls':multi_continuations,
                     'singleline_unchanged':True,'other_field_unchanged':True})
+        if args.edit_menu:
+            clean = {key:value for key,value in os.environ.items() if not key.startswith(('IPHONE_USE_','PHONE_REMOTE_','IPU_','TEST_RUNNER_')) and key not in ('GH_TOKEN','GITHUB_TOKEN')}
+            clean.update(IPHONE_USE_URL=args.base,IPHONE_USE_OWNER=args.owner,IPHONE_USE_MCP_PREWARM='0',IPHONE_USE_FLOWS_NO_AUTO_UPDATE='1',IPHONE_USE_MCP_STRUCTURED='full')
+            mcp_peer = Peer([str(args.mcp)],clean,args.out/'edit-menu-mcp.log')
+            def tool(name,arguments):
+                try: reply=mcp_peer.request('tools/call',{'name':name,'arguments':arguments},timeout=60)
+                except TimeoutError: reply=mcp_peer.wait(60)
+                result_tool,_,body=mcp_payload(reply)
+                assert 'error' not in reply and result_tool.get('isError') is not True and body.get('ok') is True, 'MCP operation failed; no replay'
+                return body
+            tool('phone_hold',{'secs':120})
+            result['scope']='owned Simulator real UIKit edit-menu dispatch; selectors intercepted by fixture, no system clipboard semantics or physical acceptance'
+            expected_actions={}
+            for number,(action,aliases) in enumerate([('cut',{'Cut','剪切','カット'}),('copy',{'Copy','拷贝','复制','コピー'}),('paste',{'Paste','粘贴','ペースト'})],1):
+                command={'run_id':nonce,'pid':expected_pid,'sequence':number}
+                temporary=data_dir/'menu-command.tmp';temporary.write_text(json.dumps(command));temporary.replace(data_dir/'menu-command.json')
+                until=time.monotonic()+5
+                while True:
+                    before=state();receipt=before.get('menu_command',{})
+                    if receipt.get('sequence')==number:
+                        assert receipt.get('acknowledged') is True and receipt.get('focused') is True,'fixture menu preparation refused; no replay'
+                        break
+                    assert time.monotonic()<until,'one menu preparation not acknowledged; no replay'
+                    time.sleep(.05)
+                allowed_touches={before['touches'],before['touches']+1}
+                until=time.monotonic()+5
+                while True:
+                    menu=daemon.call('/agent/elements?ocr=off');save('menu/'+action+'-visible.json',menu)
+                    items=[(row.get('index',index),row) for index,row in enumerate(menu['elements']) if row.get('kind')=='MenuItem' and row.get('label') in aliases]
+                    if len(items)==1:break
+                    assert time.monotonic()<until,'real UIKit MenuItem missing; no alternate input sent'
+                    time.sleep(.1)
+                index,row=items[0]
+                fields=[field for field in menu['elements'] if field.get('identifier')=='state.field']
+                assert len(fields)==1
+                x,y,w,h=row['rect'];fx,fy,fw,fh=fields[0]['rect']
+                assert w>0 and h>0 and fx<x+w/2<fx+fw and fy<y+h/2<fy+fh, 'menu item must overlap the actual edited field to exercise occlusion regression'
+                clicked=tool('phone_tap_element',{'element':index,'snapshot':menu['snapshot'],'observe':False});save('menu/'+action+'-tap.json',clicked)
+                expected_actions[action]=expected_actions.get(action,0)+1
+                until=time.monotonic()+5
+                while True:
+                    after=state();save('menu/'+action+'-state.json',after)
+                    if after.get('menu_actions')==expected_actions:break
+                    assert time.monotonic()<until,'menu selector did not reach fixture exactly once; no replay'
+                    time.sleep(.05)
+                assert after['controls']['state.field']['sha256']==before['controls']['state.field']['sha256'] and after['controls']['state.other']['sha256']==before['controls']['state.other']['sha256'],'intercepted menu dispatch changed text'
+                result['cases'].append({'name':'native-menu-'+action,'passed':True,'label':row['label'],'kind':row['kind'],'selector_calls':dict(expected_actions),'clipboard_intercepted':True,'overlapped_field':True})
         if args.selected_replacement:
             result['scope'] = 'owned Simulator selected snapshot replacement through host HTTP/Native, with independent UIKit values and touch count; not physical/MCP/published proof'
             before = state()
@@ -499,7 +548,7 @@ def main():
                 'characters': len(payload), 'sha256': hashlib.sha256(payload.encode()).hexdigest(),
                 'target': 'state.other', 'untouched': 'state.field', 'touches': 1,
                 'native_binding_exercised': True, 'legacy_element_value_used': False})
-        for name, identifier, field, expected in ([] if args.type_text or args.selected_replacement else CASES):
+        for name, identifier, field, expected in ([] if args.type_text or args.selected_replacement or args.edit_menu else CASES):
             if name in ('focus-on', 'focus-off'):
                 focus(expected)
             before = state()
