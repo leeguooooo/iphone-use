@@ -9,6 +9,7 @@ source = (ROOT / 'scripts/fixtures/state-availability/main.swift').read_text()
 start = source.index('  func consumeCommand()')
 end = source.index('  func save()', start)
 method = source[start:end]
+multiline = source[source.index('  func consumeMultilineCommand()'):source.index('  override func viewDidAppear')]
 program = r'''
 import Foundation
 struct Selection {
@@ -22,6 +23,7 @@ final class Field {
   func textRange(from:Int,to:Int) -> Selection? { Selection(start:from,end:to) }
   func offset(from:Int,to:Int) -> Int { to-from }
   var isFirstResponder = false
+  var isHidden = true
   var accept = true
   var calls = 0
   func becomeFirstResponder() -> Bool { calls += 1; if accept {isFirstResponder = true}; return accept }
@@ -33,10 +35,13 @@ final class StateController {
   var sequence = 0
   var focusReceipt: [String:Any]?
   let field = Field()
+  let multiline = Field()
+  var multilineSequence = 0
+  var multilineFocusReceipt: [String:Any]?
   init(_ folder:URL) { documents = folder }
   func save() {}
 '''
-program += method + '\n}\n'
+program += method + multiline + '\n}\n'
 program += r'''
 var checks = 0
 func check(_ value:Bool,_ message:String) { checks += 1; if !value {print("FAIL: \(message)");exit(1)} }
@@ -71,6 +76,23 @@ do {
   try command(2,true,caret:501);c.consumeCommand()
   check(c.focusReceipt?["acknowledged"] as? Bool == false && c.field.selectedTextRange?.start == 250,"out-of-range caret changes no selection")
   c.consumeCommand();check(c.sequence == 2 && c.field.calls == 0,"failed caret command is consumed once")
+}
+for wanted in [false,true] {
+  for accepted in [false,true] {
+    let c = StateController(folder);c.multiline.isFirstResponder = !wanted;c.multiline.accept = accepted
+    func multi(_ sequence:Int,_ runID:String = "owned",_ pid:Int = Int(ProcessInfo.processInfo.processIdentifier)) throws {
+      let value:[String:Any] = ["sequence":sequence,"focused":wanted,"run_id":runID,"pid":pid]
+      try JSONSerialization.data(withJSONObject:value).write(to:folder.appendingPathComponent("multiline-command.json"),options:.atomic)
+    }
+    try multi(1);c.consumeMultilineCommand()
+    check(c.multilineSequence==1&&c.multiline.calls==1,"multiline responder invoked once")
+    check(c.multilineFocusReceipt?["acknowledged"] as? Bool == accepted,"multiline receipt retains actual acknowledgement")
+    c.consumeMultilineCommand();check(c.multiline.calls==1,"multiline refusal/success is not replayed")
+    try multi(2,"foreign");c.consumeMultilineCommand()
+    try multi(2,"owned",0);c.consumeMultilineCommand()
+    check(c.multilineSequence==1&&c.multiline.calls==1,"foreign multiline identity cannot focus")
+    check(c.field.calls==0,"multiline commands never refocus the single-line field")
+  }
 }
 print("Fixture focus receipt: \(checks) production-handler checks passed; synthetic responders only")
 '''

@@ -176,9 +176,11 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--type-text', action='store_true')
     parser.add_argument('--mcp-input', action='store_true')
+    parser.add_argument('--multiline', action='store_true')
     parser.add_argument('--selected-replacement', action='store_true')
     args = parser.parse_args()
     assert not args.mcp_input or args.type_text
+    assert not args.multiline or (args.type_text and args.mcp_input)
     assert not args.selected_replacement or not args.type_text
     uuid.UUID(args.udid)
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -337,6 +339,8 @@ def main():
             focus(True)
             untouched = hashlib.sha256(b'untouched').hexdigest()
             last_tick = state()['tick']
+            multiline_active = False
+            singleline_seed = None
 
             def inspect_text(expected):
                 nonlocal last_tick
@@ -347,7 +351,17 @@ def main():
                     save('input-last-state.json', value)
                     assert type(value.get('return_events')) is int and value['return_events'] == 0, 'text was interpreted as Return'
                     assert value['controls']['state.other']['sha256'] == untouched, 'input changed another field'
-                    if text_state_matches(value, expected):
+                    if multiline_active:
+                        field = value.get('multiline', {})
+                        assert value['controls']['state.field']['sha256'] == singleline_seed, 'multiline input changed the single-line field'
+                        matches = (field.get('focused') is True and field.get('hidden') is False
+                            and field.get('characters') == len(expected)
+                            and field.get('utf16_length') == len(expected.encode('utf-16-le'))//2
+                            and field.get('newlines') == expected.count('\n')
+                            and field.get('sha256') == hashlib.sha256(expected.encode()).hexdigest())
+                    else:
+                        matches = text_state_matches(value, expected)
+                    if matches:
                         return value
                     assert time.monotonic() < deadline, 'UIKit value did not match the full expected text'
                     time.sleep(0.05)
@@ -416,6 +430,40 @@ def main():
             save('input-literal-state.json', after)
             result['cases'].append({'name': 'literal-private-unicode', 'passed': True,
                 'characters': len(literal), 'sha256': hashlib.sha256(literal.encode()).hexdigest(), 'return_events': 0, 'continuation_calls': literal_continuations, 'replacement_from_middle': True})
+            if args.multiline:
+                # The valid literal is a nonempty seed: a preflight failure
+                # must not clear it or turn a newline into a form submission.
+                before = inspect_text(literal)
+                for name, text in [('singleline-newline', 'must not submit\nsecond line'),
+                                   ('oversized-before-clear', '界' * 20001)]:
+                    response = call_text({'type':'text','text':text,'clear':True}, name)
+                    assert response.get('ok') is False and response.get('outcome') == 'not_sent' and response.get('retry_safe') is True, 'input was not cleanly refused before dispatch'
+                    after = inspect_text(literal)
+                    result['cases'].append({'name':name,'passed':True,'error':response.get('error'),
+                        'seed_preserved':True,'return_events':after['return_events']})
+                sequence_id = 1
+                command = {'run_id':nonce,'pid':expected_pid,'sequence':sequence_id,'focused':True}
+                temporary = data_dir / 'multiline-command.tmp';temporary.write_text(json.dumps(command))
+                temporary.replace(data_dir / 'multiline-command.json')
+                until = time.monotonic()+5
+                while True:
+                    sample = state(after_tick=last_tick)
+                    receipt = sample.get('multiline_focus_command', {})
+                    if receipt.get('sequence') == sequence_id:
+                        assert receipt.get('acknowledged') is True and receipt.get('after') is True and sample.get('multiline',{}).get('focused') is True, 'fixture refused multiline focus; no replay'
+                        break
+                    assert time.monotonic()<until, 'one multiline focus command not confirmed; no replay'
+                    time.sleep(.05)
+                singleline_seed = hashlib.sha256(literal.encode()).hexdigest()
+                multiline_active = True
+                payload = ('段落👋🏻\n' + '中文abc'*10 + '\n')*6
+                inspect_text('')
+                after, multi_continuations, _ = complete_text(payload,
+                    {'type':'text','text':payload,'budget_ms':6000}, 'multiline')
+                result['cases'].append({'name':'multiline-textview','passed':True,'characters':len(payload),
+                    'utf16_length':len(payload.encode('utf-16-le'))//2,'newlines':payload.count('\n'),
+                    'sha256':hashlib.sha256(payload.encode()).hexdigest(),'continuation_calls':multi_continuations,
+                    'singleline_unchanged':True,'other_field_unchanged':True})
         if args.selected_replacement:
             result['scope'] = 'owned Simulator selected snapshot replacement through host HTTP/Native, with independent UIKit values and touch count; not physical/MCP/published proof'
             before = state()

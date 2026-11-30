@@ -19,6 +19,9 @@ final class StateController: UIViewController, UITextFieldDelegate {
   let unselected = UIButton(type: .system)
   let field = UITextField()
   let otherField = UITextField()
+  let multiline = UITextView()
+  var multilineSequence = 0
+  var multilineFocusReceipt: [String:Any]?
   var returnEvents = 0
   var sequence = 0
   var focusReceipt: [String:Any]?
@@ -56,6 +59,12 @@ final class StateController: UIViewController, UITextFieldDelegate {
     otherField.autocorrectionType = .no
     otherField.autocapitalizationType = .none
     view.addSubview(otherField)
+    multiline.frame = CGRect(x:20,y:100,width:330,height:220)
+    multiline.accessibilityIdentifier = "state.multiline"
+    multiline.autocorrectionType = .no
+    multiline.autocapitalizationType = .none
+    multiline.isHidden = true
+    view.addSubview(multiline)
   }
   func textFieldShouldReturn(_ textField: UITextField) -> Bool {
     returnEvents += 1
@@ -71,6 +80,28 @@ final class StateController: UIViewController, UITextFieldDelegate {
     return ["focused":input.isFirstResponder,"characters":text.unicodeScalars.count,
       "utf16_length":text.utf16.count,"sha256":digest,"selection_location":location,"selection_length":length]
   }
+  func multilineState() -> [String:Any] {
+    let text = multiline.text ?? ""
+    return ["focused":multiline.isFirstResponder,"hidden":multiline.isHidden,
+      "characters":text.unicodeScalars.count,"utf16_length":text.utf16.count,
+      "newlines":text.filter { $0 == "\n" }.count,
+      "sha256":SHA256.hash(data:Data(text.utf8)).map {String(format:"%02x",$0)}.joined()]
+  }
+  func consumeMultilineCommand() {
+    guard let bytes = try? Data(contentsOf:documents.appendingPathComponent("multiline-command.json")),
+          let command = (try? JSONSerialization.jsonObject(with:bytes)) as? [String:Any],
+          command["run_id"] as? String == runID,
+          command["pid"] as? Int == Int(ProcessInfo.processInfo.processIdentifier),
+          let next = command["sequence"] as? Int, next > multilineSequence,
+          let focused = command["focused"] as? Bool else { return }
+    multilineSequence = next
+    let before = multiline.isFirstResponder
+    if focused { multiline.isHidden = false }
+    let acknowledged = focused ? multiline.becomeFirstResponder() : multiline.resignFirstResponder()
+    multilineFocusReceipt = ["sequence":next,"requested":focused,"acknowledged":acknowledged,
+      "before":before,"after":multiline.isFirstResponder]
+    save()
+  }
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
     appeared = true
@@ -78,6 +109,7 @@ final class StateController: UIViewController, UITextFieldDelegate {
       guard let self else { return }
       self.tick += 1
       self.consumeCommand()
+      self.consumeMultilineCommand()
       self.save()
     }
     save()
@@ -126,6 +158,8 @@ final class StateController: UIViewController, UITextFieldDelegate {
       ],
     ]
     var result = state
+    result["multiline"] = multilineState()
+    if let multilineFocusReceipt { result["multiline_focus_command"] = multilineFocusReceipt }
     if let focusReceipt { result["focus_command"] = focusReceipt }
     if let bytes = try? JSONSerialization.data(withJSONObject:result) {
       try? bytes.write(to:documents.appendingPathComponent("state-oracle.json"),options:.atomic)
