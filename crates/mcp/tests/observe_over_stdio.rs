@@ -880,3 +880,27 @@ fn jev_help_documents_versioned_gateway_configuration_at_both_levels() {
         }
     }
 }
+
+#[test]
+fn image_precondition_and_compact_failure_evidence_survive_every_mcp_output_mode() {
+    use base64::Engine;
+    let reference=base64::engine::general_purpose::STANDARD.encode(include_bytes!("fixtures/synthetic-canvas-reference.png"));
+    for mode in ["full","slim","off"] {
+        let body=serde_json::json!({"ok":false,"error":"image_mismatch","failed_step":1,"applied_actions":1,"completed":1,
+            "retry_safe":false,"outcome":"not_sent","steps":[{"index":0,"kind":"action","ok":true},
+                {"index":1,"kind":"assert_image","ok":false,"observation":{"source":"fresh_region_image","read":true,
+                    "matched":false,"similarity":0.31,"min_similarity":0.98,"checked_region":[0.1,0.2,0.3,0.4],"matched_region":null,"reason":"pixels_differ"}}]});
+        let daemon=ScriptedDaemon::start("409 Conflict",body.to_string().into_bytes());
+        let mut child=McpChild::start_with(&daemon.url,mode);
+        let reply=child.call_tool(2,"phone_run_steps",serde_json::json!({"steps":[
+            {"kind":"tap","x":0.1,"y":0.1},{"kind":"assert_image","expect":{"reference_png":reference,"region":[0.1,0.2,0.3,0.4]}},
+            {"kind":"tap","x":0.8,"y":0.8}]}));
+        assert_eq!(reply["result"]["isError"],true,"{reply}");
+        let text=reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("image step 2:")&&text.contains("similarity=0.31")&&text.contains("checked_region=[0.1,0.2,0.3,0.4]"),"{reply}");
+        assert!(!reply.to_string().contains(&reference));
+        let requests=daemon.requests.lock().unwrap();assert_eq!(requests.len(),1);
+        let sent:serde_json::Value=serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(sent["steps"][1]["kind"],"assert_image");assert_eq!(sent["steps"][1]["expect"]["reference_png"],reference);
+    }
+}

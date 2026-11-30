@@ -62,7 +62,7 @@ fn clean(value: &mut Value) {
         Value::Array(items) => items.iter_mut().for_each(clean),
         Value::Object(map) => {
             map.retain(|key, _| RECEIPT_KEYS.contains(&key.as_str()));
-            if map.get("kind").and_then(Value::as_str) == Some("wait_for") {
+            if map.get("kind").and_then(Value::as_str) == Some("wait_for") || map.get("kind").and_then(Value::as_str)==Some("assert_image") {
                 map.remove("ok");
             }
             if let Some(detail) = map.get_mut("detail") {
@@ -139,7 +139,7 @@ pub fn redact(mut value: Value, reason: &str) -> Value {
 pub fn redact_batch(value: Value) -> Value {
     let mut safe = redact(value, "screen_privacy_changed");
     let has_wait = safe.get("steps").and_then(Value::as_array)
-        .is_some_and(|steps| steps.iter().any(|step| step["kind"] == "wait_for"));
+        .is_some_and(|steps| steps.iter().any(|step| matches!(step["kind"].as_str(),Some("wait_for"|"assert_image"))));
     if let Some(map) = safe.as_object_mut() {
         map.insert("ok".into(), false.into());
         // An explicit privacy refusal is already independent of screen

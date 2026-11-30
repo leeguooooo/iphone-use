@@ -8,6 +8,7 @@ Details behind [SKILL.md](SKILL.md). Read the section you need, when you need it
 - [Actions catalogue](#actions-catalogue)
 - [Reading results: settle, delta, wait_for](#reading-results-settle-delta-wait_for)
 - [Long lists: collect and scroll_find](#long-lists-collect-and-scroll_find)
+- [Canvas image preconditions](#canvas-image-preconditions)
 - [Gestures and controls](#gestures-and-controls)
 - [When the person has to sign in](#when-the-person-has-to-sign-in)
 - [Chat apps: multi-line messages](#chat-apps-multi-line-messages)
@@ -944,6 +945,53 @@ swipe.
 
 Both need `X-Phone-Control: 1`, take the owner lease, and leave the screen
 where they stopped.
+
+## Canvas image preconditions
+
+Use `assert_image` immediately before a coordinate action in `phone_run_steps`
+or a saved flow when the canvas has no usable AX/OCR target:
+
+```json
+{"steps":[
+  {"kind":"tap","x":0.1,"y":0.2},
+  {"kind":"assert_image","expect":{
+    "reference_png":"<base64 of the expected menu crop>",
+    "region":[0.05,0.15,0.4,0.5],"min_similarity":0.98}},
+  {"kind":"tap","x":0.2,"y":0.4}
+],"observe":false}
+```
+
+HTTP `/agent/actions` uses the same `assert_image` step alongside its usual
+`kind:"action"` wrapper for taps. `region` is fixed normalized `[x,y,w,h]`
+from the top-left of the current screenshot; it defaults to the whole frame.
+This checks that exact region, rather than searching other locations and then
+reusing old coordinates. Prepare an opaque, detailed PNG crop of the expected
+region from a good screen at the same orientation/aspect ratio. Captures are
+fresh PNGs requested at max side 1600; use the same capture size for reference
+preparation. Templates are base64 PNG, at most 48 KiB encoded / 1 megapixel;
+the existing whole-flow and whole-batch size limits still apply.
+
+Every reference is validated before any input in the batch. A check captures
+once, with a five-second read budget and no AX tree serialization or polling.
+Batches starting with a visual guard skip Focus-helper setup before that guard.
+It compares at most a 128×128 sample grid, using the smaller of normalized
+luminance correlation and RGB absolute-difference similarity. `min_similarity`
+is 0.5–1, default 0.98. Flat/transparent templates are rejected before input.
+A flat current region is a readable mismatch, not proof of an unreadable image.
+
+`image_mismatch` means a readable region failed the threshold;
+`image_unreadable` means capture/decoding was unavailable. Both stop the batch
+before the next input, returning `failed_step`, prior `applied_actions`, and
+an observation with `read`, `similarity` when measurable, `checked_region`,
+`matched_region` on success, and a reason. No frame or template pixels are
+returned. Previous delivered actions retain their receipts and must not be
+replayed wholesale. Compact MCP output retains the score/region/reason.
+Owner/privacy changes withhold visual evidence, including matched bits and
+assertion completion counts, while retaining input delivery receipts.
+
+The reference and region must discriminate the normal menu from any visitor
+or alternate layout. A visual match proves the sampled image condition at
+capture time; verify the following action's result separately.
 
 ## Gestures and controls
 

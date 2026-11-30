@@ -609,6 +609,7 @@ pub fn batch(json: &Value) -> Option<String> {
     head.push_str(&format!(" · {completed}/{total} steps · {applied} applied"));
     let mut out = vec![head];
     if let Some(steps) = steps {
+        out.extend(image_check_lines(json));
         let list = step_list(steps, true);
         if !list.is_empty() {
             out.push(format!("steps: {list}"));
@@ -761,6 +762,17 @@ pub fn target_state_diagnostics(json: &Value) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+fn image_check_lines(json:&Value)->Vec<String> {
+    json.get("steps").and_then(Value::as_array).into_iter().flatten()
+        .filter(|step|step["kind"]=="assert_image").filter_map(|step| {
+            let observation=step.get("observation")?;
+            let index=step.get("index").and_then(Value::as_u64).map(|n|n+1).unwrap_or(0);
+            let fields=["read","matched","similarity","min_similarity","checked_region","matched_region","reason"]
+                .into_iter().filter_map(|key|observation.get(key).map(|value|format!("{key}={value}"))).collect::<Vec<_>>();
+            Some(format!("image step {index}: {}",fields.join(" ")))
+        }).collect()
+}
+
 pub fn failed_batch(json: &Value) -> Option<String> {
     if json.get("ok") != Some(&Value::Bool(false)) {
         return None;
@@ -830,6 +842,7 @@ pub fn failed_batch(json: &Value) -> Option<String> {
         };
         out.push(format!("text: {confirmed} of {total} characters typed, {uncertain} uncertain; {next}"));
     }
+    out.extend(image_check_lines(json));
     let list = step_list(steps, false);
     if !list.is_empty() {
         out.push(format!("steps: {list}"));
