@@ -29,6 +29,7 @@ PROBES = {
     'input': ('test-state-simulator.py', 2),
     'mcp-input': ('test-state-simulator.py', 2),
     'mcp-multiline': ('test-state-simulator.py', 5),
+    'edit-menu': ('test-state-simulator.py', 3),
     'selected-input': ('test-state-simulator.py', 1),
     'tap-race': ('test-moving-target-simulator.py', 3),
     'tap-guard': ('test-moving-target-simulator.py', 4),
@@ -255,6 +256,7 @@ def main():
             if args.probe == 'input': flags = [*flags, '--type-text']
             if args.probe == 'mcp-input': flags = [*flags, '--type-text', '--mcp-input']
             if args.probe == 'mcp-multiline': flags = [*flags, '--type-text', '--mcp-input', '--multiline']
+            if args.probe == 'edit-menu': flags = [*flags, '--edit-menu']
             if args.probe == 'selected-input': flags = [*flags, '--selected-replacement']
             if args.probe == 'literal-id': flags = [*flags, '--tap-literal-id']
             if args.probe == 'tap-race': flags = [*flags, '--expect-after-read-race']
