@@ -14299,6 +14299,17 @@ async fn agent_actions_generation(
         Ok(true) if !single_read_only && !request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if is_input_continuation(action))) => prewarm_on_new_lease(&state, &headers),
         Ok(_) => {}
     }
+    // A released phone has no active read scope. Report/start its lifecycle
+    // recovery before the scope fence can misclassify it as a private screen.
+    // An actual private hold must still block recovery and observations.
+    if !screen_private_now(&state.private_until)
+        && (state.released.load(std::sync::atomic::Ordering::Acquire)
+            || state.runner_lifecycle.is_releasing())
+    {
+        if let Some(refusal) = control_readiness_refusal(&state) {
+            return refusal.for_batch().into_response();
+        }
+    }
     let mut capture_scope = ScreenReadScope::capture(&state);
     capture_scope.privacy_epoch = privacy_generation;
     let mut response = agent_actions_scoped(

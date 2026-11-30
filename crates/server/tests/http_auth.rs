@@ -5204,3 +5204,31 @@ fn pairing_pages_speak_the_scanning_phones_language() {
         assert!(html.contains("<h1>连接这台 Mac 上的 iPhone</h1>") && html.contains(">English</a>"));
     });
 }
+
+#[test]
+fn a_released_phone_distinguishes_expired_and_active_private_holds() {
+    block(async {
+        for private in [false, true] {
+            let state = build_state(None);
+            state.released.store(true, Ordering::Release);
+            let now = std::time::Instant::now();
+            *state.private_until.lock().unwrap() = Some(if private {
+                now + std::time::Duration::from_secs(30)
+            } else {
+                now - std::time::Duration::from_secs(1)
+            });
+            assert_eq!(state.screen_private_secs() > 0, private);
+            let resp = http::router(state).oneshot(Request::builder()
+                .method("POST").uri("/agent/actions")
+                .header("x-phone-control", "1")
+                .header("x-phone-owner", "client")
+                .body(Body::from(r#"{"observe":true,"steps":[{"kind":"pause","ms":1}]}"#))
+                .unwrap()).await.unwrap();
+            assert_eq!(resp.status(), if private { StatusCode::LOCKED } else { StatusCode::SERVICE_UNAVAILABLE });
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["error"], if private { "screen_private" } else { "runner_is_externally_managed" }, "{value}");
+            assert_eq!(value["outcome"], "not_sent", "{value}");
+        }
+    });
+}
