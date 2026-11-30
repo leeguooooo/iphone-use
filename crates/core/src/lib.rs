@@ -22,3 +22,5 @@ pub mod match_ordinal;
 pub const SINGLE_READ_WAIT_BUDGET_MS: u64 = 500;
 
 pub mod image_assertion;
+
+pub mod element_read;

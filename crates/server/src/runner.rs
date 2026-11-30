@@ -2561,6 +2561,18 @@ impl RunnerClient {
         Ok(self.rows_from_tree(&tree, true))
     }
 
+    /// Explicit capped source read: no visibility probe, session setup or retry.
+    pub async fn elements_capped(&mut self, bounds: core::element_read::Bounds) -> Result<Vec<ElementRow>> {
+        anyhow::ensure!((1..=16).contains(&bounds.max_depth)&&(1..=1500).contains(&bounds.max_nodes),"invalid capped source limits");
+        let query=format!("format=json&excluded_attributes=visible,accessible&max_depth={}&max_nodes={}&extension_calls=0",bounds.max_depth,bounds.max_nodes);
+        let response=self.http.get(format!("{}/source?{}",self.base,query)).send_signed(&self.auth).await?;
+        let mut tree=ensure_runner_success(response,"GET capped source").await?;
+        anyhow::ensure!(tree.is_object()&&tree.get("type").and_then(serde_json::Value::as_str).is_some(),"capped source did not return a native JSON tree");
+        tree["_ipu_tree_coverage"]="partial".into();
+        self.lite_source=true;
+        Ok(self.rows_from_tree(&tree,true))
+    }
+
     /// Flatten a tree read and remember it (window size, last tree).
     fn rows_from_tree(&mut self, tree: &serde_json::Value, lite: bool) -> Vec<ElementRow> {
         let mut rows = Vec::new();
