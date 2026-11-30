@@ -402,6 +402,28 @@ final class RunnerTests: XCTestCase {
     let pid: Int32
     var bundleID: String? { IPURBridge.bundleID(forPID: pid) }
 
+    func checkedElement() throws -> AnyObject? {
+      guard pid > 0 else {
+        throw RunnerError(status: 409, code: "foreground_unproven",
+          message: "the visible foreground application could not be proven from distributed screen hits; no application tree was returned")
+      }
+      if let element, IPURBridge.pid(forAXElement: element) != pid {
+        throw RunnerError(status: 409, code: "foreground_unproven",
+          message: "the AX root belongs to another process; no application tree was returned")
+      }
+      return element
+    }
+
+    func checkedApplication() throws -> XCUIApplication {
+      _ = try checkedElement()
+      let candidate = application
+      guard IPURBridge.pid(for: candidate) == pid else {
+        throw RunnerError(status: 409, code: "foreground_unproven",
+          message: "the fallback application does not match the proven foreground process; no application tree was returned")
+      }
+      return candidate
+    }
+
     /// An XCUIApplication for public-API fallbacks: the monitored instance for the pid, else one
     /// built from the bundle id, else SpringBoard.
     var application: XCUIApplication {
@@ -421,8 +443,8 @@ final class RunnerTests: XCTestCase {
 
   private func resolveForeground() -> Foreground {
     var pid: Int32 = 0
-    // The probe point (screen size, so an orientation read) only matters when several apps are
-    // active; the bridge asks for it then.
+    // The bridge derives distributed probes from this screen centre. A
+    // proven result is reused only within the current request, until invalidation.
     let element = timed("ActiveApps") {
       IPURBridge.foregroundApplicationElement(probePoint: { self.timed("Orientation") { self.screenCenter() } }, pid: &pid)
     }
@@ -478,9 +500,10 @@ final class RunnerTests: XCTestCase {
       ?? (explicitDepth == nil ? Self.defaultExtensionCalls : 0)
     let forceXCUI = request.query["backend"] == "xcui"
     let target = foreground()
+    let provenElement = try target.checkedElement()
 
     var privateError: String?
-    if !forceXCUI, let element = target.element {
+    if !forceXCUI, let element = provenElement {
       let tree = IPURBridge.runnerTree(
         forAXElement: element,
         maxDepth: maxDepth,
@@ -502,7 +525,7 @@ final class RunnerTests: XCTestCase {
       NSLog("ipu-runner: private AX snapshot failed, falling back to XCUI snapshot: %@", privateError!)
     }
 
-    let application = target.application
+    let application = try target.checkedApplication()
     var snapshot: XCUIElementSnapshot?
     var snapshotError: Error?
     IPURBridge.performWithoutQuiescence(application) {

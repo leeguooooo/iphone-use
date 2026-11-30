@@ -57,17 +57,17 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
 /// The AX element of an active application with this pid, or nil when it is not active.
 + (nullable id)activeApplicationElementForPID:(int)pid;
 
-/// The foreground application's AX element (XCAccessibilityElement), resolved from
-/// `activeApplications`: the only non-SpringBoard active app when there is exactly one, else a
-/// hit-test at `probePoint` (screen points), else the first non-SpringBoard app, else SpringBoard.
-/// Writes its pid into `pid`.
+/// The foreground application's AX root, proven by distributed hit tests.
+/// probePoint is the screen centre in screen points. Three agreeing probes
+/// take the fast path; otherwise a candidate needs five of nine votes.
+/// No candidate proven: returns nil and writes pid=0, never list-order fallback.
 + (nullable id)foregroundApplicationElementWithProbePoint:(CGPoint)probePoint pid:(int *)pid;
 
 /// Same, with the probe point computed only when the hit-test needs it.
 + (nullable id)foregroundApplicationElementWithProbe:(CGPoint (NS_NOESCAPE ^)(void))probe pid:(int *)pid
   NS_SWIFT_NAME(foregroundApplicationElement(probePoint:pid:));
 
-/// Per-request cache of the active-application list and SpringBoard element (main thread only).
+/// Per-request cache of active roots, SpringBoard and the proven foreground (main thread only).
 /// Enabling or disabling clears it; synthesized touches clear it too.
 + (void)setRequestCacheEnabled:(BOOL)enabled;
 + (void)invalidateRequestCache;

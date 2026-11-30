@@ -15,6 +15,7 @@
 #import <dlfcn.h>
 #import <stdatomic.h>
 #import <mach/mach.h>
+#import <math.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -205,6 +206,8 @@ static BOOL IPURRequestCacheEnabled = NO;
 static NSArray *IPURCachedActive = nil;
 static id IPURCachedSystem = nil;
 static NSValue *IPURCachedScreenSize = nil;
+static id IPURCachedForeground = nil;
+static int IPURCachedForegroundPID = 0;
 
 + (void)setRequestCacheEnabled:(BOOL)enabled
 {
@@ -213,6 +216,8 @@ static NSValue *IPURCachedScreenSize = nil;
   IPURCachedActive = nil;
   IPURCachedSystem = nil;
   IPURCachedScreenSize = nil;
+  IPURCachedForeground = nil;
+  IPURCachedForegroundPID = 0;
 }
 
 + (void)invalidateRequestCache
@@ -221,6 +226,8 @@ static NSValue *IPURCachedScreenSize = nil;
   IPURCachedActive = nil;
   IPURCachedSystem = nil;
   IPURCachedScreenSize = nil;
+  IPURCachedForeground = nil;
+  IPURCachedForegroundPID = 0;
 }
 
 static BOOL IPURUseRequestCache(void)
@@ -272,61 +279,62 @@ static BOOL IPURUseRequestCache(void)
 + (nullable id)foregroundApplicationElementWithProbe:(CGPoint (NS_NOESCAPE ^)(void))probe pid:(int *)pid
 {
   if (pid != NULL) *pid = 0;
-  NSArray *active = [self activeApplicationElements];
-  // Both the app and SpringBoard branches select this same element when
-  // there is one valid active application. No system lookup or probe is needed.
-  if (active.count == 1) {
-    id sole = active.firstObject;
-    int solePID = [self pidForAXElement:sole];
-    if (solePID > 0) {
-      if (pid != NULL) *pid = solePID;
-      return sole;
-    }
+  if (IPURUseRequestCache() && IPURCachedForeground != nil) {
+    if (pid != NULL) *pid = IPURCachedForegroundPID;
+    return IPURCachedForeground;
   }
-  int springBoardPID = [self pidForAXElement:[self systemApplicationElement] ?: NSNull.null];
-  NSMutableArray *candidates = [NSMutableArray array];
-  id springBoard = nil;
-  for (id element in active) {
-    int elementPID = [self pidForAXElement:element];
-    if (elementPID <= 0) continue;
-    BOOL isSpringBoard = springBoardPID > 0
-      ? elementPID == springBoardPID
-      : [[self bundleIDForPID:elementPID] isEqualToString:IPURSpringBoardBundleID];
-    if (isSpringBoard) {
-      springBoard = element;
-    } else {
-      [candidates addObject:element];
-    }
+  NSMutableDictionary<NSNumber *, id> *candidates = [NSMutableDictionary dictionary];
+  for (id element in [self activeApplicationElements]) {
+    int candidatePID = [self pidForAXElement:element];
+    if (candidatePID > 0 && candidates[@(candidatePID)] == nil) candidates[@(candidatePID)] = element;
   }
+  id system = [self systemApplicationElement];
+  int systemPID = [self pidForAXElement:system];
+  if (systemPID > 0 && candidates[@(systemPID)] == nil) candidates[@(systemPID)] = system;
+  if (candidates.count == 0) return nil;
+
+  // An active process can be a small PiP, keyboard or status-strip overlay.
+  // Even a sole AX candidate is not proof that it owns the visible app.
+  id axClient = [self axClient];
+  SEL hitTest = NSSelectorFromString(@"accessibilityElementForElementAtPoint:error:");
+  if (axClient == nil || ![axClient respondsToSelector:hitTest]) return nil;
+  CGPoint center = probe();
+  if (!isfinite(center.x) || !isfinite(center.y) || center.x <= 0 || center.y <= 0) return nil;
+  const CGFloat factors[9][2] = {
+    {1, 1}, {.4, .4}, {1.6, 1.6}, {1.6, .4}, {.4, 1.6},
+    {1, .4}, {1.6, 1}, {1, 1.6}, {.4, 1}
+  };
+  NSMutableDictionary<NSNumber *, NSNumber *> *votes = [NSMutableDictionary dictionary];
   id chosen = nil;
-  if (candidates.count == 1) {
-    chosen = candidates.firstObject;
-  } else if (candidates.count > 1) {
-    // Several apps report active (split screen, a PiP, an app extension): ask the AX server
-    // who owns the probe point, like runner's active-app detection point.
-    id axClient = [self axClient];
-    SEL hitTest = NSSelectorFromString(@"accessibilityElementForElementAtPoint:error:");
-    if (axClient != nil && [axClient respondsToSelector:hitTest]) {
-      NSError *error = nil;
-      id hit = nil;
-      @try {
-        hit = ((IPURMsgSendElementAtPoint)objc_msgSend)(axClient, hitTest, probe(), &error);
-      } @catch (__unused NSException *exception) {
-        hit = nil;
-      }
-      int hitPID = [self pidForAXElement:hit];
-      for (id element in candidates) {
-        if (hitPID > 0 && [self pidForAXElement:element] == hitPID) {
-          chosen = element;
-          break;
-        }
+  int chosenPID = 0;
+  for (NSUInteger index = 0; index < 9; index++) {
+    CGPoint point = CGPointMake(center.x * factors[index][0], center.y * factors[index][1]);
+    id hit = nil;
+    NSError *error = nil;
+    @try {
+      hit = ((IPURMsgSendElementAtPoint)objc_msgSend)(axClient, hitTest, point, &error);
+    } @catch (__unused NSException *exception) { hit = nil; }
+    int hitPID = error == nil ? [self pidForAXElement:hit] : 0;
+    if (hitPID > 0) votes[@(hitPID)] = @(votes[@(hitPID)].unsignedIntegerValue + 1);
+    // Three distributed points agree: the ordinary one-app case needs no
+    // remaining probes. Cache only for this command, until invalidation.
+    if (index == 2 && hitPID > 0 && votes[@(hitPID)].unsignedIntegerValue == 3 && candidates[@(hitPID)] != nil) {
+      chosen = candidates[@(hitPID)]; chosenPID = hitPID; break;
+    }
+  }
+  if (chosen == nil) {
+    // Unknown PIDs and missed probes do not become votes for a candidate.
+    // Require a strict majority of all nine points; never pick list order.
+    for (NSNumber *candidatePID in candidates) {
+      if (votes[candidatePID].unsignedIntegerValue >= 5) {
+        chosen = candidates[candidatePID]; chosenPID = candidatePID.intValue; break;
       }
     }
-    if (chosen == nil) chosen = candidates.firstObject;
-  } else {
-    chosen = springBoard ?: [self systemApplicationElement];
   }
-  if (chosen != nil && pid != NULL) *pid = [self pidForAXElement:chosen];
+  if (chosen != nil) {
+    if (pid != NULL) *pid = chosenPID;
+    if (IPURUseRequestCache()) { IPURCachedForeground = chosen; IPURCachedForegroundPID = chosenPID; }
+  }
   return chosen;
 }
 
