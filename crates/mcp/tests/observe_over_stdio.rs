@@ -904,3 +904,44 @@ fn image_precondition_and_compact_failure_evidence_survive_every_mcp_output_mode
         assert_eq!(sent["steps"][1]["kind"],"assert_image");assert_eq!(sent["steps"][1]["expect"]["reference_png"],reference);
     }
 }
+
+#[test]
+fn bounded_scope_and_limits_are_forwarded_as_a_read_and_partial_diagnostics_in_all_modes() {
+    for mode in ["full","slim","off"] {
+        let body=serde_json::json!({"snapshot":"partial","elements":[{"index":17,"kind":"Button","label":"Open","rect":[20,80,100,40]}],
+            "read_mode":"bounded","read_limits":{"max_depth":4,"max_nodes":25},"partial":true,"action_refs":false});
+        let daemon=ScriptedDaemon::start("200 OK",body.to_string().into_bytes());
+        let mut child=McpChild::start_with(&daemon.url,mode);
+        let reply=child.call_tool(2,"phone_elements",serde_json::json!({"scope":"interactive","read_mode":"bounded","max_depth":4,"max_nodes":25}));
+        assert_ne!(reply["result"]["isError"],true,"{reply}");
+        let text=reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("bounded native read")&&text.contains("diagnostic indexes"),"{reply}");
+        assert!(!text.contains("tap: element="),"{reply}");
+        if mode=="full" {assert_eq!(reply["result"]["structuredContent"]["elements"][0]["index"],17);}
+        let requests=daemon.requests.lock().unwrap();assert_eq!(requests.len(),1);
+        let path=requests[0].split_whitespace().nth(1).unwrap();
+        let url=reqwest::Url::parse(&format!("http://daemon{path}")).unwrap();
+        let args:std::collections::HashMap<_,_>=url.query_pairs().into_owned().collect();
+        assert_eq!(args["scope"],"interactive");assert_eq!(args["max_depth"],"4");assert_eq!(args["max_nodes"],"25");
+        assert_eq!(args["read_mode"],"bounded");assert!(!args.contains_key("image"));
+        assert!(!requests[0].to_ascii_lowercase().contains("x-phone-control:"));
+    }
+}
+#[test]
+fn element_read_options_reject_bad_plans_locally_and_encode_changed_baseline() {
+    let daemon=ScriptedDaemon::start("200 OK",br#"{"snapshot":"S","elements":[]}"#.to_vec());
+    let mut child=McpChild::start_with(&daemon.url,"full");
+    for (index,params) in [serde_json::json!({"scope":"unknown"}),serde_json::json!({"scope":"changed"}),
+        serde_json::json!({"read_mode":"unbounded"}),serde_json::json!({"max_depth":4}),
+        serde_json::json!({"read_mode":"bounded","max_nodes":1501}),serde_json::json!({"read_mode":"bounded","ocr":"force"}),
+        serde_json::json!({"read_mode":"bounded","since":"S"})].into_iter().enumerate() {
+        let reply=child.call_tool(index as u64+2,"phone_elements",params);assert_eq!(reply["result"]["isError"],true,"{reply}");
+    }
+    assert!(daemon.requests.lock().unwrap().is_empty());
+    let reply=child.call_tool(20,"phone_elements",serde_json::json!({"scope":"changed","since":"a&b ?"}));
+    assert_ne!(reply["result"]["isError"],true,"{reply}");
+    let requests=daemon.requests.lock().unwrap();assert_eq!(requests.len(),1);
+    let path=requests[0].split_whitespace().nth(1).unwrap();let url=reqwest::Url::parse(&format!("http://daemon{path}")).unwrap();
+    let args:std::collections::HashMap<_,_>=url.query_pairs().into_owned().collect();
+    assert_eq!(args["scope"],"changed");assert_eq!(args["since"],"a&b ?");
+}

@@ -342,6 +342,9 @@ fn hidden_summary(hidden: &[String], out: &mut Vec<String>) {
 
 /// The blocks around the rows that a model should still see, compactly.
 fn extra_blocks(json: &Value, out: &mut Vec<String>) {
+    if json.get("read_mode").and_then(Value::as_str)==Some("bounded") {
+        out.push(format!("bounded native read: {} · partial view; missing rows do not prove absence or uniqueness",json.get("read_limits").unwrap_or(&Value::Null)));
+    }
     let mut partial_view = false;
     for key in ["scope", "filter"] {
         if let Some(block) = json.get(key).filter(|block| block.is_object()) {
@@ -406,8 +409,8 @@ pub fn elements_with_hidden(json: &Value, include_hidden: bool) -> Option<String
         return None;
     }
     let mut out = vec![format!(
-        "snapshot {snapshot} · {} rows (tap: element=#N + snapshot)",
-        rows.len()
+        "snapshot {snapshot} · {} rows ({})",
+        rows.len(), if json.get("action_refs")==Some(&Value::Bool(false)) {"diagnostic indexes; get a complete read before indexed input"} else {"tap: element=#N + snapshot"}
     )];
     if include_hidden && rows.iter().any(is_hidden) {
         out.push("hidden = off-screen or not drawn; scroll into view before acting".into());

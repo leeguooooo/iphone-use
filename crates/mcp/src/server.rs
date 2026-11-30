@@ -166,6 +166,17 @@ pub struct AppsParams {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ElementsParams {
+    /// Post-read view: app, interactive, focused, or changed (requires since).
+    pub scope: Option<String>,
+    /// Complete prior snapshot for deltas; incompatible with bounded mode.
+    pub since: Option<String>,
+    /// auto (default) or bounded: cap the first native source request, returning a partial view.
+    pub read_mode: Option<String>,
+    /// bounded only: native depth cap 1..16 (default 8).
+    pub max_depth: Option<u32>,
+    /// bounded only: native node cap 1..1500 (default 500).
+    pub max_nodes: Option<u32>,
+
     /// Show off-screen/not-drawn rows individually in the text, with their
     /// original indexes and hidden state, instead of a five-label summary.
     /// The 200-row / 32 KiB text budget still applies. Scroll them into view
@@ -2185,11 +2196,11 @@ impl PhoneHandler {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "The current screen as text — use instead of screenshots. Rows carry kind, label, identifier, \
-        value, rect, state and a `snapshot` token for phone_tap_element. Duplicate targets include \
-        bounds=[x,y,w,h] normalized to the screen. query/limit/selector keep original indexes. \
-        Max 200 rows / 32 KiB; omissions mean a partial view. `registry` lists saved flows: prefer \
-        phone_flow_run. `alert` = system alert: use an `alert` step. OCR rows: phone_tap their x/y."
+        description = "The current screen as text. read_mode=bounded caps native depth/nodes before serialization \
+        (partial, diagnostic indexes); scope filters the view after reading, since supplies a delta baseline. \
+        Default auto preserves ordinary reads. query/limit/selector keep indexes. Rows carry kind, label, \
+        value, rect and snapshot for indexed taps on complete reads; duplicates include normalized bounds. \
+        registry lists flows; alert requires an alert step. OCR is unsupported in bounded mode."
     )]
     async fn phone_elements(
         &self,
@@ -2198,13 +2209,19 @@ impl PhoneHandler {
             selector,
             limit,
             ocr,
-            include_hidden,
+            include_hidden, scope, since, read_mode, max_depth, max_nodes,
         }): Parameters<ElementsParams>,
     ) -> CallToolResult {
+        let options=iu_core::element_read::Options {scope,since,read_mode,max_depth,max_nodes};
+        if let Err(hint)=options.validate() {return CallToolResult::error(vec![ContentBlock::text(format!("{hint}; no read was sent"))]);}
+        if selector.is_some() && options.since.is_some() {return CallToolResult::error(vec![ContentBlock::text("selector requires a fresh read without since; no read was sent")]);}
         let ocr = match crate::device::ocr_param(ocr.as_deref()) {
             Ok(ocr) => ocr,
             Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
+        if options.read_mode.as_deref()==Some("bounded") && ocr.is_some() {
+            return CallToolResult::error(vec![ContentBlock::text("bounded mode is text-only; omit ocr and request a screenshot separately when needed; no read was sent")]);
+        }
         if let Some(selector) = &selector {
             if let Err(hint) = selector.validate() {
                 return CallToolResult::error(vec![ContentBlock::text(format!("invalid selector: {hint}; nothing was sent to the daemon"))]);
@@ -2212,10 +2229,10 @@ impl PhoneHandler {
         }
         // A narrowed read is not the whole screen: it must not become the
         // no-progress tracker's baseline.
-        let narrowed = query.as_deref().is_some_and(|q| !q.trim().is_empty()) || limit.is_some() || selector.is_some();
+        let narrowed = query.as_deref().is_some_and(|q| !q.trim().is_empty()) || limit.is_some() || selector.is_some() || options.scope.is_some() || options.since.is_some() || options.read_mode.as_deref()==Some("bounded");
         match self
             .daemon
-            .elements_with_selector(query.as_deref(), limit, ocr, selector.as_ref())
+            .elements_with_options(query.as_deref(), limit, ocr, selector.as_ref(), &options)
             .await
         {
             // The daemon adds `registry` on the first read in a newly

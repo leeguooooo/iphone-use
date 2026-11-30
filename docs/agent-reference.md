@@ -8,6 +8,7 @@ Details behind [SKILL.md](SKILL.md). Read the section you need, when you need it
 - [Actions catalogue](#actions-catalogue)
 - [Reading results: settle, delta, wait_for](#reading-results-settle-delta-wait_for)
 - [Long lists: collect and scroll_find](#long-lists-collect-and-scroll_find)
+- [Bounded element reads for heavy screens](#bounded-element-reads-for-heavy-screens)
 - [Canvas image preconditions](#canvas-image-preconditions)
 - [Gestures and controls](#gestures-and-controls)
 - [When the person has to sign in](#when-the-person-has-to-sign-in)
@@ -945,6 +946,38 @@ swipe.
 
 Both need `X-Phone-Control: 1`, take the owner lease, and leave the screen
 where they stopped.
+
+## Bounded element reads for heavy screens
+
+`phone_elements` now accepts `scope` (`app`, `interactive`, `focused`, `changed`)
+and `since`, matching HTTP `/agent/elements`. Scopes filter the returned view;
+they do not reduce the native tree walk. `changed` requires a remembered complete
+baseline; selectors still require a fresh read without `since`.
+
+For heavy feeds/maps, use `phone_elements(read_mode="bounded", scope="interactive",
+max_depth=8, max_nodes=500)` or `/agent/elements?read_mode=bounded&scope=interactive`.
+The first native request carries explicit depth/node caps, excludes costly
+visibility/accessibility probes, sets `extension_calls=0`, and disables frontier
+re-rooting. Defaults are depth 8 / 500 nodes; allowed ranges are 1–16 / 1–1500.
+The read has a three-second total budget including runner-lock acquisition and
+makes one source request. It uses root-frame dimensions already returned, with
+no session creation, window-size/alert probe, full-tree fallback or source retry.
+Bounded mode is text-only; automatic images are skipped and OCR is rejected.
+
+The result includes `read_mode`, `read_limits`, `partial:true`, partial coverage,
+and `action_refs:false`. Scoped rows retain their index within that bounded
+snapshot. Missing rows do not prove absence, uniqueness or list completion.
+These views are not cached as complete delta baselines or reusable action
+proofs; obtain complete live target evidence before indexed input. MCP compact
+output retains the limits and partial-view notice.
+
+`bounded_read_timeout` and `bounded_read_failed` report this one read's failure
+without queuing probes/retries or marking the entire Runner degraded. Native
+work already blocked inside AX may outlive an HTTP timeout: the three-second
+response budget is not cancellation of that device-side call. Recovery of the
+reported multi-minute stall still needs physical-device verification. Lower
+caps before retrying a settled screen; check status rather than queueing reads
+behind a busy Runner. Default `read_mode="auto"` keeps the existing read path.
 
 ## Canvas image preconditions
 

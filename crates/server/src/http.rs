@@ -18968,9 +18968,23 @@ async fn agent_elements_unfenced(
     read_scope: ScreenReadScope,
 ) -> Response {
     let owner = trusted_owner(&state, &headers);
-    let full_read = query.since.is_none();
+    if let Err(error)=crate::scope::validate(query.scope.as_deref(),query.since.as_deref()) {
+        return json_response(StatusCode::BAD_REQUEST,error);
+    }
+    let limits=query.max_depth.as_deref().map(str::parse::<u32>).transpose()
+        .and_then(|depth|query.max_nodes.as_deref().map(str::parse::<u32>).transpose().map(|nodes|(depth,nodes)));
+    let (max_depth,max_nodes)=match limits {
+        Ok(limits)=>limits,
+        Err(_)=>return json_response(StatusCode::BAD_REQUEST,serde_json::json!({"ok":false,"error":"invalid_read_options","hint":"max_depth/max_nodes must be positive integers"})),
+    };
+    let read_options=core::element_read::Options {scope:query.scope.clone(),since:query.since.clone(),read_mode:query.read_mode.clone(),max_depth,max_nodes};
+    let bounds=match read_options.validate() {
+        Ok(bounds)=>bounds,
+        Err(hint)=>return json_response(StatusCode::BAD_REQUEST,serde_json::json!({"ok":false,"error":"invalid_read_options","hint":hint})),
+    };
+    let full_read = query.since.is_none() && bounds.is_none();
     let scope = query.scope.clone();
-    let image_auto = query.image.as_deref() == Some("auto");
+    let image_auto = bounds.is_none() && query.image.as_deref() == Some("auto");
     let selector = crate::scope::parse_selector(query.selector.as_deref());
     let filter_query = query.query.clone();
     let filter_limit = query.limit.as_deref().and_then(|l| l.trim().parse::<usize>().ok());
@@ -18994,7 +19008,11 @@ async fn agent_elements_unfenced(
                     "hint":"locator_state=1 requires a full read without since"})),
             }
         })
-        .and_then(|()| ocr_mode.clone().map(|_| ()))
+        .and_then(|()| {
+            if bounds.is_some() && ocr_mode.as_ref().is_ok_and(|mode|mode.is_some()) {
+                Err(serde_json::json!({"ok":false,"error":"bounded_read_text_only","hint":"bounded mode is a capped native text read; omit OCR and request a screenshot separately when needed"}))
+            } else {ocr_mode.clone().map(|_| ())}
+        })
     {
         // Authenticate first: a refused caller learns nothing about scopes.
         return match browser_or_agent_auth(&state, &headers) {
@@ -19022,7 +19040,7 @@ async fn agent_elements_unfenced(
             );
         }
     }
-    let response = agent_elements_inner(state.clone(), query, headers.clone(), read_scope, selector.as_ref()).await;
+    let response = agent_elements_inner(state.clone(), query, headers.clone(), read_scope, selector.as_ref(), bounds).await;
     if refused_as_unauthenticated(&response) {
         return response;
     }
@@ -19133,6 +19151,7 @@ async fn agent_elements_inner(
     headers: HeaderMap,
     read_scope: ScreenReadScope,
     selector: Option<&core::element_selector::ElementSelector>,
+    explicit_bounds: Option<core::element_read::Bounds>,
 ) -> Response {
     // The browser's accessible-controls drawer reads the same on-device tree
     // that agents use. It is read-only, so accept the authenticated browser
@@ -19188,7 +19207,7 @@ async fn agent_elements_inner(
     // MCP waits 45 seconds for this endpoint. Bound mutex wait + optional
     // read-only stale-session retry + screen-size lookup to 35 seconds so the
     // daemon, not a disconnected client, owns the final outcome.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(35);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(if explicit_bounds.is_some() {3} else {35});
     let result = tokio::time::timeout_at(deadline, async {
         let mut w = runner.lock().await;
 
@@ -19197,6 +19216,10 @@ async fn agent_elements_inner(
         let weak_state = Arc::downgrade(&state);
         w.begin_element_read(Arc::new(move ||
             weak_state.upgrade().is_some_and(|state| cache_scope.current(&state))));
+        if let Some(bounds)=explicit_bounds {
+            let rows=w.elements_capped(bounds).await?;
+            return Ok((rows,w.cached_window_size(),None,true,crate::runner::SnapshotCoverage::Truncated));
+        }
         let mut first_source_error = None;
         let read_started = tokio::time::Instant::now();
         let mut alert_probes = 0u8;
@@ -19308,6 +19331,15 @@ async fn agent_elements_inner(
             "elements": [], "error": "observation_scope_changed", "observation_omitted": true
         }).to_string());
     }
+    if let Some(bounds)=explicit_bounds {
+        if !matches!(&result,Ok(Ok(_))) {
+            if matches!(&result,Ok(Err(error)) if foreground_unproven(error)) {return foreground_read_refusal();}
+            return json_response(if result.is_err() {StatusCode::GATEWAY_TIMEOUT} else {StatusCode::BAD_GATEWAY},
+                serde_json::json!({"ok":false,"elements":[],"error":if result.is_err() {"bounded_read_timeout"} else {"bounded_read_failed"},
+                    "read_mode":"bounded","partial":true,"read_limits":{"max_depth":bounds.max_depth,"max_nodes":bounds.max_nodes},
+                    "hint":"one capped read did not complete; no full-tree fallback, alert probe or restart was queued. Check status before another read if the Runner is busy."}));
+        }
+    }
     let (rows, screen, alert, geometric, coverage) = match result {
         Ok(Ok(result)) => result,
         Ok(Err(error)) if foreground_unproven(&error) => return foreground_read_refusal(),
@@ -19390,8 +19422,10 @@ async fn agent_elements_inner(
         }
     };
     let rows = Arc::new(rows);
-    remember_element_snapshot(&state, &snapshot, &rows);
-    note_owner_snapshot(&state, &headers, &snapshot);
+    if explicit_bounds.is_none() {
+        remember_element_snapshot(&state, &snapshot, &rows);
+        note_owner_snapshot(&state, &headers, &snapshot);
+    }
     // Additive, read-only usability signals over the same rows (visual-fallback
     // design §1.3): the client decides AX-vs-vision policy; the daemon only
     // reports. Computed before `screen` is consumed by JSON conversion.
@@ -19470,6 +19504,13 @@ async fn agent_elements_inner(
         mark_partial(&mut body);
         body["coverage"] = coverage.as_str().into();
     }
+    if let Some(bounds)=explicit_bounds {
+        body["read_mode"]="bounded".into();
+        body["action_refs"]=false.into();
+        body["read_limits"]=serde_json::json!({"max_depth":bounds.max_depth,"max_nodes":bounds.max_nodes});
+        body["partial_hint"]="explicit bounded native read: deeper/later nodes may be missing; this view does not establish absence, uniqueness or list completion and cannot be a delta baseline".into();
+    }
+
     if let (Some(object), Some(alert)) = (body.as_object_mut(), alert_json(alert)) {
         object.insert("alert".to_string(), alert);
     }
@@ -20223,6 +20264,12 @@ async fn agent_subtree(State(state): State<Arc<AppState>>, headers: HeaderMap, b
 
 #[derive(Debug, Default, Deserialize)]
 struct AgentElementsQuery {
+    #[serde(default)]
+    read_mode: Option<String>,
+    #[serde(default)]
+    max_depth: Option<String>,
+    #[serde(default)]
+    max_nodes: Option<String>,
     /// Prior `snapshot` token to diff against (see [`agent_elements`]).
     #[serde(default)]
     since: Option<String>,

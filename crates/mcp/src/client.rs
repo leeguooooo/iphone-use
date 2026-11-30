@@ -941,11 +941,35 @@ impl DaemonClient {
         &self, query: Option<&str>, limit: Option<usize>, ocr: Option<&str>,
         selector: Option<&iu_core::element_selector::ElementSelector>,
     ) -> anyhow::Result<String> {
+        self.elements_with_options(query,limit,ocr,selector,&iu_core::element_read::Options::default()).await
+    }
+
+    pub async fn elements_with_options(
+        &self, query:Option<&str>, limit:Option<usize>, ocr:Option<&str>,
+        selector:Option<&iu_core::element_selector::ElementSelector>, options:&iu_core::element_read::Options,
+    )->anyhow::Result<String> {
+        options.validate().map_err(anyhow::Error::msg)?;
         let mut path = elements_path(query, limit, ocr);
         if let Some(selector) = selector {
             let mut url = reqwest::Url::parse(&format!("http://daemon{path}"))?;
             url.query_pairs_mut().append_pair("selector", &serde_json::to_string(selector)?);
             path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        }
+        if options.scope.is_some()||options.since.is_some()||options.read_mode.is_some()||options.max_depth.is_some()||options.max_nodes.is_some() {
+            let mut url=reqwest::Url::parse(&format!("http://daemon{path}"))?;
+            for (key,value) in [("scope",options.scope.as_deref()),("since",options.since.as_deref()),("read_mode",options.read_mode.as_deref())] {
+                if let Some(value)=value {url.query_pairs_mut().append_pair(key,value);}
+            }
+            for (key,value) in [("max_depth",options.max_depth),("max_nodes",options.max_nodes)] {
+                if let Some(value)=value {url.query_pairs_mut().append_pair(key,&value.to_string());}
+            }
+            path=format!("{}?{}",url.path(),url.query().unwrap_or_default());
+        }
+        if options.read_mode.as_deref()==Some("bounded") {
+            let mut url=reqwest::Url::parse(&format!("http://daemon{path}"))?;
+            let pairs:Vec<_>=url.query_pairs().filter(|(key,_)|key!="image").map(|(key,value)|(key.into_owned(),value.into_owned())).collect();
+            url.set_query(None);url.query_pairs_mut().extend_pairs(pairs);
+            path=format!("{}?{}",url.path(),url.query().unwrap_or_default());
         }
         self.elements_at(&path, selector).await
     }
