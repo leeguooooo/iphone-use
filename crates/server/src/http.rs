@@ -1636,7 +1636,7 @@ async fn login_submit(
         state.auth_limiter.lock().unwrap().record_success();
         redirect_with_cookie(&state, destination, &headers)
     } else {
-        state.auth_limiter.lock().unwrap().record_failure();
+        record_auth_failure(&state, &headers, "login_form");
         let body = render_login(&state.base_path, Some(LOGIN_WRONG), Some(destination), chinese);
         let mut resp = Html(body).into_response();
         *resp.status_mut() = StatusCode::UNAUTHORIZED;
@@ -2029,7 +2029,7 @@ async fn pair_submit(
             state.auth_limiter.lock().unwrap().record_success();
             return redirect_with_cookie(&state, "/phone", &headers);
         }
-        state.auth_limiter.lock().unwrap().record_failure();
+        record_auth_failure(&state, &headers, "pair_form");
         let chinese = crate::locale::request_prefers_chinese(&headers);
         let mut resp = Html(pair_expired_html(chinese)).into_response();
         *resp.status_mut() = StatusCode::UNAUTHORIZED;
@@ -2039,7 +2039,7 @@ async fn pair_submit(
     let req: PairJson = serde_json::from_slice(&body).unwrap_or_default();
     let device_token = if let Some(code) = req.code.as_deref() {
         if !(pair_code_shape_ok(code) && state.pairing.redeem(code)) {
-            state.auth_limiter.lock().unwrap().record_failure();
+            record_auth_failure(&state, &headers, "pair_code");
             return pair_json(
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({"ok": false, "error": "pairing_code_invalid", "hint": "the code was already used or is older than 5 minutes; scan a fresh QR code"}),
@@ -2052,7 +2052,7 @@ async fn pair_submit(
         ))
     } else if let Some(token) = req.device_token.as_deref() {
         if !core::auth::check_token(&device_key(&state), token, now_secs()) {
-            state.auth_limiter.lock().unwrap().record_failure();
+            record_auth_failure(&state, &headers, "pair_device_token");
             return pair_json(
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({"ok": false, "error": "device_token_invalid", "hint": "the pairing expired or the control password changed; scan a new QR code"}),
@@ -2214,7 +2214,7 @@ enum AgentAuth {
 
 /// Check the agent bearer token and advance the rate limiter.
 ///
-/// * Checks the limiter BEFORE credential verification.
+/// * Valid bearers always pass and reset the limiter; only guesses are limited.
 /// * Records a failure (wrong bearer) or success (correct) in the shared
 ///   [`AuthLimiter`]. A request that presents no `Authorization` header at
 ///   all is refused without touching the limiter: nothing was guessed, and a
@@ -2228,21 +2228,47 @@ fn agent_auth(state: &AppState, headers: &HeaderMap) -> AgentAuth {
         crate::timing::authenticated();
         return AgentAuth::Ok;
     }
-    if recover(state.auth_limiter.lock()).is_locked() {
-        return AgentAuth::Locked;
-    }
-    if !headers.contains_key(header::AUTHORIZATION) {
-        return AgentAuth::Denied;
-    }
     if check_bearer(state, headers) {
         recover(state.auth_limiter.lock()).record_success();
         // Only now does the request count for task metrics.
         crate::timing::authenticated();
         AgentAuth::Ok
     } else {
-        recover(state.auth_limiter.lock()).record_failure();
+        if recover(state.auth_limiter.lock()).is_locked() {
+            return AgentAuth::Locked;
+        }
+        if headers.contains_key(header::AUTHORIZATION) {
+            record_auth_failure(state, headers, "agent_bearer");
+        }
         AgentAuth::Denied
     }
+}
+
+/// Count only rejected guesses. Never include credentials or URL query strings
+/// (pairing links can contain one-time codes) in the diagnostic.
+fn record_auth_failure(state: &AppState, headers: &HeaderMap, kind: &'static str) {
+    recover(state.auth_limiter.lock()).record_failure();
+    let metadata = |name: &str| -> String {
+        let value = headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if matches!(name, "origin" | "referer") {
+            let Ok(mut url) = reqwest::Url::parse(value) else { return String::new() };
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string().chars().take(256).collect()
+        } else {
+            value.chars().take(256).collect()
+        }
+    };
+    tracing::warn!(
+        kind,
+        user_agent = %metadata("user-agent"),
+        owner = %metadata("x-phone-owner"),
+        origin = %metadata("origin"),
+        referer = %metadata("referer"),
+        "authentication failed"
+    );
 }
 
 /// Would this request authenticate? Read-only: it neither advances the auth
@@ -2257,9 +2283,6 @@ fn credentials_ok(state: &AppState, headers: &HeaderMap) -> bool {
     if is_authed(state, headers) {
         return true;
     }
-    if recover(state.auth_limiter.lock()).is_locked() {
-        return false;
-    }
     check_bearer(state, headers)
 }
 
@@ -2268,9 +2291,6 @@ fn credentials_ok(state: &AppState, headers: &HeaderMap) -> bool {
 fn bearer_ok(state: &AppState, headers: &HeaderMap) -> bool {
     if state.agent_token.is_none() && state.password.is_none() {
         return true;
-    }
-    if state.auth_limiter.lock().is_ok_and(|limiter| limiter.is_locked()) {
-        return false;
     }
     check_bearer(state, headers)
 }

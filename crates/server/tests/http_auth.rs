@@ -3010,11 +3010,9 @@ fn agent_bearer_failures_trigger_lockout() {
 }
 
 #[test]
-fn login_failures_lock_out_agent_endpoints_via_shared_counter() {
+fn valid_agent_bearer_survives_login_lockout() {
     block(async {
-        // The limiter is one shared counter across the cookie login AND the agent
-        // bearer paths — 5 wrong /login attempts must 429 a subsequent agent call
-        // even though the agent itself never failed.
+        // Login guesses share the limiter, but a valid bearer must still work.
         let state = build_state(Some("hunter2"));
         let app = http::router(state);
 
@@ -3034,7 +3032,7 @@ fn login_failures_lock_out_agent_endpoints_via_shared_counter() {
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         }
 
-        // Agent request with the CORRECT bearer is still rejected while locked.
+        // A valid bearer resets the lockout even when login guesses filled it.
         let resp = app
             .oneshot(
                 Request::builder()
@@ -3047,8 +3045,8 @@ fn login_failures_lock_out_agent_endpoints_via_shared_counter() {
             .unwrap();
         assert_eq!(
             resp.status(),
-            StatusCode::TOO_MANY_REQUESTS,
-            "shared lockout must cover the agent path too"
+            StatusCode::OK,
+            "valid credentials must survive another client's failed guesses"
         );
     });
 }
@@ -3174,6 +3172,41 @@ fn wrong_agent_token_counts_toward_rate_limit_lockout() {
     });
 }
 
+#[test]
+fn valid_dedicated_bearer_clears_lockout_and_preserves_owner() {
+    block(async {
+        let state = build_state_with_agent_token(Some("human-pass"), Some("agent-secret"));
+        let app = http::router(state.clone());
+        for _ in 0..5 {
+            let resp = app.clone().oneshot(Request::builder()
+                .uri("/agent/status")
+                .header(header::AUTHORIZATION, "Bearer wrong")
+                .body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert!(state.auth_limiter.lock().unwrap().is_locked());
+        // An authenticated mutation must retain its named owner during lockout.
+        let resp = app.clone().oneshot(Request::builder()
+            .method("POST").uri("/agent/hold")
+            .header(header::AUTHORIZATION, "Bearer agent-secret")
+            .header("x-phone-control", "1")
+            .header("x-phone-owner", "legitimate-client")
+            .body(Body::from(r#"{"secs":30}"#)).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = app.clone().oneshot(Request::builder().uri("/agent/status")
+            .header(header::AUTHORIZATION, "Bearer agent-secret")
+            .body(Body::empty()).unwrap()).await.unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["owner"], "legitimate-client", "{json}");
+        assert!(!state.auth_limiter.lock().unwrap().is_locked());
+        let resp = app.oneshot(Request::builder().uri("/agent/status")
+            .header(header::AUTHORIZATION, "Bearer wrong")
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "the failure streak resets");
+    });
+}
+
 // ── Shortcuts RPC inbox (/agent/inbox) ───────────────────────────────────────
 
 #[test]
@@ -3234,13 +3267,13 @@ fn a_minted_session_survives_a_bearer_lockout() {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         }
-        // Locked: even the right bearer waits (credential guessing is slowed).
+        // Wrong bearer guesses remain locked while existing cookie sessions work.
         let resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/agent/status")
-                    .header(header::AUTHORIZATION, "Bearer hunter2")
+                    .header(header::AUTHORIZATION, "Bearer nope")
                     .body(Body::empty())
                     .unwrap(),
             )
