@@ -23,6 +23,7 @@ FOUNDATION_EXPORT NSString *const IPURTreeErrorKey;      // NSString
 FOUNDATION_EXPORT NSString *const IPURTreeNodeCountKey;  // NSNumber
 FOUNDATION_EXPORT NSString *const IPURTreeDepthKey;      // NSNumber: the accepted request depth
 FOUNDATION_EXPORT NSString *const IPURTreeTruncatedKey;  // NSNumber(BOOL)
+FOUNDATION_EXPORT NSString *const IPURTreeTimedOutKey; // NSNumber(BOOL): native AX IPC timeout
 FOUNDATION_EXPORT NSString *const IPURTreeBudgetExhaustedKey; // NSNumber(BOOL): no further AX requests
 FOUNDATION_EXPORT NSString *const IPURTreeExtensionCallsKey; // NSNumber: re-rooted follow-up requests
 /// Node key holding the live XCAccessibilityElement, present only in trees requested with
@@ -51,6 +52,10 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
 
 /// `XCUIDevice.sharedDevice.accessibilityInterface` (XCAXClient_iOS), or nil.
 + (nullable id)axClient;
+
+/// Explicit process-scoped XCTest AX timeout configuration. Reports the remote
+/// setter acknowledgement separately from the local client timeout value.
++ (NSDictionary<NSString *, id> *)configureAXTimeout:(double)seconds;
 
 /// Pids of the applications the AX client reports as active.
 + (NSArray<NSNumber *> *)activeApplicationPIDs;

@@ -179,3 +179,28 @@ fn an_unproven_foreground_is_named_once_without_session_recovery_or_degradation(
         assert_eq!(sessions.load(Ordering::Relaxed),0,"next read recovers without creating a session");
     });
 }
+
+
+#[test]
+fn a_native_source_deadline_stops_before_retry_alert_health_or_session_work() {
+    for reason in ["source_ax_timeout; no further work", "source_work_budget_exhausted; no further work"] {
+        block(async {
+            let calls=std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen=calls.clone();
+            let runner=mock_runner(move |request,_| {
+                seen.lock().unwrap().push(request.to_string());
+                assert!(request.starts_with("GET /source?"),"must not queue recovery work: {request}");
+                let body=serde_json::json!({"value":{"error":"unknown error","message":reason}}).to_string();
+                Some((Duration::ZERO,format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())))
+            });
+            let state=build_state_with_runner(runner.url());
+            let response=server::http::router(state.clone()).oneshot(Request::builder().uri("/agent/elements").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(),StatusCode::GATEWAY_TIMEOUT);
+            let body:serde_json::Value=serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert_eq!(body["error"],"runner_source_timeout");
+            assert_eq!(body["native_timeout"],true);assert_eq!(body["source_attempts"],1);
+            assert_eq!(calls.lock().unwrap().len(),1);
+            assert!(!state.runner_read_degraded.load(std::sync::atomic::Ordering::Acquire),"a native app timeout must not mark the Runner for recovery");
+        });
+    }
+}

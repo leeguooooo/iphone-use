@@ -972,19 +972,31 @@ proofs; obtain complete live target evidence before indexed input. MCP compact
 output retains the limits and partial-view notice.
 
 `bounded_read_timeout` and `bounded_read_failed` report this one read's failure
-without queuing probes/retries or marking the entire Runner degraded. Native
-work already blocked inside AX may outlive an HTTP timeout: the three-second
-response budget is not cancellation of that device-side call. Native source
-reads share a cooperative work budget across depth retries and frontier
-expansion (2 s with explicit caps, 8 s otherwise). Once a blocking AX call
-returns after that budget, no further depth retry, frontier expansion or alert
-scan is started; an exhausted failed read also skips XCUI fallback. Explicit
-caps never fall back to an unbounded XCUI snapshot, even after a fast AX failure.
-A usable capped prefix remains partial when expansion stops. These limits do
-not interrupt a single blocked AX call, and recovery of the reported multi-minute
-stall still needs physical-device verification. Lower
+without queuing probes/retries or marking the entire Runner degraded.
+
+On a supporting XCTest runtime, Runner startup requests a 5-second AX IPC
+timeout and verifies the remote setter acknowledgement plus the local client
+value. Native `/status.capabilities.axTimeout` reports those checks. An
+unavailable API or ABI mismatch is not treated as a configured limit; exceptions
+or unproven values remain explicit. This bounds the AX request path,
+not the total command duration (queueing, foreground checks and framework
+transport overhead still count), and does not interrupt the app's own code.
+
+Native source reads also share a cooperative work budget across depth retries
+and frontier expansion (2 s with explicit caps, 8 s otherwise). AX IPC timeouts
+stop the depth ladder immediately and never fall back to XCUI. An exhausted
+work budget also stops further requests. Explicit caps never fall back to an
+unbounded XCUI snapshot, even after a fast AX failure. A usable prefix remains
+partial when expansion stops. A recognized native AX/work deadline returns
+`runner_source_timeout` with `native_timeout:true` and `source_attempts:1`;
+the daemon queues no retry, alert/health probe or restart and does not mark the
+whole Runner degraded. Use bounded mode or bring a lighter screen forward.
+
+A Simulator fixture that blocks its main thread for 15 seconds verifies the IPC
+timeout and a subsequent SpringBoard read while that thread remains blocked;
+reported real feed/map recovery still needs physical-device acceptance. Lower
 caps before retrying a settled screen; check status rather than queueing reads
-behind a busy Runner. Default `read_mode="auto"` keeps the existing read path.
+behind a busy Runner. Default `read_mode="auto"` starts with the ordinary tree read.
 
 ## Canvas image preconditions
 

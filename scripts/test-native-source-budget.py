@@ -14,6 +14,7 @@ route = src[src.index('  func source(_ request:'):src.index('  /// The system-al
 headers = src[src.index('  func treeHeaders('):src.index('  // MARK: - Gestures')]
 fixture = r'''
 import Foundation
+let IPURTreeTimedOutKey="timedOut"
 let IPURTreeOkKey="ok", IPURTreeRootKey="root", IPURTreeErrorKey="error"
 let IPURTreeNodeCountKey="nodeCount", IPURTreeDepthKey="depth", IPURTreeTruncatedKey="truncated"
 let IPURTreeExtensionCallsKey="extensionCalls", IPURTreeBudgetExhaustedKey="budgetExhausted"
@@ -51,7 +52,7 @@ enum IPURBridge {
     if Stats.mode=="ok" || Stats.mode=="slowOk" {
       return ["ok":true,"root":[:],"truncated":Stats.mode=="slowOk","budgetExhausted":Stats.mode=="slowOk"]
     }
-    return ["ok":false,"error":"synthetic failure","budgetExhausted":Stats.mode=="expired"]
+    return ["ok":false,"error":"synthetic failure","budgetExhausted":Stats.mode=="expired","timedOut":Stats.mode=="ipcTimeout"]
   }
   static func runnerTree(forSnapshot:AnyObject,maxNodes:Int)->[String:Any] {
     ["ok":true,"root":[:],"truncated":false]
@@ -100,7 +101,10 @@ check(Stats.ax==0,"explicit XCUI request unexpectedly invoked AX")
 Stats.reset("slowForeground")
 refused(["max_depth":"8"],"source_work_budget_exhausted")
 check(Stats.ax==0,"expired foreground resolution must not start the source snapshot")
-print("native source budget: 8 scenarios passed (production Swift route, synthetic providers only)")
+Stats.reset("ipcTimeout")
+refused([:],"source_ax_timeout")
+check(Stats.ax==1,"AX IPC timeout must not enter another snapshot path")
+print("native source budget: 9 scenarios passed (production Swift route, synthetic providers only)")
 '''.replace('__ROUTE__', route).replace('__HEADERS__', headers)
 with tempfile.TemporaryDirectory(prefix='ipu-native-source-budget-') as work:
     path = Path(work)
