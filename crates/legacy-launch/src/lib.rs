@@ -39,7 +39,7 @@ use idevice::{
         lockdown::LockdownClient,
         mobile_image_mounter::ImageMounter,
     },
-    usbmuxd::{UsbmuxdAddr, UsbmuxdConnection},
+    usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice},
 };
 use plist::{Dictionary, Value};
 use tokio::{
@@ -113,12 +113,20 @@ pub async fn provider(t: &Target) -> Result<Box<dyn IdeviceProvider>, String> {
     let mut mux = UsbmuxdConnection::default()
         .await
         .map_err(|e| format!("usbmuxd: {e}"))?;
-    let dev = mux
-        .get_device(udid)
+    let devices = mux
+        .get_devices()
         .await
-        .map_err(|e| format!("device {udid}: {e}"))?;
+        .map_err(|e| format!("list USB devices: {e}"))?;
+    let dev = usb_device(devices, udid)
+        .ok_or_else(|| format!("device {udid} is not connected over USB"))?;
     let addr = UsbmuxdAddr::from_env_var().unwrap_or_default();
     Ok(Box::new(dev.to_provider(addr, LABEL)))
+}
+
+fn usb_device(devices: Vec<UsbmuxdDevice>, udid: &str) -> Option<UsbmuxdDevice> {
+    devices.into_iter().find(|d| {
+        d.connection_type == Connection::Usb && d.udid.eq_ignore_ascii_case(udid)
+    })
 }
 
 /// Holds the Wi-Fi heartbeat (Marco/Polo) for as long as the task runs.
@@ -247,6 +255,38 @@ pub async fn developer_services(p: &dyn IdeviceProvider) -> Result<bool, String>
         Err(e) if invalid_service(&e) => Ok(false),
         Err(e) => Err(format!("start {TESTMANAGERD}: {e}")),
     }
+}
+
+/// Exercise the same paired service path that mount needs, without uploading
+/// or unmounting an image. A reachable phone may simply have no DDI yet.
+pub async fn probe_mounter(t: &Target) -> Result<(), String> {
+    let p = provider(t).await?;
+    let _heartbeat = if t.host.is_some() {
+        Some(start_heartbeat(p.as_ref(), Instant::now()).await?)
+    } else {
+        None
+    };
+    let mut mounter = ImageMounter::connect(p.as_ref())
+        .await
+        .map_err(|e| format!("image mounter: {e}"))?;
+    match mounter.lookup_image("Developer").await {
+        Ok(_) => {
+            drop(mounter);
+            // InvalidService means the phone answered and mount should apply
+            // its existing stale-image handling. A transport error is different.
+            developer_services(p.as_ref()).await?;
+        }
+        Err(IdeviceError::NotFound) => {
+            // lookup_image also returns NotFound for a reply without a
+            // signature. Require a valid (possibly empty) device list.
+            mounter
+                .copy_devices()
+                .await
+                .map_err(|e| format!("list images: {e}"))?;
+        }
+        Err(e) => return Err(format!("look up Developer image: {e}")),
+    }
+    Ok(())
 }
 
 /// Mounts the Developer Disk Image (`image`, `signature`) unless one is
@@ -535,5 +575,26 @@ mod tests {
         assert_eq!(t.transport(), "usb");
         t.host = Some("192.168.0.2".parse().unwrap());
         assert_eq!(t.transport(), "wifi");
+    }
+
+    #[test]
+    fn usb_fallback_picks_only_the_cabled_target() {
+        let network = UsbmuxdDevice {
+            udid: "IX".into(),
+            device_id: 1,
+            connection_type: Connection::Network("192.0.2.130".parse().unwrap()),
+        };
+        let other = UsbmuxdDevice {
+            udid: "another-phone".into(),
+            device_id: 2,
+            connection_type: Connection::Usb,
+        };
+        let usb = UsbmuxdDevice {
+            udid: "IX".into(),
+            device_id: 3,
+            connection_type: Connection::Usb,
+        };
+        assert!(usb_device(vec![network.clone(), other.clone()], "ix").is_none());
+        assert_eq!(usb_device(vec![network, other, usb], "ix").unwrap().device_id, 3);
     }
 }
