@@ -21,16 +21,20 @@ concurrency:
 permissions:
   contents: read
 
+# Runner choice: when the repository variable SELF_HOSTED_RUNNER names a
+# self-hosted runner label (e.g. "build"), same-repository runs go there and
+# fork PRs keep the GitHub-hosted image, so outside code never executes on our
+# machine. Delete the variable to return everything to GitHub-hosted runners.
 jobs:
   warm:
     name: Build the workspace on main
-    runs-on: macos-15
+    runs-on: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && fromJSON(format('["self-hosted","{0}"]', vars.SELF_HOSTED_RUNNER)) || 'macos-15' }}
     timeout-minutes: 45
     env:
       # Everything rust-cache hashes into its key must match pr-checks.yml.
       CARGO_TERM_COLOR: always
       RUST_TOOLCHAIN: 1.96.0
-      DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
+      DEVELOPER_DIR: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && '/Applications/Xcode.app/Contents/Developer' || '/Applications/Xcode_16.2.app/Contents/Developer' }}
       IPHONE_USE_URL: http://127.0.0.1:1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -20,13 +20,17 @@ concurrency:
   group: runner-files-abi-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Runner choice: when the repository variable SELF_HOSTED_RUNNER names a
+# self-hosted runner label (e.g. "build"), same-repository runs go there and
+# fork PRs keep the GitHub-hosted image, so outside code never executes on our
+# machine. Delete the variable to return everything to GitHub-hosted runners.
 jobs:
   ios-role-abi:
     name: Build and link private Runner daemon ABI
-    runs-on: macos-15
+    runs-on: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && fromJSON(format('["self-hosted","{0}"]', vars.SELF_HOSTED_RUNNER)) || 'macos-15' }}
     timeout-minutes: 45
     env:
-      DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
+      DEVELOPER_DIR: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && '/Applications/Xcode.app/Contents/Developer' || '/Applications/Xcode_16.2.app/Contents/Developer' }}
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
       IPHONE_USE_URL: http://127.0.0.1:1
