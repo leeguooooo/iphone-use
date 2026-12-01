@@ -188,6 +188,8 @@ jobs:
 
       - name: Preserve owned signing transaction receipt
         if: always()
+        # Receipts only; a storage-quota refusal must not fail the checks.
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: runner-files-signing
@@ -209,6 +211,8 @@ jobs:
 
       - name: Preserve target-scope protocol receipts
         if: always()
+        # Receipts only; a storage-quota refusal must not fail the checks.
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: action-target-protocol

@@ -67,6 +67,8 @@ jobs:
           shasum -a 256 "$lib" "$binary"
       - name: Preserve symbol receipts
         if: always()
+        # Receipts only; a storage-quota refusal must not fail the checks.
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-private-control-symbols
