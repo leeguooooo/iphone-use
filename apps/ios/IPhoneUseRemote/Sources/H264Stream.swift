@@ -375,6 +375,20 @@ final class MJPEGStreamReader: NSObject, URLSessionDataDelegate, @unchecked Send
     }
 }
 
+extension VideoDisplayView {
+    /// Drops the picture on screen too (a share that ended must not leave
+    /// the other phone's last frame up).
+    func clearPicture() {
+        if #available(iOS 17, *) { displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true) {} }
+        else { displayLayer.flushAndRemoveImage() }
+        waitingForKeyframe = true
+        if hasPicture {
+            hasPicture = false
+            onContentChange?()
+        }
+    }
+}
+
 private extension VideoDisplayView {
     var rendererFailed: Bool {
         if #available(iOS 17, *) { return displayLayer.sampleBufferRenderer.status == .failed }

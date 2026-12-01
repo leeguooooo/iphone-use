@@ -1,19 +1,52 @@
 # Phone Use Remote — iOS remote
 
-## App Store phone-to-phone limits
+## Screen sharing between two phones (no Mac)
 
-Installing only the App Store app on two iPhones does not enable direct pairing
-and control across other apps. The current pairing screen connects to an
-already-provisioned iphone-use control service. The single-app developer setup
-below still needs a computer for initial preparation; it is not proof of a
-pure App Store deployment.
+Settings › 屏幕共享（两台手机）, or "没有 Mac？" on the welcome screen. Both phones only need this app
+(#452). One phone shows its screen to the other; the viewer sends guidance. The viewer cannot tap,
+swipe or type on the shared phone: iOS has no public API for input into other apps (see
+[the capability review](../../docs/research/2026-11-app-store-phone-to-phone.md)). For hands-on help
+the app explains FaceTime's own remote control (iOS 18+) and opens FaceTime.
 
-Public screen-sharing APIs can support a separate viewing feature (ScreenCaptureKit
-on iOS 27+, ReplayKit broadcast extensions on earlier supported systems). This
-repository has not implemented or accepted that phone-to-phone viewing path.
-No public cross-app input route was established in the current API review.
-See [the capability review](../../docs/research/2026-11-app-store-phone-to-phone.md)
-for official sources, constraints and the remaining two-phone acceptance work.
+Flow:
+
+1. The sharer taps 生成邀请: a single-use QR code / `iphoneuse://view?r=<relay>&i=<id>&k=<secret>&n=<name>`
+   link, valid 15 minutes. The app opens the relay tunnel (`/t/<id>`) itself.
+2. The viewer scans it (or opens/pastes the link) and asks to watch, with its name.
+3. The sharer sees "「name」想查看你的屏幕" and approves or declines that exact request. A second
+   person holding the link cannot replace an unanswered request for two minutes.
+4. The sharer starts the system broadcast (our button opens `RPSystemBroadcastPickerView` with the
+   extension preselected). The broadcast upload extension `ScreenShareBroadcast` takes the tunnel over
+   and streams H.264 (long side 1440 px, ≤15 fps, ~1 Mbit/s; the last frame repeats every 2 s while the
+   screen is still).
+5. Either side ends it: the status-bar pill, Control Center or 结束共享 on the sharer (the app signals
+   the extension with a Darwin notification), or 结束 on the viewer. The viewer then clears the picture
+   and forgets the invite's viewer id. An invite is used once.
+
+Guidance: the viewer types text or taps the picture to point at a spot (a ring on both sides). It is
+listed on the sharer's share page (kept in the share record, so it is there when they switch back).
+Notifications posted from the broadcast extension are not shown by iOS (checked on iOS 27, also with
+Settings › 通知 › 屏幕共享 › 允许通知 on), so the app does not rely on them.
+
+Protocol and security (`ScreenShareShared/`): the sharing phone speaks the relay's existing tunnel
+protocol (`RelayTunnel.swift`, same frames as the on-phone daemon), so any iphone-use relay works
+unchanged. Every viewer request is signed (HMAC over method, path, viewer id, time and a nonce; replays
+refused), and every body and video frame is sealed with AES-GCM using keys derived (HKDF) from the
+32-byte secret in the invite, which never passes through the relay. The relay sees sizes and timing
+only. App and extension share the record through the Keychain group, not an App Group, so a free
+Apple ID can still sign the app.
+
+Tests: `ScreenShareTests` (invite parsing, signing, sealing, stream framing, consent rules, slow-viewer
+drop). Device QA: build Debug, launch the sharer with `-shareHost YES` (the invite is written to
+Documents/share-invite.txt), and run `ScreenShareViewerUITests` with
+`TEST_RUNNER_SHARE_INVITE=<link>` (add `TEST_RUNNER_SHARE_STAY=1` to let the sharer end it). Debug
+`-shareView <link>` opens the viewer directly. Verified 2026-12-01 with an iPhone 13 (iOS 27.0)
+sharing and the iPhone 17 simulator viewing through the default relay: approval, live picture across
+apps, text and point guidance, viewer leave, sharer stop from the app and from the system sheet. A
+two-phone run with App Store builds is still to do (it needs a store release).
+
+The rest of this README covers controlling a phone through iphone-use, which still needs a computer
+for initial setup.
 
 ## Single-app integration (device acceptance in progress)
 

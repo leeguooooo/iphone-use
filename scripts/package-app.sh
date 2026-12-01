@@ -23,6 +23,7 @@ mkdir -p "$APP/apps/ios" "$APP/experiments/phone-self-host/Tunnel" "$APP/native"
 
 (cd "$ROOT/apps/ios" && xcodegen generate --quiet --spec project.remote.yml && xcodegen generate --quiet --spec project.yml)
 for item in IPhoneUseRemote AgentActivityWidget Shared LocalControlShared LocalControlTunnel \
+            ScreenShareBroadcast ScreenShareShared \
             IPhoneUseRemoteTests IPhoneUseRemoteUITests IPhoneUseRemote.xcodeproj PhoneUseRemoteOnly.xcodeproj \
             project.yml project.remote.yml; do
     /usr/bin/ditto "$ROOT/apps/ios/$item" "$APP/apps/ios/$item"
