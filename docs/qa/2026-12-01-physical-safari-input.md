@@ -34,6 +34,15 @@ python3 scripts/test-safari-input-physical.py \
 
 结果记录 Native bridge、daemon、MCP 和脚本的哈希。候选源代码基于 `c628ff33`，本次 Native bridge 哈希为 `2dd8fae22c171aad307ed4b8e03c3fef4a4aa13b880668c709b4fa72ce46c504`，已与远程实际编译输入核对。
 
+## 补充真机验收
+
+同一 Runner、daemon 和 MCP 候选构建还完成了两组检查：
+
+- Safari 网页弹窗 12 项全部通过：`alert` 关闭、`confirm` 接受／取消、`prompt` 接受／取消，以及按实际按钮名称选择。分别测试 `observe:false` 和省略 `observe` 的 MCP 默认行为。每次先核对合成弹窗文本，再仅发送一次操作；网页回调确认返回值，之后原生 `/alert` 返回 404。见 [弹窗结果](2026-12-01-physical-safari-alert-result.json) 和 `scripts/test-safari-alert-physical.py`。脚本需要明确的真机 UDID、候选 daemon／Runner 地址及本次 Runner 启动令牌文件；不会打印令牌。
+- HTML textarea 写入 314 个 Unicode 字符（326 个 UTF-16 单元），共 12 行、11 个换行和 12 个 emoji。经过一次安全续传，网页独立确认完整值一致。见 [多行结果](2026-12-01-physical-safari-multiline-result.json)。复跑时给输入脚本增加 `--multiline`。
+
+两组脚本结束均收到了 Home 和释放租约的确认。普通输入的首次结果对应提交 `10289c05` 中的脚本版本；后续脚本增加了多行模式，结果各自保存所运行版本的哈希。
+
 ## 证据范围
 
 这是 iPhone 13 的 Safari 普通单行网页输入实测。它尚不能证明原 BicCamera WKWebView 密码表单、WeType PiP、Duo 折叠屏或游戏菜单已验收，也不代表发布版已更新。#471 的其余真机场景、#475 和相关硬件问题仍保持开放。

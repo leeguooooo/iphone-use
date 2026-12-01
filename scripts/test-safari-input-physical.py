@@ -13,6 +13,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from mcp_probe_peer import Peer,payload
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--udid',required=True)
+parser.add_argument('--multiline',action='store_true',help='use a textarea and a 12-line Unicode payload')
 parser.add_argument('--daemon-url',required=True)
 parser.add_argument('--mcp',type=Path,required=True)
 parser.add_argument('--host-address',required=True)
@@ -23,6 +24,7 @@ parser.add_argument('--out',type=Path,required=True)
 args=parser.parse_args()
 root=args.out.resolve();root.mkdir(mode=0o700,parents=True,exist_ok=False)
 nonce=uuid.uuid4().hex;latest={};reports=[];passed=False;lease_acquired=False
+field_kind='TextView' if args.multiline else 'TextField'
 if not __debug__: raise SystemExit('physical proof requires assertions')
 for binary in [args.mcp,args.daemon,args.bridge_source]:assert binary.is_file()
 
@@ -31,6 +33,7 @@ class Page(BaseHTTPRequestHandler):
  def do_GET(self):
   if self.path!='/'+nonce:self.send_error(404);return
   raw=('''<!doctype html><meta name="viewport" content="width=device-width"><title>IPU physical test</title><h1>IPU physical test</h1><label for="input">IPU physical input</label><input id="input" aria-label="IPU physical input" autocomplete="off" autocorrect="off" style="font-size:20px;width:90%"><script>const field=document.getElementById('input');let seq=0;function report(){fetch('/'''+nonce+'''/receipt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({seq:++seq,value:field.value,focused:document.activeElement===field})})}field.addEventListener('input',report);field.addEventListener('focus',report);report();</script>''').encode()
+  if args.multiline:raw=raw.replace(b'<input id="input"',b'<textarea id="input"').replace(b'style="font-size:20px;width:90%">',b'style="font-size:20px;width:90%"></textarea>')
   self.send_response(200);self.send_header('Content-Type','text/html');self.end_headers();self.wfile.write(raw)
  def do_POST(self):
   if self.path!='/'+nonce+'/receipt':self.send_error(404);return
@@ -50,13 +53,13 @@ try:
  r,b,t=call('phone_hold',{'secs':600});assert not r.get('isError') and b.get('ok') is True,t[:1000]
  lease_acquired=True
  url='http://'+args.host_address+':'+str(server.server_port)+'/'+nonce
- r,b,t=call('phone_run_steps',{'steps':[{'kind':'open_url','url':url},{'kind':'wait_for','expect':{'present':[{'label':'IPU physical input','kind':'TextField'}]},'timeout_ms':15000}]});assert not r.get('isError'),t[:1000]
+ r,b,t=call('phone_run_steps',{'steps':[{'kind':'open_url','url':url},{'kind':'wait_for','expect':{'present':[{'label':'IPU physical input','kind':field_kind}]},'timeout_ms':15000}]});assert not r.get('isError'),t[:1000]
  r,b,t=call('phone_elements',{'query':'IPU physical input'}); assert not r.get('isError'),t[:1000]
- r,b,t=call('phone_run_steps',{'steps':[{'kind':'tap_locator','locator':{'label':'IPU physical input','kind':'TextField'}}]});assert not r.get('isError'),t[:1200]
+ r,b,t=call('phone_run_steps',{'steps':[{'kind':'tap_locator','locator':{'label':'IPU physical input','kind':field_kind}}]});assert not r.get('isError'),t[:1200]
  until=time.monotonic()+8
  while not latest.get('focused'):
   assert time.monotonic()<until,'page focus not confirmed; no typing';time.sleep(.1)
- text='字'*500; offset=0; seen=set();continuations=0
+ text=('\n'.join('第'+str(i)+'行：'+('字'*20)+'😀' for i in range(1,13)) if args.multiline else '字'*500); offset=0; seen=set();continuations=0
  r,b,t=call('phone_type',{'text':text,'budget_ms':6000,'observe':False})
  while b.get('ok') is not True:
   assert b.get('error')=='text_partially_typed',str(b)[:1200]
@@ -71,7 +74,7 @@ try:
  until=time.monotonic()+8
  while latest.get('value')!=text:
   assert time.monotonic()<until,'independent final page value mismatched';time.sleep(.1)
- result={'passed':True,'base_revision':args.base_revision,'native_bridge_sha256':hashlib.sha256(args.bridge_source.read_bytes()).hexdigest(),'daemon_sha256':hashlib.sha256(args.daemon.read_bytes()).hexdigest(),'mcp_sha256':hashlib.sha256(args.mcp.read_bytes()).hexdigest(),'script_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),'device':s.get('device'),'device_id_sha256':hashlib.sha256(args.udid.encode()).hexdigest(),'scope':'physical Safari HTML text input via source-built MCP, daemon and native Runner; independent page input events','scalars':len(text),'value_sha256':hashlib.sha256(latest['value'].encode()).hexdigest(),'continuations':continuations,'calls':reports}
+ result={'passed':True,'base_revision':args.base_revision,'native_bridge_sha256':hashlib.sha256(args.bridge_source.read_bytes()).hexdigest(),'daemon_sha256':hashlib.sha256(args.daemon.read_bytes()).hexdigest(),'mcp_sha256':hashlib.sha256(args.mcp.read_bytes()).hexdigest(),'script_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),'device':s.get('device'),'device_id_sha256':hashlib.sha256(args.udid.encode()).hexdigest(),'scope':'physical Safari HTML text input via source-built MCP, daemon and native Runner; independent page input events','scalars':len(text),'utf16_units':len(text.encode('utf-16-le'))//2,'newlines':text.count('\n'),'field_kind':field_kind,'value_sha256':hashlib.sha256(latest['value'].encode()).hexdigest(),'continuations':continuations,'calls':reports}
  passed=True
  (root/'physical-input-result.json').write_text(json.dumps(result,indent=2));print('PHYSICAL INPUT PASSED',flush=True)
 finally:
