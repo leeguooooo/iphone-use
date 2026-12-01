@@ -183,11 +183,14 @@ jobs:
           cargo test -p server --locked --no-fail-fast
 
       - name: Owned signed Runner product transaction (no device)
+        # The test refuses anything but an ephemeral GitHub-hosted runner: it
+        # creates and deletes keychains, which a persistent machine must not get.
+        if: runner.environment == 'github-hosted'
         timeout-minutes: 8
         run: python3 -I scripts/test-runner-files-signing.py
 
       - name: Preserve owned signing transaction receipt
-        if: always()
+        if: always() && runner.environment == 'github-hosted'
         # Receipts only; a storage-quota refusal must not fail the checks.
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
