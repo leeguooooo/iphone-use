@@ -87,6 +87,52 @@ static BOOL IPURPointHitTestAvailable(id client)
   } @catch (__unused NSException *exception) { return NO; }
 }
 
+// A WebKit hit can belong to a hosted process absent from activeApplications.
+// Credit it to an app only when its exact AX identity occurs in that app's
+// bounded snapshot, and no other candidate snapshot contains the same element.
+static id IPURKVC(id snapshot, NSString *key);
+static NSDictionary *IPURHostedHitOwners(NSDictionary *candidates, NSArray *hits,
+                                        id (^snapshotForRoot)(id))
+{
+  if (candidates.count > 4) return nil;
+  NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1.5;
+  NSMutableDictionary *membersByPID = [NSMutableDictionary dictionary];
+  for (NSNumber *candidatePID in candidates) {
+    if (NSProcessInfo.processInfo.systemUptime >= deadline) return nil;
+    id snapshot = snapshotForRoot(candidates[candidatePID]);
+    if (snapshot == nil || [IPURBridge pidForAXElement:IPURKVC(snapshot, @"accessibilityElement")] != candidatePID.intValue) return nil;
+    NSMutableArray *pending = [NSMutableArray arrayWithObject:@[snapshot, @0]];
+    NSMutableSet *members = [NSMutableSet set];
+    NSUInteger count = 0;
+    while (pending.count > 0) {
+      if (count++ >= 512 || NSProcessInfo.processInfo.systemUptime >= deadline) return nil;
+      NSArray *entry = pending.lastObject; [pending removeLastObject];
+      id node = entry[0]; NSUInteger depth = [entry[1] unsignedIntegerValue];
+      // A depth/node/child cap cannot establish the absence of an ambiguous host.
+      if (depth >= 40) return nil;
+      id ax = IPURKVC(node, @"accessibilityElement");
+      if (ax != nil) [members addObject:ax];
+      id children = IPURKVC(node, @"children");
+      if (![children isKindOfClass:NSArray.class] || [children count] >= 512) return nil;
+      for (id child in children) [pending addObject:@[child, @(depth + 1)]];
+    }
+    membersByPID[candidatePID] = members;
+  }
+  NSMutableDictionary *owners = [NSMutableDictionary dictionary];
+  for (id hit in hits) {
+    if (hit == NSNull.null) continue;
+    NSNumber *owner = nil; BOOL ambiguous = NO;
+    for (NSNumber *candidatePID in membersByPID) {
+      if ([membersByPID[candidatePID] containsObject:hit]) {
+        if (owner != nil) { ambiguous = YES; break; }
+        owner = candidatePID;
+      }
+    }
+    if (owner != nil && !ambiguous) owners[hit] = owner;
+  }
+  return owners;
+}
+
 @implementation IPURBridge
 
 // MARK: - AX timeout configuration
@@ -351,6 +397,7 @@ static BOOL IPURUseRequestCache(void)
   NSMutableDictionary<NSNumber *, NSNumber *> *votes = [NSMutableDictionary dictionary];
   id chosen = nil;
   int chosenPID = 0;
+  NSMutableArray *hits = [NSMutableArray array];
   for (NSUInteger index = 0; index < 9; index++) {
     CGPoint point = CGPointMake(center.x * factors[index][0], center.y * factors[index][1]);
     id hit = nil;
@@ -359,6 +406,7 @@ static BOOL IPURUseRequestCache(void)
       hit = ((IPURMsgSendHitTestSnapshot)objc_msgSend)(axClient, hitTest, nil, point, &error);
     } @catch (__unused NSException *exception) { hit = nil; }
     int hitPID = error == nil ? [self pidForAXElement:hit] : 0;
+    [hits addObject:hitPID > 0 ? hit : NSNull.null];
     if (hitPID > 0) votes[@(hitPID)] = @(votes[@(hitPID)].unsignedIntegerValue + 1);
     // Three distributed points agree: the ordinary one-app case needs no
     // remaining probes. Cache only for this command, until invalidation.
@@ -372,6 +420,28 @@ static BOOL IPURUseRequestCache(void)
     for (NSNumber *candidatePID in candidates) {
       if (votes[candidatePID].unsignedIntegerValue >= 5) {
         chosen = candidates[candidatePID]; chosenPID = candidatePID.intValue; break;
+      }
+    }
+  }
+  if (chosen == nil && hits.count == 9) {
+    BOOL hasHostedHit = NO;
+    for (id hit in hits) if (hit != NSNull.null && candidates[@([self pidForAXElement:hit])] == nil) hasHostedHit = YES;
+    if (hasHostedHit) {
+      NSDictionary *owners = IPURHostedHitOwners(candidates, hits, ^id(id root) {
+        return [self requestSnapshotForElement:root maxDepth:40 maxNodes:512 error:NULL];
+      });
+      // Recount each probe once. Unknown/ambiguous hits never become a vote.
+      NSMutableDictionary *hostedVotes = [NSMutableDictionary dictionary];
+      for (id hit in hits) {
+        if (hit == NSNull.null) continue;
+        NSNumber *owner = @([self pidForAXElement:hit]);
+        if (candidates[owner] == nil) owner = owners[hit];
+        if (owner != nil) hostedVotes[owner] = @([hostedVotes[owner] unsignedIntegerValue] + 1);
+      }
+      for (NSNumber *candidatePID in candidates) {
+        if ([hostedVotes[candidatePID] unsignedIntegerValue] >= 5) {
+          chosen = candidates[candidatePID]; chosenPID = candidatePID.intValue; break;
+        }
       }
     }
   }

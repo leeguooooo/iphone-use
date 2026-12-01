@@ -1,0 +1,116 @@
+{
+  "passed": true,
+  "base_revision": "c628ff33427267666518995d61637ad3ae32bad8",
+  "native_bridge_sha256": "2dd8fae22c171aad307ed4b8e03c3fef4a4aa13b880668c709b4fa72ce46c504",
+  "daemon_sha256": "bf34a8b04d258c6ffc1c17016ff1fe86797e75e0e29374413b3007c46f902a62",
+  "mcp_sha256": "909b561a068308a6b56eb1feb85700f826e6a70d5cd8880bec1762b247e2c178",
+  "script_sha256": "eaa7b13f5ecd1a2e6be76392201a7dfd392ffa2817d604c56f6234511381e333",
+  "device": {
+    "ios": "27.0",
+    "model": "iPhone 13",
+    "product_type": "iPhone14,5"
+  },
+  "device_id_sha256": "2c3ea8100603f91b8571d80e9147f62968b1b9212ee5ffe202883a906a978a95",
+  "scope": "physical Safari HTML text input via source-built MCP, daemon and native Runner; independent page input events",
+  "scalars": 500,
+  "value_sha256": "c43a1b625b24cab8ef3f948d824e24c9268e260a03dde211618e22fa190b4f40",
+  "continuations": 2,
+  "calls": [
+    {
+      "tool": "phone_status",
+      "is_error": false,
+      "elapsed_ms": 19,
+      "ok": true,
+      "error": null,
+      "confirmed": null,
+      "uncertain": null,
+      "remaining": 0
+    },
+    {
+      "tool": "phone_hold",
+      "is_error": false,
+      "elapsed_ms": 3,
+      "ok": true,
+      "error": null,
+      "confirmed": null,
+      "uncertain": null,
+      "remaining": 0
+    },
+    {
+      "tool": "phone_run_steps",
+      "is_error": false,
+      "elapsed_ms": 2574,
+      "ok": true,
+      "error": null,
+      "confirmed": null,
+      "uncertain": null,
+      "remaining": 0
+    },
+    {
+      "tool": "phone_elements",
+      "is_error": false,
+      "elapsed_ms": 339,
+      "ok": null,
+      "error": null,
+      "confirmed": null,
+      "uncertain": null,
+      "remaining": 0
+    },
+    {
+      "tool": "phone_run_steps",
+      "is_error": false,
+      "elapsed_ms": 2084,
+      "ok": true,
+      "error": null,
+      "confirmed": null,
+      "uncertain": null,
+      "remaining": 0
+    },
+    {
+      "tool": "phone_type",
+      "is_error": true,
+      "elapsed_ms": 6258,
+      "ok": false,
+      "error": "text_partially_typed",
+      "confirmed": 200,
+      "uncertain": 0,
+      "remaining": 300
+    },
+    {
+      "tool": "phone_type",
+      "is_error": true,
+      "elapsed_ms": 5951,
+      "ok": false,
+      "error": "text_partially_typed",
+      "confirmed": 200,
+      "uncertain": 0,
+      "remaining": 100
+    },
+    {
+      "tool": "phone_type",
+      "is_error": false,
+      "elapsed_ms": 4383,
+      "ok": true,
+      "error": null,
+      "confirmed": null,
+      "uncertain": null,
+      "remaining": 0
+    }
+  ],
+  "native_checks": {
+    "foreground": 115,
+    "source_guards": 30,
+    "input_binding": 96,
+    "unsigned_ios_build": "passed on robot, Xcode 27.2"
+  },
+  "ax_timeout": {
+    "requested": 5,
+    "client_after": 5,
+    "client_matches": true,
+    "remote_acknowledged": true
+  },
+  "cleanup": {
+    "home_acknowledged": true,
+    "owner_release_acknowledged": true
+  }
+}
