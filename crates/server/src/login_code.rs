@@ -33,7 +33,7 @@ fn usable(row: &ElementRow) -> bool {
         && row.rect[2] > 0.0
         && row.rect[3] > 0.0
 }
-fn words<'a>(value: &'a str) -> impl Iterator<Item = &'a str> {
+fn words(value: &str) -> impl Iterator<Item = &str> {
     value
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
