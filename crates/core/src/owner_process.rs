@@ -121,7 +121,7 @@ fn read_domain() -> Option<String> {
     let mut len = bytes.len();
     let result = unsafe {
         libc::sysctlbyname(
-            b"kern.bootsessionuuid\0".as_ptr().cast(),
+            c"kern.bootsessionuuid".as_ptr(),
             bytes.as_mut_ptr().cast(),
             &mut len,
             std::ptr::null_mut(),
