@@ -23,8 +23,8 @@ final class ShareHostModel: ObservableObject {
         case idle
         /// Invite shown; nobody asked yet (or the last asker was refused).
         case waiting
-        /// Someone asked; the person decides. (name, viewer id)
-        case asking(String, String)
+        /// Someone asked; the person decides. (name, viewer id, check code)
+        case asking(String, String, String)
         /// Approved; the person still has to start the system broadcast.
         case approved(String)
         case live(String)
@@ -45,9 +45,23 @@ final class ShareHostModel: ObservableObject {
             Task { @MainActor in ShareHostModel.shared.reload() }
         }
         foreground = NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
-            .sink { _ in Task { @MainActor in ShareHostModel.shared.reload() } }
-        // A share the extension is still running (the app was relaunched).
-        if let saved = ShareStore.load(), saved.phase == .live { record = saved }
+            .sink { _ in Task { @MainActor in ShareHostModel.shared.reconcile() } }
+        // Only a share the extension is still running survives a relaunch: an
+        // invite or approval from before had its tunnel die with the app.
+        if let saved = ShareStore.load() {
+            if saved.phase == .live { record = saved; reconcile() } else { ShareStore.clear() }
+        }
+    }
+
+    /// A record still marked live while nothing captures the screen: the
+    /// extension was killed (reinstall, crash) without saying so.
+    func reconcile() {
+        if var saved = ShareStore.load(), saved.phase == .live, !UIScreen.main.isCaptured {
+            saved.phase = .ended
+            saved.endedReason = String(localized: "共享已结束。")
+            ShareStore.save(saved)
+        }
+        reload()
     }
 
     var phase: Phase {
@@ -58,7 +72,7 @@ final class ShareHostModel: ObservableObject {
         case .waiting:
             if record.expired() { return .ended(String(localized: "邀请已过期，没有人加入。")) }
             guard let viewer = record.viewer else { return .waiting }
-            return viewer.approved ? .approved(viewer.name) : .asking(viewer.name, viewer.id)
+            return viewer.approved ? .approved(viewer.name) : .asking(viewer.name, viewer.id, record.keys.matchCode(viewer: viewer.id))
         }
     }
 
@@ -222,6 +236,8 @@ final class ShareViewerModel: ObservableObject {
     /// the viewer the sharer approved instead of a stranger.
     private let viewerID: String
     private let name: String
+    /// Shown while waiting; the sharer sees the same four digits.
+    var matchCode: String { keys.matchCode(viewer: viewerID) }
     private var loop: Task<Void, Never>?
     private var reader: ShareVideoReader?
     private var everLive = false

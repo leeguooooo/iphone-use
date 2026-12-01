@@ -196,6 +196,21 @@ final class ScreenShareTests: XCTestCase {
         XCTAssertEqual(ask(h, record, "POST", "/share/join", viewer: "viewer-c", body: ["name": "C"]).0, 409)
     }
 
+    func testApprovalGoesStaleAndMatchCodesAgree() {
+        var record = ShareRecord.new(relay: relay, sharerName: "A")
+        record.viewer = .init(id: "v", name: "B", approved: false, requestedAt: Date())
+        XCTAssertFalse(record.approvalFresh())
+        let h = ShareHost(record: record, role: .app, persist: false, events: .init())
+        XCTAssertTrue(h.approve(viewer: "v"))
+        XCTAssertTrue(h.current.approvalFresh())
+        XCTAssertFalse(h.current.approvalFresh(now: Date().addingTimeInterval(ShareConstants.approvalLifetime + 1)))
+        // The viewer's code and the sharer's code come from the same keys.
+        let viewerSide = ShareKeys(secret: ShareInvite.parse(record.invite.link.absoluteString)!.secret)
+        XCTAssertEqual(viewerSide.matchCode(viewer: "v"), record.keys.matchCode(viewer: "v"))
+        XCTAssertEqual(record.keys.matchCode(viewer: "v").count, 4)
+        XCTAssertNotEqual(record.keys.matchCode(viewer: "v"), ShareKeys(secret: shareRandomBytes(32)).matchCode(viewer: "v"))
+    }
+
     func testGuidanceIsKeptInTheRecordNewestLast() {
         var record = ShareRecord.new(relay: relay, sharerName: "A")
         record.addHint(ShareHint(text: "点设置"))

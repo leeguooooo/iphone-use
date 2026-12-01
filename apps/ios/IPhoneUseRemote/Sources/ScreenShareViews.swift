@@ -98,9 +98,11 @@ struct ShareHostView: View {
             case .waiting:
                 inviteSection
                 Section { stopButton(String(localized: "取消邀请")) }
-            case .asking(let viewer, let id):
+            case .asking(let viewer, let id, let code):
                 Section {
                     Text("「\(viewer)」想查看你的屏幕").font(.headline)
+                    Text("核对码 \(code)：和对方手机上显示的一样才同意。")
+                        .font(.subheadline.monospacedDigit())
                     Text("同意后，对方能看到你接下来打开的所有内容，直到你结束共享。不认识就拒绝。")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("同意") { host.approve(viewer: id) }.buttonStyle(ProminentButtonStyle())
@@ -280,6 +282,7 @@ struct ShareViewerView: View {
             case .waitingApproval:
                 ProgressView()
                 Text("已发出请求，等「\(model.invite.sharerName)」在手机上同意。")
+                Text("核对码 \(model.matchCode)").font(.title2.monospacedDigit().weight(.semibold))
             case .waitingBroadcast:
                 ProgressView()
                 Text("对方已同意，等对方在系统弹窗里开始共享。")

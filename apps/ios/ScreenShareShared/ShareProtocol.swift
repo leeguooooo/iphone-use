@@ -27,6 +27,9 @@ enum ShareConstants {
     static let inviteLifetime: TimeInterval = 15 * 60
     /// Signed requests older (or newer) than this are refused.
     static let clockSkew: TimeInterval = 120
+    /// An approval must be followed by the broadcast within this time; a
+    /// broadcast started later (from Control Center, say) streams to nobody.
+    static let approvalLifetime: TimeInterval = 10 * 60
 
     /// The containing app's bundle id, also when running in the extension
     /// (`<app>.broadcast`).
@@ -114,6 +117,16 @@ struct ShareKeys: Sendable {
         let message = "v1\n\(method.uppercased())\n\(path)\n\(viewer)\n\(time)\n\(nonce)"
         let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: auth)
         return Data(mac).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Four digits both phones show for one viewer, so the person approving
+    /// can check the request is the phone in front of them (iOS hides real
+    /// device names from apps).
+    func matchCode(viewer: String) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("match\n\(viewer)".utf8), using: auth)
+        let bytes = Array(mac)
+        let value = (UInt32(bytes[0]) << 16 | UInt32(bytes[1]) << 8 | UInt32(bytes[2])) % 10_000
+        return String(format: "%04u", value)
     }
 
     /// Headers that sign one viewer request.
@@ -248,6 +261,7 @@ struct ShareRecord: Codable, Equatable, Sendable {
         var name: String
         var approved: Bool
         var requestedAt: Date
+        var approvedAt: Date? = nil
     }
 
     var id: String
@@ -284,6 +298,12 @@ struct ShareRecord: Codable, Equatable, Sendable {
         hints = Array(((hints ?? []) + [line]).suffix(20))
     }
     var keys: ShareKeys { ShareKeys(secret: secret) }
+
+    /// The approved viewer may still be streamed to (see approvalLifetime).
+    func approvalFresh(now: Date = Date()) -> Bool {
+        guard let viewer, viewer.approved, let at = viewer.approvedAt else { return false }
+        return now.timeIntervalSince(at) <= ShareConstants.approvalLifetime
+    }
 
     func expired(now: Date = Date()) -> Bool {
         phase == .waiting && viewer?.approved != true && now.timeIntervalSince(createdAt) > ShareConstants.inviteLifetime

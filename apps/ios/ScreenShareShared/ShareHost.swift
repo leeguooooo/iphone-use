@@ -102,6 +102,7 @@ final class ShareHost: @unchecked Sendable {
         update {
             guard $0.viewer?.id == id, $0.phase == .waiting else { return }
             $0.viewer?.approved = true
+            $0.viewer?.approvedAt = Date()
             ok = true
         }
         return ok

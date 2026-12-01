@@ -19,7 +19,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
     private var tornDown = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
-        guard var record = ShareStore.load(), record.phase != .ended, record.viewer?.approved == true else {
+        guard var record = ShareStore.load(), record.phase == .waiting, record.approvalFresh() else {
             finish(L("先在 Phone Use Remote 里同意对方查看，再开始共享。",
                      "Approve the viewer in Phone Use Remote first, then start sharing."))
             return

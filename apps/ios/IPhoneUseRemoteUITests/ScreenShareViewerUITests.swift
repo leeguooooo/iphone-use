@@ -6,8 +6,9 @@ import XCTest
 /// Skipped otherwise. Sends a text hint and a point, then ends the session.
 final class ScreenShareViewerUITests: XCTestCase {
     func testWatchSendGuidanceAndLeave() throws {
-        let invite = try XCTUnwrap(ProcessInfo.processInfo.environment["SHARE_INVITE"].flatMap { $0.isEmpty ? nil : $0 },
-                                   "set TEST_RUNNER_SHARE_INVITE to a live invite link")
+        guard let invite = ProcessInfo.processInfo.environment["SHARE_INVITE"], !invite.isEmpty else {
+            throw XCTSkip("set TEST_RUNNER_SHARE_INVITE to a live invite link")
+        }
         continueAfterFailure = false
         // A leftover "Open in …?" prompt from an earlier openurl.
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
