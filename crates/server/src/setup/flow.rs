@@ -5421,7 +5421,7 @@ impl Setup {
                 legacy.ios
             ),
             Some(legacy) => format!(
-                "device runner ready (iOS {}, started over USB because this Mac cannot reach the iPhone's lockdown over Wi-Fi): keep the cable in — the runner stops when it is pulled",
+                "device runner ready (iOS {}, started over USB): keep the cable in — the runner stops when it is pulled",
                 legacy.ios
             ),
             None => "device runner and launchd supervisor verified".to_string(),
