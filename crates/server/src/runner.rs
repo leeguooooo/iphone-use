@@ -3831,6 +3831,7 @@ fn flatten_tree_with(
 /// ancestor opened (see [`ElementRow::overlay`]); it is inherited through the
 /// real tree, not inferred from the flattened rows, because the unlabeled
 /// containers that would separate an overlay from the app are not emitted.
+#[allow(clippy::too_many_arguments)] // recursive walker: the arguments are its traversal state
 fn flatten_node(
     node: &serde_json::Value,
     depth: u32,
