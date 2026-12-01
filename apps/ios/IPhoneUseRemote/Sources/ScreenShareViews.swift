@@ -381,32 +381,53 @@ final class ShareVideoContainer: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    /// EXIF orientation → rotation that shows the picture upright.
-    private var angle: CGFloat {
+    // The accessible target follows the picture when rotation moves the black bars.
+    override var accessibilityFrame: CGRect {
+        get {
+            guard display.hasPicture, window != nil else { return super.accessibilityFrame }
+            layoutIfNeeded()
+            return UIAccessibility.convertToScreenCoordinates(display.videoRect, in: display)
+        }
+        set { super.accessibilityFrame = newValue }
+    }
+
+    /// EXIF maps the encoded pixel axes into upright screen space (UIKit y points down).
+    private var uprightTransform: CGAffineTransform {
         switch CGImagePropertyOrientation(rawValue: orientation) {
-        case .down, .downMirrored: return .pi
-        case .right, .rightMirrored: return .pi / 2
-        case .left, .leftMirrored: return -.pi / 2
-        default: return 0
+        case .upMirrored: return CGAffineTransform(scaleX: -1, y: 1)
+        case .down: return CGAffineTransform(scaleX: -1, y: -1)
+        case .downMirrored: return CGAffineTransform(scaleX: 1, y: -1)
+        case .leftMirrored: return CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0)
+        case .right: return CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 0, ty: 0)
+        case .rightMirrored: return CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: 0, ty: 0)
+        case .left: return CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: 0)
+        default: return .identity
         }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let sideways = abs(abs(angle) - .pi / 2) < 0.01
-        display.transform = .identity
+        let transform = uprightTransform
+        let sideways = transform.a == 0
         display.bounds = CGRect(origin: .zero, size: sideways ? CGSize(width: bounds.height, height: bounds.width) : bounds.size)
         display.center = CGPoint(x: bounds.midX, y: bounds.midY)
-        display.transform = CGAffineTransform(rotationAngle: angle)
+        display.transform = transform
     }
 
     @objc private func tapped(_ gesture: UITapGestureRecognizer) {
         guard display.hasPicture else { return }
-        let point = gesture.location(in: display) // in the picture's own (unrotated) space
-        let rect = display.videoRect
-        guard rect.contains(point), rect.width > 0, rect.height > 0 else { return }
-        mark(gesture.location(in: self))
-        onPoint?(Double((point.x - rect.minX) / rect.width), Double((point.y - rect.minY) / rect.height))
+        layoutIfNeeded()
+        let point = gesture.location(in: self)
+        guard let hint = guidancePoint(at: point, encodedRect: display.videoRect) else { return }
+        mark(point)
+        onPoint?(Double(hint.x), Double(hint.y))
+    }
+
+    func guidancePoint(at point: CGPoint, encodedRect: CGRect) -> CGPoint? {
+        let uprightRect = display.convert(encodedRect, to: self)
+        guard !uprightRect.isEmpty, uprightRect.contains(point) else { return nil }
+        return CGPoint(x: (point.x - uprightRect.minX) / uprightRect.width,
+                       y: (point.y - uprightRect.minY) / uprightRect.height)
     }
 
     private func mark(_ point: CGPoint) {

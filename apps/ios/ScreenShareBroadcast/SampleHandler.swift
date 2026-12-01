@@ -68,7 +68,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
         guard type == .video else { return }
         let orientation = (CMGetAttachment(sampleBuffer, key: RPVideoSampleOrientationKey as CFString,
                                            attachmentModeOut: nil) as? NSNumber)?.uint32Value ?? 0
-        lock.withLock { encoder }?.submit(sampleBuffer, orientation: orientation)
+        lock.withLock { encoder }?.submit(sampleBuffer, replayKitOrientation: orientation)
     }
 
     override func broadcastPaused() {}

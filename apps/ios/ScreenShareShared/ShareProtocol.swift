@@ -239,8 +239,7 @@ struct ShareVideoParser {
 /// What the viewer may send the sharer as guidance.
 struct ShareHint: Codable, Equatable, Sendable {
     var text: String?
-    /// A point on the shared picture, 0…1 in the picture's own (sensor)
-    /// orientation, which is also how the sharer keeps its last frame.
+    /// Position on the upright shared screen, from 0 to 1 measured from its top-left corner.
     var x: Double?
     var y: Double?
 

@@ -15,7 +15,7 @@ final class ScreenShareViewerUITests: XCTestCase {
         if springboard.buttons["取消"].waitForExistence(timeout: 1) { springboard.buttons["取消"].tap() }
 
         let app = XCUIApplication()
-        app.launchArguments += ["-shareView", invite]
+        app.launchArguments += ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-shareView", invite]
         app.launch()
 
         let live = app.staticTexts["只读 · 点画面可以给对方指位置"]
@@ -23,19 +23,27 @@ final class ScreenShareViewerUITests: XCTestCase {
 
         let field = app.textFields["share-hint"]
         field.tap()
-        field.typeText("点右上角的搜索")
+        field.typeText("Look at the upper-right corner.")
         app.buttons["share-send"].tap()
-        let answer = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH '已发给对方'")).firstMatch
+        let answer = app.staticTexts["文字已发到对方的共享页"]
         XCTAssertTrue(answer.waitForExistence(timeout: 20))
         print("SHARE-HINT-ANSWER: \(answer.label)")
 
         let picture = app.otherElements["对方的屏幕。点一下给对方指位置。"]
         XCTAssertTrue(picture.waitForExistence(timeout: 5))
-        sleep(1) // the keyboard closes after sending
-        picture.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.3)).tap()
-        let pointed = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH '已发给对方'")).firstMatch
+        let keyboardHidden = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+                                                       object: app.keyboards.firstMatch)
+        XCTAssertEqual(XCTWaiter.wait(for: [keyboardHidden], timeout: 5), .completed)
+        if ProcessInfo.processInfo.environment["SHARE_LANDSCAPE"] == "1" {
+            let landscape = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                picture.frame.width > picture.frame.height
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [landscape], timeout: 90), .completed,
+                           "the shared picture never turned landscape")
+        }
+        picture.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.25)).tap()
+        let pointed = app.staticTexts["位置已发到对方的共享页"]
         XCTAssertTrue(pointed.waitForExistence(timeout: 20))
-        sleep(3)
 
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "live"

@@ -261,7 +261,7 @@ final class ShareViewerModel: ObservableObject {
     var isOver: Bool { if case .finished = phase { return true } else { return false } }
 
     func start() {
-        guard loop == nil else { return }
+        guard loop == nil, !isOver else { return }
         loop = Task { [weak self] in await self?.run() }
     }
 
@@ -276,26 +276,31 @@ final class ShareViewerModel: ObservableObject {
     func sendText(_ text: String) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        return await sendHint(["text": String(trimmed.prefix(500))])
+        return await sendHint(["text": String(trimmed.prefix(500))],
+                              confirmation: String(localized: "文字已发到对方的共享页"))
     }
 
-    /// (x, y) in the picture's own coordinates, 0…1.
+    /// Normalized from the top-left of the upright picture.
     func sendPoint(x: Double, y: Double) async -> Bool {
-        await sendHint(["x": min(1, max(0, x)), "y": min(1, max(0, y))])
+        await sendHint(["x": min(1, max(0, x)), "y": min(1, max(0, y))],
+                       confirmation: String(localized: "位置已发到对方的共享页"))
     }
 
-    private func sendHint(_ body: [String: Any]) async -> Bool {
+    private func sendHint(_ body: [String: Any], confirmation: String) async -> Bool {
+        guard !isOver else { return false }
         sending = true
         defer { sending = false }
         do {
             let (status, _) = try await call("POST", "/share/hint", body: body)
+            guard !isOver else { return false }
             if status != 200 {
                 notice = String(localized: "没发出去，对方可能已结束共享")
             } else {
-                notice = String(localized: "已发给对方，显示在对方 Phone Use Remote 的共享页上")
+                notice = confirmation
             }
             return status == 200
         } catch {
+            guard !isOver else { return false }
             notice = String(localized: "没发出去：网络不通")
             return false
         }
@@ -337,7 +342,8 @@ final class ShareViewerModel: ObservableObject {
     }
 
     /// Returns true when the session is over.
-    private func apply(_ state: [String: Any], status: Int) -> Bool {
+    func apply(_ state: [String: Any], status: Int) -> Bool {
+        guard !isOver else { return true } // A reply may already be queued when the viewer leaves.
         switch state["state"] as? String ?? "" {
         case "pending": phase = .waitingApproval
         case "approved": phase = everLive ? .reconnecting : .waitingBroadcast
@@ -373,7 +379,8 @@ final class ShareViewerModel: ObservableObject {
         reader.start()
     }
 
-    private func received(_ message: ShareVideoMessage) {
+    func received(_ message: ShareVideoMessage) {
+        guard !isOver else { return } // Stopping the reader cannot recall frames queued on the main actor.
         if message.isEnd {
             finish(String(localized: "对方已结束共享。"))
             return
@@ -406,12 +413,16 @@ final class ShareViewerModel: ObservableObject {
         reader?.stop()
         reader = nil
         display?.clearPicture()
+        lastFrame = nil
+        orientation = 0
+        notice = nil
     }
 
     enum ShareCallError: Error { case offline, badResponse }
 
     /// One signed, sealed request; returns the status and the opened body.
     private func call(_ method: String, _ path: String, body: [String: Any]? = nil) async throws -> (Int, [String: Any]) {
+        guard !isOver || path == "/share/leave" else { throw CancellationError() }
         var request = URLRequest(url: invite.base.appendingPathComponent(String(path.dropFirst())))
         request.httpMethod = method
         request.timeoutInterval = 20

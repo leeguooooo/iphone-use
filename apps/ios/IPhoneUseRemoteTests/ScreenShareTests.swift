@@ -1,4 +1,6 @@
+import AVFoundation
 import CryptoKit
+import ImageIO
 import XCTest
 @testable import IPhoneUseRemote
 
@@ -81,6 +83,74 @@ final class ScreenShareTests: XCTestCase {
         var wrong = ShareVideoParser(key: ShareKeys(secret: shareRandomBytes(32)).video)
         XCTAssertTrue(wrong.push(stream).isEmpty)
         XCTAssertEqual(wrong.rejected, 3)
+    }
+
+    @MainActor
+    func testUprightPictureAndTapGuidanceAcrossRotations() throws {
+        // A marker sits 20% across and 30% down the encoded frame.
+        let cases: [(CGImagePropertyOrientation?, CGPoint)] = [
+            (nil, CGPoint(x: 0.2, y: 0.3)), // frame without a ReplayKit orientation
+            (.up, CGPoint(x: 0.2, y: 0.3)),
+            (.upMirrored, CGPoint(x: 0.8, y: 0.3)),
+            (.down, CGPoint(x: 0.8, y: 0.7)),
+            (.downMirrored, CGPoint(x: 0.2, y: 0.7)),
+            (.leftMirrored, CGPoint(x: 0.3, y: 0.2)),
+            (.right, CGPoint(x: 0.7, y: 0.2)),
+            (.rightMirrored, CGPoint(x: 0.7, y: 0.8)),
+            (.left, CGPoint(x: 0.3, y: 0.8)),
+        ]
+        let encodedSize = CGSize(width: 100, height: 200)
+        let view = ShareVideoContainer(frame: .zero)
+        for viewport in [CGSize(width: 320, height: 600), CGSize(width: 600, height: 320)] {
+            view.bounds = CGRect(origin: .zero, size: viewport)
+            for (orientation, expected) in cases {
+                view.orientation = orientation?.rawValue ?? 0
+                view.layoutIfNeeded()
+                let encodedRect = AVMakeRect(aspectRatio: encodedSize, insideRect: view.display.bounds)
+                let marker = CGPoint(x: encodedRect.minX + encodedRect.width * 0.2,
+                                     y: encodedRect.minY + encodedRect.height * 0.3)
+                let visibleMarker = view.display.convert(marker, to: view)
+                let sideways = [CGImagePropertyOrientation.leftMirrored, .right, .rightMirrored, .left].contains(orientation ?? .up)
+                let uprightSize = sideways ? CGSize(width: encodedSize.height, height: encodedSize.width) : encodedSize
+                let uprightRect = AVMakeRect(aspectRatio: uprightSize, insideRect: view.bounds)
+                let tapped = CGPoint(x: uprightRect.minX + uprightRect.width * expected.x,
+                                     y: uprightRect.minY + uprightRect.height * expected.y)
+                let context = "EXIF \(view.orientation), viewport \(viewport)"
+                XCTAssertEqual(visibleMarker.x, tapped.x, accuracy: 0.001, context)
+                XCTAssertEqual(visibleMarker.y, tapped.y, accuracy: 0.001, context)
+                let hint = try XCTUnwrap(view.guidancePoint(at: tapped, encodedRect: encodedRect), context)
+                XCTAssertEqual(hint.x, expected.x, accuracy: 0.001, context)
+                XCTAssertEqual(hint.y, expected.y, accuracy: 0.001, context)
+                let bar = uprightRect.minX > 0 ? CGPoint(x: 0, y: uprightRect.midY) : CGPoint(x: uprightRect.midX, y: 0)
+                XCTAssertNil(view.guidancePoint(at: bar, encodedRect: encodedRect), context)
+                XCTAssertNil(view.guidancePoint(at: tapped, encodedRect: .zero), context)
+            }
+        }
+    }
+
+    @MainActor
+    func testFinishedViewerIgnoresQueuedFramesAndStateReplies() async {
+        let record = ShareRecord.new(relay: relay, sharerName: "A")
+        let viewer = ShareViewerModel(invite: record.invite, name: "B")
+        let frame = ShareVideoMessage(flags: ShareVideoMessage.flags(keyframe: true, orientation: 6),
+                                     ptsMicros: 42, annexB: Data())
+        viewer.received(frame)
+        XCTAssertEqual(viewer.phase, .live)
+        XCTAssertNotNil(viewer.lastFrame)
+
+        viewer.received(ShareVideoMessage(flags: ShareVideoMessage.ended, ptsMicros: 0, annexB: Data()))
+        XCTAssertTrue(viewer.isOver)
+        let finished = viewer.phase
+        // Both callbacks can have been scheduled before the end marker or the viewer's tap on End.
+        viewer.received(frame)
+        XCTAssertEqual(viewer.phase, finished)
+        XCTAssertNil(viewer.lastFrame)
+        XCTAssertEqual(viewer.orientation, 0)
+        XCTAssertTrue(viewer.apply(["state": "approved"], status: 200))
+        XCTAssertEqual(viewer.phase, finished)
+        let sent = await viewer.sendPoint(x: 0.5, y: 0.5)
+        XCTAssertFalse(sent)
+        XCTAssertNil(viewer.notice)
     }
 
     // MARK: host

@@ -23,8 +23,8 @@ Flow:
    the extension with a Darwin notification), or 结束 on the viewer. The viewer then clears the picture
    and forgets the invite's viewer id. An invite is used once.
 
-Guidance: the viewer types text or taps the picture to point at a spot (a ring on both sides). It is
-listed on the sharer's share page (kept in the share record, so it is there when they switch back).
+Tapping the picture marks the spot with a ring on the viewer’s screen. The sharer’s share page lists
+text messages and point coordinates measured from the top-left of the upright picture.
 Notifications posted from the broadcast extension are not shown by iOS (checked on iOS 27, also with
 Settings › 通知 › 屏幕共享 › 允许通知 on), so the app does not rely on them.
 
@@ -36,14 +36,18 @@ refused), and every body and video frame is sealed with AES-GCM using keys deriv
 only. App and extension share the record through the Keychain group, not an App Group, so a free
 Apple ID can still sign the app.
 
-Tests: `ScreenShareTests` (invite parsing, signing, sealing, stream framing, consent rules, slow-viewer
-drop). Device QA: build Debug, launch the sharer with `-shareHost YES` (the invite is written to
-Documents/share-invite.txt), and run `ScreenShareViewerUITests` with
-`TEST_RUNNER_SHARE_INVITE=<link>` (add `TEST_RUNNER_SHARE_STAY=1` to let the sharer end it). Debug
+`ScreenShareTests` covers invite parsing, signing, sealing, stream framing, consent, frame drops and
+upright point coordinates. `ShareEncoderTests` exercises rotation and keyframe replay. For device QA,
+build Debug and launch the sharer with `-shareHost YES`. Read the invite from
+`Documents/share-invite.txt` and run `ScreenShareViewerUITests` with `TEST_RUNNER_SHARE_INVITE=<link>`.
+Set `TEST_RUNNER_SHARE_LANDSCAPE=1` to wait for a landscape picture before pointing, or
+`TEST_RUNNER_SHARE_STAY=1` to let the sharer end it. Debug
 `-shareView <link>` opens the viewer directly. Verified 2026-12-01 with an iPhone 13 (iOS 27.0)
 sharing and the iPhone 17 simulator viewing through the default relay: approval, live picture across
-apps, text and point guidance, viewer leave, sharer stop from the app and from the system sheet. A
-two-phone run with App Store builds is still to do (it needs a store release).
+apps, text and point guidance, viewer leave, sharer stop from the app and from the system sheet.
+An offline four-quadrant test app on the iPhone 13 appeared upright in both landscape directions and
+in portrait. Tapping the centre of the top-right quadrant sent `75%, 25%` to the sharer. A two-phone
+run with App Store builds is still to do (it needs a store release).
 
 The rest of this README covers controlling a phone through iphone-use, which still needs a computer
 for initial setup.

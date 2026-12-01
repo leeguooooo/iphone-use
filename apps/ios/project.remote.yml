@@ -84,11 +84,13 @@ targets:
     platform: iOS
     sources:
       - IPhoneUseRemoteTests
+      - ScreenShareBroadcast/ShareEncoder.swift
     dependencies:
       - target: IPhoneUseRemote
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(IPU_APP_BUNDLE_ID).tests
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SHARE_ENCODER_TEST"
         GENERATE_INFOPLIST_FILE: YES
         # The app's product name has spaces; xcodegen's default host path uses the target name.
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Phone Use Remote.app/Phone Use Remote"

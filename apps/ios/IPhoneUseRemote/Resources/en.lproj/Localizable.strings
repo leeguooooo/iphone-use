@@ -759,6 +759,7 @@
 "此版本用于连接已有的控制服务。仅安装 App Store 版，其他手机只能通过「屏幕共享」查看这台 iPhone 并发指引，不能操作其他 App。要被其他手机操作，需要先通过电脑完成设置。" = "This build connects to an existing control service. With only the App Store app, another phone can watch this iPhone and send guidance through Screen Sharing, but cannot operate other apps. To be operated by another phone, set this one up with a computer first.";
 "可以切到其他 App 操作，对方会实时看到。点状态栏的红色标记，或回到这里，都能结束。" = "Switch to any app; they see it live. Stop from the red status bar indicator or here.";
 "对方发来的文字指引和指出的位置会列在这一页，随时切回 Phone Use Remote 查看。" = "Their text guidance and the spots they point at are listed on this page; switch back to Phone Use Remote any time to read them.";
-"已发给对方，显示在对方 Phone Use Remote 的共享页上" = "Sent. It shows on their Phone Use Remote share page.";
+"文字已发到对方的共享页" = "Your message was sent to their share page.";
+"位置已发到对方的共享页" = "The point was sent to their share page.";
 "核对码 %@：和对方手机上显示的一样才同意。" = "Check code %@: allow only if their phone shows the same.";
 "核对码 %@" = "Check code %@";
