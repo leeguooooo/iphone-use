@@ -1902,14 +1902,11 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "System shortcut: home, spotlight, lock (locks the screen; a passcode-protected phone \
-        requires a person to unlock it again), volume_up/volume_down (physical device; the ACK confirms \
-        the request, not the level) or save_screenshot (a mutation, unlike phone_screenshot: the \
-        receipt means requested, not saved; if iOS shows a preview choose Done/Save there, never \
-        take another; check Photos before claiming saved). Never replay an uncertain capture or \
-        volume press. switcher opens the App Switcher via a hardware bridge (ESP32/Android \
-        keyboard); without one: needs_hardware_bridge, nothing sent. Unknown names fail before \
-        input. phone_key for field keys."
+        description = "Run home, spotlight, or lock. A person must unlock a passcode-protected phone after lock. \
+        switcher opens App Switcher via an ESP32/Android hardware bridge. Without one, needs_hardware_bridge is returned before input. \
+        volume_up/volume_down require a physical phone and acknowledge the request only. save_screenshot requests a Photos capture. \
+        If iOS shows a preview, choose Done/Save and check Photos. Never replay an uncertain capture or volume press. \
+        Unknown names fail before input. Use phone_key for field keys."
     )]
     async fn phone_shortcut(
         &self,
