@@ -7799,6 +7799,7 @@ enum RunnerControlOutcome {
     /// Authorization stopped a compound action before its next transport request.
     /// Earlier requests may have acted; this is not a Runner health failure.
     ScopeInterrupted,
+    HardwarePressUncertain,
     Failed,
 }
 
@@ -11328,7 +11329,7 @@ async fn runner_control_with_client(
         "keyboard_dismiss_only" => w.dismiss_keyboard_only().await,
         "home" => match w.press_home().await {
             Ok(()) => Ok(()),
-            Err(error) => match hardware_home_fallback(&error, detail).await {
+            Err(error) => match hardware_home_fallback(w, &error, detail).await {
                 Some(outcome) => return outcome,
                 None => Err(error),
             },
@@ -11337,7 +11338,7 @@ async fn runner_control_with_client(
         "shortcut" => match v.get("name").and_then(|n| n.as_str()) {
             Some("home") => match w.press_home().await {
                 Ok(()) => Ok(()),
-                Err(error) => match hardware_home_fallback(&error, detail).await {
+                Err(error) => match hardware_home_fallback(w, &error, detail).await {
                     Some(outcome) => return outcome,
                     None => Err(error),
                 },
@@ -11386,7 +11387,7 @@ async fn runner_control_with_client(
             // with two Home key presses, AssistiveTouch not needed; without one
             // the request is refused with what to add.
             Some("switcher") => {
-                return hardware_press(crate::hid::backend::Press::AppSwitcher, detail).await
+                return hardware_press(w, crate::hid::backend::Press::AppSwitcher, detail).await
             }
             _ => return RunnerControlOutcome::Unsupported,
         },
@@ -11493,11 +11494,12 @@ async fn runner_control_with_client(
 /// Press a key through this phone's hardware bridge (`hid::backend`): the
 /// App Switcher, which the runner cannot open. `detail.via` says so.
 async fn hardware_press(
+    w: &mut crate::runner::RunnerClient,
     what: crate::hid::backend::Press,
     detail: &mut Option<serde_json::Value>,
 ) -> RunnerControlOutcome {
     use crate::hid::backend::Refusal;
-    match crate::hid::backend::press(&crate::instance::current().name, what).await {
+    match crate::hid::backend::press_tracked(&crate::instance::current().name, what, || w.mark_screen_mutation(true)).await {
         Ok(()) => {
             *detail = Some(serde_json::json!({"via": "hardware"}));
             RunnerControlOutcome::Applied
@@ -11525,10 +11527,7 @@ async fn hardware_press(
         Err(refusal @ Refusal::SendFailed(_)) => {
             tracing::warn!("hardware press {what:?} uncertain: {refusal}");
             *detail = Some(serde_json::json!({"hardware_error": refusal.to_string()}));
-            RunnerControlOutcome::NoEffect(
-                "hardware_press_uncertain",
-                "the hardware bridge stopped answering during the press; read the screen before pressing again",
-            )
+            RunnerControlOutcome::HardwarePressUncertain
         }
     }
 }
@@ -11538,12 +11537,13 @@ async fn hardware_press(
 /// runner outcome cannot do anything the caller did not ask for. `None`: no
 /// bridge, or it did not press either; the runner's error stands.
 async fn hardware_home_fallback(
+    w: &mut crate::runner::RunnerClient,
     error: &anyhow::Error,
     detail: &mut Option<serde_json::Value>,
 ) -> Option<RunnerControlOutcome> {
     let instance = &crate::instance::current().name;
     crate::hid::backend::configured(instance)?;
-    let pressed = crate::hid::backend::press(instance, crate::hid::backend::Press::Home).await;
+    let pressed = crate::hid::backend::press_tracked(instance, crate::hid::backend::Press::Home, || w.mark_screen_mutation(true)).await;
     home_fallback_outcome(error, pressed, detail)
 }
 
@@ -11557,6 +11557,10 @@ fn home_fallback_outcome(
             tracing::warn!("runner home failed ({error:#}); pressed Home through the hardware bridge");
             *detail = Some(serde_json::json!({"via": "hardware", "runner_error": format!("{error:#}")}));
             Some(RunnerControlOutcome::Applied)
+        }
+        Err(refusal @ crate::hid::backend::Refusal::SendFailed(_)) => {
+            tracing::warn!("hardware Home may have been sent after runner Home failed ({error:#}): {refusal}");
+            Some(RunnerControlOutcome::HardwarePressUncertain)
         }
         Err(refusal) => {
             tracing::warn!("runner home failed ({error:#}); hardware bridge did not press either: {refusal}");
@@ -11578,6 +11582,21 @@ mod hardware_home_fallback_tests {
         let detail = detail.expect("detail");
         assert_eq!(detail["via"], "hardware");
         assert!(detail["runner_error"].as_str().unwrap().contains("pressButton home"));
+    }
+
+    #[test]
+    fn an_unacknowledged_hardware_home_cannot_be_replayed() {
+        let runner = anyhow::anyhow!("runner refused Home before delivery");
+        let bridge = crate::hid::backend::Refusal::SendFailed(anyhow::anyhow!("connection lost"));
+        let receipt = home_fallback_outcome(&runner, Err(bridge), &mut None);
+        assert_eq!(receipt, Some(RunnerControlOutcome::HardwarePressUncertain));
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            let (response, value) = read_json_response(hardware_press_uncertain_response()).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let value = value.unwrap();
+            assert_eq!(value["outcome"], "unknown");
+            assert_eq!(value["retry_safe"], false);
+        });
     }
 
     #[test]
@@ -11761,6 +11780,15 @@ async fn with_app_lifecycle_receipt(response: Response, detail: Option<&serde_js
     let (mut parts, _) = response.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(body.to_string()))
+}
+
+const HARDWARE_UNCERTAIN: &str = "hardware_press_uncertain";
+
+fn hardware_press_uncertain_response() -> Response {
+    json_response(StatusCode::BAD_GATEWAY, serde_json::json!({
+        "ok": false, "error": HARDWARE_UNCERTAIN, "outcome": "unknown", "retry_safe": false,
+        "hint": "The bridge may have sent the key. Check the screen before any further input."
+    }))
 }
 
 fn control_scope_interrupted_response() -> Response {
@@ -12969,6 +12997,7 @@ async fn direct_control(
                 hint,
             );
         }
+        RunnerControlOutcome::HardwarePressUncertain => return hardware_press_uncertain_response(),
         RunnerControlOutcome::NoEffect(error, hint) => {
             return hinted_control_response(StatusCode::CONFLICT, error, "no_effect", hint);
         }
@@ -15189,6 +15218,8 @@ async fn agent_actions_scoped(
                             "not_sent",
                             true,
                         ),
+                        RunnerControlOutcome::HardwarePressUncertain =>
+                            (StatusCode::BAD_GATEWAY, HARDWARE_UNCERTAIN, "unknown", false),
                         RunnerControlOutcome::ScopeInterrupted =>
                             (StatusCode::CONFLICT, "control_scope_changed", "unknown", false),
                         RunnerControlOutcome::AppLaunchInterrupted =>
@@ -17989,6 +18020,7 @@ async fn agent_input_inner(
         RunnerControlOutcome::InvalidValue(hint) => hinted_control_response(
             StatusCode::UNPROCESSABLE_ENTITY, "invalid_value", "not_sent", hint,
         ),
+        RunnerControlOutcome::HardwarePressUncertain => hardware_press_uncertain_response(),
         RunnerControlOutcome::NoEffect(error, hint) => {
             hinted_control_response(StatusCode::CONFLICT, error, "no_effect", hint)
         }

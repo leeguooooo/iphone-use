@@ -25,7 +25,7 @@ pub enum Press {
     Spotlight,
 }
 
-/// Why nothing was sent.
+/// Why the press did not produce a confirmed receipt.
 #[derive(Debug)]
 pub enum Refusal {
     /// No `~/.iphone-use/hid/<instance>.json`.
@@ -61,26 +61,52 @@ pub fn configured(instance: &str) -> Option<&'static str> {
 
 /// Send `what` to this instance's phone through its bridge.
 pub async fn press(instance: &str, what: Press) -> Result<(), Refusal> {
+    press_tracked(instance, what, || {}).await
+}
+
+pub(crate) async fn press_tracked(
+    instance: &str,
+    what: Press,
+    on_dispatch: impl FnMut(),
+) -> Result<(), Refusal> {
     let cfg = match config::load(instance) {
         Ok(Some(cfg)) => cfg,
         Ok(None) => return Err(Refusal::NotConfigured),
         Err(e) => return Err(Refusal::Unavailable(e)),
     };
-    match tokio::time::timeout(PRESS_TIMEOUT, press_with(&cfg, what)).await {
-        Ok(result) => result,
-        Err(_) => Err(Refusal::SendFailed(anyhow::anyhow!(
-            "the hardware bridge did not answer within {PRESS_TIMEOUT:?}"
-        ))),
-    }
+    press_with(&cfg, what, on_dispatch).await
 }
 
-async fn press_with(cfg: &HidConfig, what: Press) -> Result<(), Refusal> {
-    let mut link = super::cli::open_link(&cfg.bridge)
+async fn press_with(
+    cfg: &HidConfig,
+    what: Press,
+    mut on_dispatch: impl FnMut(),
+) -> Result<(), Refusal> {
+    let mut dispatched = false;
+    let work = async {
+        let mut link = super::cli::open_link(&cfg.bridge)
+            .await
+            .map_err(Refusal::Unavailable)?;
+        let status = link.status().await.map_err(Refusal::Unavailable)?;
+        check_target(&status, cfg.iphone_bluetooth.as_deref()).map_err(Refusal::NotLinked)?;
+        send(&mut link, what, || {
+            dispatched = true;
+            on_dispatch();
+        })
         .await
-        .map_err(Refusal::Unavailable)?;
-    let status = link.status().await.map_err(Refusal::Unavailable)?;
-    check_target(&status, cfg.iphone_bluetooth.as_deref()).map_err(Refusal::NotLinked)?;
-    send(&mut link, what).await.map_err(Refusal::SendFailed)
+        .map_err(Refusal::SendFailed)
+    };
+    tokio::time::timeout(PRESS_TIMEOUT, work)
+        .await
+        .unwrap_or_else(|_| {
+            let error =
+                anyhow::anyhow!("the hardware bridge did not answer within {PRESS_TIMEOUT:?}");
+            Err(if dispatched {
+                Refusal::SendFailed(error)
+            } else {
+                Refusal::Unavailable(error)
+            })
+        })
 }
 
 /// The bridge must be connected to this phone. One board can be paired with
@@ -112,12 +138,16 @@ fn check_target(status: &BridgeStatus, expected: Option<&str>) -> Result<(), Str
     }
 }
 
-async fn send(link: &mut Link, what: Press) -> Result<()> {
+async fn send(link: &mut Link, what: Press, mut on_dispatch: impl FnMut()) -> Result<()> {
+    crate::timing::admit_hardware_mutation().await;
+    on_dispatch();
     match what {
         Press::Home => link.cmd("homescreen").await.map(drop),
         Press::AppSwitcher => {
             link.cmd("homescreen").await?;
             tokio::time::sleep(DOUBLE_HOME_GAP).await;
+            crate::timing::admit_hardware_mutation().await;
+            on_dispatch();
             link.cmd("homescreen")
                 .await
                 .map(drop)
@@ -246,7 +276,7 @@ mod tests {
     fn the_app_switcher_is_two_home_presses_close_together() {
         runtime().block_on(async {
             let (cfg, bridge) = fake_bridge(LINKED, None).await;
-            press_with(&cfg, Press::AppSwitcher).await.unwrap();
+            press_with(&cfg, Press::AppSwitcher, || {}).await.unwrap();
             let got = bridge.await.unwrap();
             let homes: Vec<_> = got.iter().filter(|(l, _)| l == "homescreen").collect();
             assert_eq!(homes.len(), 2, "{got:?}");
@@ -264,7 +294,11 @@ mod tests {
         runtime().block_on(async {
             let other = "registered=1 host=52:ce:00:11:22:33 usb=0 ble=1 id=aa:bb:cc:dd:ee:ff";
             let (cfg, bridge) = fake_bridge(other, None).await;
-            let refusal = press_with(&cfg, Press::Home).await.unwrap_err();
+            let refusal = press_with(&cfg, Press::Home, || {
+                panic!("wrong phone must not receive a press")
+            })
+            .await
+            .unwrap_err();
             assert!(matches!(refusal, Refusal::NotLinked(_)), "{refusal}");
             let got = bridge.await.unwrap();
             assert!(got.iter().all(|(l, _)| l != "homescreen"), "{got:?}");
@@ -275,10 +309,48 @@ mod tests {
     fn a_board_lost_between_the_presses_is_a_send_failure() {
         runtime().block_on(async {
             let (cfg, bridge) = fake_bridge(LINKED, Some(1)).await;
-            let refusal = press_with(&cfg, Press::AppSwitcher).await.unwrap_err();
+            let mut admitted = 0;
+            let refusal = press_with(&cfg, Press::AppSwitcher, || admitted += 1)
+                .await
+                .unwrap_err();
+            assert_eq!(admitted, 1);
             // The first Home may have happened: not "nothing was sent".
             assert!(matches!(refusal, Refusal::SendFailed(_)), "{refusal}");
             bridge.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_cancelled_switcher_request_records_the_first_press_and_stops_before_the_second() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        runtime().block_on(async {
+            let (cfg, bridge) = fake_bridge(LINKED, None).await;
+            let allowed = Arc::new(AtomicBool::new(true));
+            let scope = Arc::clone(&allowed);
+            let mut runner = crate::runner::RunnerClient::new("http://127.0.0.1:1").unwrap();
+            let mark = runner.last_post();
+            let result = crate::timing::with_control_permit(
+                Arc::new(move || scope.load(Ordering::Acquire)),
+                press_with(&cfg, Press::AppSwitcher, || {
+                    runner.mark_screen_mutation(true);
+                    allowed.store(false, Ordering::Release);
+                }),
+            )
+            .await;
+            assert!(result.unwrap_err().mutations_admitted);
+            assert_ne!(runner.last_post(), mark);
+            let commands = bridge.await.unwrap();
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|(cmd, _)| cmd == "homescreen")
+                    .count(),
+                1
+            );
         });
     }
 
