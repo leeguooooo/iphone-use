@@ -77,6 +77,8 @@ final class AppModel: ObservableObject {
     /// or any other app). It waits for the person to confirm, so a stray link
     /// cannot silently add a server.
     @Published var pendingLink: PairLink?
+    /// A screen-share invite to watch (link, QR scan, paste).
+    @Published var shareInvite: ShareInviteItem?
 
     /// The Agent screen (a goal typed here, carried out by a daemon).
     @Published var agentOpen = false
@@ -184,6 +186,8 @@ final class AppModel: ObservableObject {
         }
         if defaults.bool(forKey: "edit"), let id = focusedID { editing = .init(id: id) }
         if defaults.bool(forKey: "scan") { scanning = true }
+        // `-shareView <invite link>`: watch a shared screen without scanning.
+        if let text = defaults.string(forKey: "shareView"), let invite = ShareInvite.parse(text) { openShare(invite) }
         // `-agent YES`: the Agent screen, aimed at the device just added
         // (if any).
         let agentScreen = defaults.bool(forKey: "agent")
@@ -453,8 +457,16 @@ final class AppModel: ObservableObject {
             agent.resume()
             return
         }
+        if let invite = ShareInvite.parse(url.absoluteString) {
+            openShare(invite)
+            return
+        }
         guard let link = PairLink.parse(url.absoluteString) else { return }
         pendingLink = link
+    }
+
+    func openShare(_ invite: ShareInvite) {
+        shareInvite = ShareInviteItem(invite: invite)
     }
 
     func confirmPendingLink() {

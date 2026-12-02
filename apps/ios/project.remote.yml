@@ -29,8 +29,10 @@ targets:
       - LocalControlShared/ProtectedStore.swift
       - LocalControlShared/PairRecordImport.swift
       - LocalControlShared/RunnerSigning.swift
+      - ScreenShareShared
     dependencies:
       - target: AgentActivityWidget
+      - target: ScreenShareBroadcast
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(IPU_APP_BUNDLE_ID)
@@ -59,16 +61,36 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         SKIP_INSTALL: YES
         SWIFT_STRICT_CONCURRENCY: complete
+  # Screen sharing to another phone (#452): the system runs this broadcast
+  # upload extension while the person shares; it streams to the relay.
+  ScreenShareBroadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ScreenShareBroadcast
+        excludes: [Info.plist, ScreenShareBroadcast.entitlements]
+      - ScreenShareShared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(IPU_APP_BUNDLE_ID).broadcast
+        PRODUCT_NAME: ScreenShareBroadcast
+        INFOPLIST_FILE: ScreenShareBroadcast/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ScreenShareBroadcast/ScreenShareBroadcast.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SWIFT_STRICT_CONCURRENCY: complete
   IPhoneUseRemoteTests:
     type: bundle.unit-test
     platform: iOS
     sources:
       - IPhoneUseRemoteTests
+      - ScreenShareBroadcast/ShareEncoder.swift
     dependencies:
       - target: IPhoneUseRemote
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(IPU_APP_BUNDLE_ID).tests
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SHARE_ENCODER_TEST"
         GENERATE_INFOPLIST_FILE: YES
         # The app's product name has spaces; xcodegen's default host path uses the target name.
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Phone Use Remote.app/Phone Use Remote"

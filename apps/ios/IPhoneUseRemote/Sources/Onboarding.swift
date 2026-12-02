@@ -7,6 +7,7 @@ struct WelcomeView: View {
     @State private var scanning = false
     @State private var manual = false
     @State private var manualAfterScan = false
+    @State private var screenShare = false
     private var standalone: Bool { DeviceStore.supportsStandaloneControl }
 
     var body: some View {
@@ -21,7 +22,7 @@ struct WelcomeView: View {
                         Text("Phone Use Remote")
                             .font(.largeTitle.weight(.bold))
                             .multilineTextAlignment(.center)
-                        Text(LocalizedStringKey(standalone ? "连接你要操作的 iPhone，在这里看屏、点按、滑动和打字。" : "连接已设置好的 iphone-use 服务，在这里操作它控制的 iPhone。两台手机仅安装 App Store 版，不能直接互相控制。"))
+                        Text(LocalizedStringKey(standalone ? "连接你要操作的 iPhone，在这里看屏、点按、滑动和打字。" : "连接已设置好的 iphone-use 服务，在这里操作它控制的 iPhone。"))
                             .font(.body)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -68,6 +69,11 @@ struct WelcomeView: View {
                                 .multilineTextAlignment(.center)
                         }
                     }
+                    Button { screenShare = true } label: {
+                        Label("没有 Mac？两台手机之间共享屏幕", systemImage: "rectangle.on.rectangle.angled")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 44)
                     Text("演示播放从真实 iPhone 录下的画面，不连接任何设备。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -82,6 +88,9 @@ struct WelcomeView: View {
             .background(Theme.canvas.ignoresSafeArea())
             .appNavigationDestination(isPresented: $manual) {
                 ConnectView(app: app, onDone: nil, embedded: true)
+            }
+            .appNavigationDestination(isPresented: $screenShare) {
+                ScreenShareHubView(app: app)
             }
             .fullScreenCover(isPresented: $scanning, onDismiss: {
                 // "Enter by hand" from the scanner, once the camera is gone.

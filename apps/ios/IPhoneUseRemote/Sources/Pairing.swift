@@ -48,12 +48,15 @@ struct QRScannerView: UIViewControllerRepresentable {
     let onFailure: (String) -> Void
     /// A QR code was seen that is not a pairing code.
     var onOther: (() -> Void)?
+    /// A screen-share invite was seen (only when set).
+    var onShare: ((ShareInvite) -> Void)?
 
     func makeUIViewController(context: Context) -> ScannerController {
         let controller = ScannerController()
         controller.onFound = onFound
         controller.onFailure = onFailure
         controller.onOther = onOther
+        controller.onShare = onShare
         return controller
     }
 
@@ -68,6 +71,7 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
     var onFound: ((PairLink) -> Void)?
     var onFailure: ((String) -> Void)?
     var onOther: (() -> Void)?
+    var onShare: ((ShareInvite) -> Void)?
 
     private let session = AVCaptureSession()
     private var preview: AVCaptureVideoPreviewLayer?
@@ -132,6 +136,12 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
         let texts = objects.compactMap { ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue }
         MainActor.assumeIsolated {
             guard !done else { return }
+            if let onShare, let invite = texts.lazy.compactMap(ShareInvite.parse).first {
+                done = true
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                onShare(invite)
+                return
+            }
             guard let link = texts.lazy.compactMap(PairLink.parse).first else {
                 if !texts.isEmpty { onOther?() }
                 return

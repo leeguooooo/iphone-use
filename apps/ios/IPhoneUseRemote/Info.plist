@@ -4,6 +4,8 @@
 <dict>
 	<key>IPUKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)com.leeguoo.iphone-use.selfhost-probe.shared</string>
+	<key>IPUShareKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)com.leeguoo.iphone-use.remote</string>
 	<key>IPUTunnelBundle</key>
 	<string>$(IPU_APP_BUNDLE_ID).tunnel</string>
 	<key>CFBundleDevelopmentRegion</key>
@@ -51,7 +53,7 @@
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>将通话语音转为文字，用于与你交谈和操作手机。语音识别可能由 Apple 在线处理。</string>
 	<key>NSCameraUsageDescription</key>
-	<string>扫描 Mac 上 iphone-use 页面里的二维码，免输地址和密码直接连接。</string>
+	<string>扫描 Mac 上 iphone-use 页面里的二维码免输地址和密码连接，或扫描另一台手机的屏幕共享邀请。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>连接你 Mac 上的 iphone-use 服务，远程查看和操作手机。</string>
 	<key>UIApplicationSceneManifest</key>

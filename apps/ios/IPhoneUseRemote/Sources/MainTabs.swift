@@ -8,6 +8,7 @@ struct MainTabsView: View {
     @State private var selection: AppTab = .assistant
     @ObservedObject private var voiceCall: AssistantVoiceCall
     @StateObject private var workspace = BrowserWorkspace()
+    @State private var debugShareHost = false
 
     init(app: AppModel) {
         self.app = app
@@ -34,6 +35,10 @@ struct MainTabsView: View {
         }
         .safeAreaInset(edge: .top) { AssistantVoiceCallBanner(call: voiceCall) }
         .sheet(isPresented: $voiceCall.showing) { AssistantVoiceCallView(call: voiceCall, agent: app.agent) }
+        .sheet(isPresented: $debugShareHost) { AppNavigationStack { ShareHostView() } }
+        .fullScreenCover(item: $app.shareInvite) { item in
+            ShareViewerView(invite: item.invite) { app.shareInvite = nil }
+        }
         .tint(Theme.accent)
         .onDisappear { workspace.agent.pause() }
         .appOnChange(of: app.assistantNavigationRequest) { _, request in if request != nil { selection = .assistant } }
@@ -43,6 +48,8 @@ struct MainTabsView: View {
             if let name = UserDefaults.standard.string(forKey: "tab"), let tab = AppTab(rawValue: name) ?? (name == "devices" ? .remote : nil) {
                 selection = tab
             }
+            // -shareHost YES opens "Share My Screen" for device QA.
+            if UserDefaults.standard.bool(forKey: "shareHost") { debugShareHost = true }
             #endif
         }
     }
@@ -132,6 +139,13 @@ struct AppSettingsView: View {
                     NavigationLink { ModelSettingsView(agent: app.agent) } label: {
                         Label("模型与服务", systemImage: "sparkles")
                     }
+                }
+                Section {
+                    NavigationLink { ScreenShareHubView(app: app) } label: {
+                        Label("屏幕共享（两台手机）", systemImage: "rectangle.on.rectangle.angled")
+                    }
+                } footer: {
+                    Text("不用 Mac：一台手机共享屏幕，另一台查看并发指引。不能替对方操作。")
                 }
                 Section("设备") {
                     NavigationLink { LocalControlSetupView(app: app) } label: {
