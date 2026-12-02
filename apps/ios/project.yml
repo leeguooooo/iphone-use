@@ -10,6 +10,7 @@ targets:
     settings:
       base:
         CODE_SIGN_ENTITLEMENTS: IPhoneUseRemote/LocalControl.entitlements
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) IPU_SELF_HOSTED_CONTROL"
   PhoneLocalControlTunnel:
     type: app-extension
     platform: iOS

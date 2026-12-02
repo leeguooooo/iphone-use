@@ -14,6 +14,8 @@ settings:
     # passes the user's own (com.leeguoo.iphone-use.remote.<team>) together
     # with DEVELOPMENT_TEAM, because only our team can sign this default.
     IPU_APP_BUNDLE_ID: com.leeguoo.iphone-use.remote
+    # The App Store archive overrides this with its registered Live Activity bundle ID.
+    IPU_ACTIVITY_BUNDLE_ID: $(IPU_APP_BUNDLE_ID).activity
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "1.1.0"
@@ -56,7 +58,7 @@ targets:
       - Shared
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: $(IPU_APP_BUNDLE_ID).activity
+        PRODUCT_BUNDLE_IDENTIFIER: $(IPU_ACTIVITY_BUNDLE_ID)
         INFOPLIST_FILE: AgentActivityWidget/Info.plist
         GENERATE_INFOPLIST_FILE: YES
         SKIP_INSTALL: YES

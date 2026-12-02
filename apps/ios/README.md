@@ -83,8 +83,10 @@ python3 apps/ios/Tools/build_single_app.py --remote-only --team <TEAMID> \
 ```
 
 `project.remote.yml` is the remote app (no network extension, so a free team can
-sign it); `project.yml` includes it and adds the local-control tunnel. Every
-bundle identifier derives from the `IPU_APP_BUNDLE_ID` build setting.
+sign it); `project.yml` includes it and adds the local-control tunnel. The developer build uses `$(IPU_APP_BUNDLE_ID).activity` for its Live Activity widget. For an
+App Store archive, generate `project.remote.yml` and pass
+`IPU_ACTIVITY_BUNDLE_ID=com.leeguoo.iphone-use.remote.liveactivity` to `xcodebuild`.
+The full developer project enables `IPU_SELF_HOSTED_CONTROL` to include its local test host.
 
 The assembler rejects a missing network extension, conflicting frameworks and
 any nested `.app`. It keeps the main app identifier/data and seals the final app
