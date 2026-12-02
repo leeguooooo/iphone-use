@@ -1,0 +1,215 @@
+{
+  "scope": "simulator_only",
+  "production_base": "76abb56667aad993c3db3b4c29fc6342ba7971c8",
+  "xcode": "27.2 (27B52)",
+  "sdk": "iPhoneSimulator27.2",
+  "physical_device_acceptance": false,
+  "fault_probe": {
+    "run_id": "67d56aa5-cd8a-43bc-af3c-c16d54c78490",
+    "scope": "fresh owned Simulator; actual blocked fixture main thread and native XCTest AX requests",
+    "passed": true,
+    "phases": [
+      {
+        "budget_exhausted": true,
+        "config": {
+          "baseline": true
+        },
+        "phase": 0,
+        "pid": 32193,
+        "recovery_ms": 18.038958311080933,
+        "recovery_ok": true,
+        "run_id": "67d56aa5-cd8a-43bc-af3c-c16d54c78490",
+        "snapshot_error": null,
+        "snapshot_ms": 14820.46120823361,
+        "snapshot_ok": true,
+        "freeze_end_seen_at_recovery": true,
+        "freeze_begin": {
+          "main_thread": true,
+          "phase": 0,
+          "pid": 32193,
+          "run_id": "67d56aa5-cd8a-43bc-af3c-c16d54c78490",
+          "uptime": 1239948.9613139585
+        },
+        "ready": {
+          "config": {
+            "baseline": true
+          },
+          "phase": 0,
+          "pid": 32193,
+          "run_id": "67d56aa5-cd8a-43bc-af3c-c16d54c78490"
+        }
+      },
+      {
+        "budget_exhausted": true,
+        "config": {
+          "client_after": 5,
+          "client_before": 60,
+          "client_matches": true,
+          "remote_acknowledged": true,
+          "requested": 5,
+          "supported": true
+        },
+        "phase": 1,
+        "pid": 32193,
+        "recovery_ms": 7.614624919369817,
+        "recovery_ok": true,
+        "run_id": "67d56aa5-cd8a-43bc-af3c-c16d54c78490",
+        "snapshot_error": "Error getting main window kAXErrorIPCTimeout",
+        "snapshot_ms": 5006.567916600034,
+        "snapshot_ok": false,
+        "freeze_end_seen_at_recovery": false,
+        "freeze_begin": {
+          "main_thread": true,
+          "phase": 1,
+          "pid": 32193,
+          "run_id": "67d56aa5-cd8a-43bc-af3c-c16d54c78490",
+          "uptime": 1239965.2616894168
+        },
+        "ready": {
+          "config": {
+            "client_after": 5,
+            "client_before": 60,
+            "client_matches": true,
+            "remote_acknowledged": true,
+            "requested": 5,
+            "supported": true
+          },
+          "phase": 1,
+          "pid": 32193,
+          "run_id": "67d56aa5-cd8a-43bc-af3c-c16d54c78490"
+        }
+      }
+    ],
+    "cleanup_errors": [],
+    "probe_script_sha256": "d58d542a69afa9558a08f44516f086c6bdc24fa2550b87000c317dc01ae4f71d",
+    "fixture_source_sha256": "597f2e5e9a69e2a87f5fdd68eaee53bb334691aef2623ffd5bce089bd4b66ca0",
+    "fixture_binary_sha256": "dfce2554382e6906f5919c78237af8dfe74ceb64d7810e9d05975eb448835d42",
+    "recipe_sha256": "b451ce398fa218d683575378eb95649465ac9fa2908bbc95c13c3bad146d2f25",
+    "runner_binary_sha256": "a82fb9da140caaaf0acf1c2db6d8e72a9fdc80d60022f394528a39316e0e03ea",
+    "runtime": "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+    "simulator": "A4BEEAA7-AA0D-4186-A6C8-E053E07D66CB",
+    "xcode_exit": 0,
+    "fault_exercised": true
+  },
+  "normal_mcp": {
+    "run_id": "ff07de3f-4b51-44d3-b659-6da01a53304f",
+    "script_sha256": "295663c3292ff3244d3e09a73248d835e3f349f89ba7b54feb8db2b8d319f052",
+    "runner_binary_sha256": "a82fb9da140caaaf0acf1c2db6d8e72a9fdc80d60022f394528a39316e0e03ea",
+    "daemon_sha256": "1c8c302e4950075043997608418b258137231715b21c77cac30519d2e2cd8a50",
+    "mcp_sha256": "3be8da9466e27a7f6b43b8f59845ab9326f8bdad807993a462bfd98310ff9806",
+    "passed": true,
+    "native_alert_posts_logged": 12
+  },
+  "normal_mcp_ax_configuration": {
+    "client_matches": true,
+    "supported": true,
+    "client_before": 60,
+    "requested": 5,
+    "remote_acknowledged": true,
+    "client_after": 5
+  },
+  "working_source_sha256": {
+    "runner/IPhoneUseRunner/IPhoneUseRunnerUITests/IPURBridge.h": "ea31896abffb502e6a9ca431e1a2c8f4018445a5d7c7d946f50f5efaa5bd5f7e",
+    "runner/IPhoneUseRunner/IPhoneUseRunnerUITests/IPURBridge.m": "5f1c0af65d8540c12c00954a6e4a659cf796e8bd87c8542b1404dfec33f353b8",
+    "runner/IPhoneUseRunner/IPhoneUseRunnerUITests/RunnerTests.swift": "064a42abe42e041793bb2fd1a93a702fc3ccf598ae7e920e6cb47e6bcfddf8ee",
+    "crates/server/src/http.rs": "a59013ca717c302cde5b82bb44d77c9983bee06a7368582f792865c921031469"
+  },
+  "normal_cases": [
+    {
+      "mode": "alert",
+      "action": "dismiss",
+      "default_observe": false,
+      "passed": true,
+      "applied_actions": 1,
+      "callback_answer": "closed"
+    },
+    {
+      "mode": "confirm",
+      "action": "dismiss",
+      "default_observe": false,
+      "passed": true,
+      "applied_actions": 1,
+      "callback_answer": "false"
+    },
+    {
+      "mode": "confirm",
+      "action": "accept",
+      "default_observe": false,
+      "passed": true,
+      "applied_actions": 1,
+      "callback_answer": "true"
+    },
+    {
+      "mode": "prompt",
+      "action": "dismiss",
+      "default_observe": false,
+      "passed": true,
+      "applied_actions": 1,
+      "callback_answer": "null"
+    },
+    {
+      "mode": "prompt",
+      "action": "accept",
+      "default_observe": false,
+      "passed": true,
+      "applied_actions": 1,
+      "callback_answer": "seed"
+    },
+    {
+      "mode": "confirm",
+      "action": "named",
+      "default_observe": false,
+      "passed": true,
+      "applied_actions": 1,
+      "callback_answer": "true"
+    },
+    {
+      "mode": "alert",
+      "action": "dismiss",
+      "default_observe": true,
+      "passed": true,
+      "applied_actions": 1,
+      "callback_answer": "closed"
+    },
+    {
+      "mode": "confirm",
+      "action": "dismiss",
+      "default_observe": true,
+      "passed": true,
+      "applied_actions": 1,
+      "callback_answer": "false"
+    },
+    {
+      "mode": "confirm",
+      "action": "accept",
+      "default_observe": true,
+      "passed": true,
+      "applied_actions": 1,
+      "callback_answer": "true"
+    },
+    {
+      "mode": "prompt",
+      "action": "dismiss",
+      "default_observe": true,
+      "passed": true,
+      "applied_actions": 1,
+      "callback_answer": "null"
+    },
+    {
+      "mode": "prompt",
+      "action": "accept",
+      "default_observe": true,
+      "passed": true,
+      "applied_actions": 1,
+      "callback_answer": "seed"
+    },
+    {
+      "mode": "confirm",
+      "action": "named",
+      "default_observe": true,
+      "passed": true,
+      "applied_actions": 1,
+      "callback_answer": "true"
+    }
+  ]
+}

@@ -677,3 +677,8 @@
 "进度跟随暂停" = "Progress tracking paused";
 "点开任务刷新" = "Open the task to refresh";
 "服务已不保存这个任务，结果无法确认。检查手机后，可以发起新任务。" = "The service no longer has this task, so its result cannot be confirmed. Check the phone before starting another task.";
+
+/* App Store phone-to-phone capability boundary. */
+"连接已设置好的 iphone-use 服务，在这里操作它控制的 iPhone。两台手机仅安装 App Store 版，不能直接互相控制。" = "Connect to an iphone-use service that is already set up to control an iPhone. Installing only the App Store app on two phones does not let them control each other directly.";
+"两台 iPhone 仅安装 App Store 版，不能直接配对后跨 App 控制。这里连接的是已设置好的 iphone-use 控制服务。" = "Installing only the App Store app on two iPhones does not enable direct pairing and control across apps. This connects to an iphone-use control service that is already set up.";
+"此版本用于连接已有的控制服务。仅安装 App Store 版，不能让这台 iPhone 接受其他手机的跨 App 操作。被控端需要先通过电脑完成设置。" = "This build connects to an existing control service. Installing only the App Store app does not let another phone control apps on this iPhone. The controlled phone must first be set up using a computer.";

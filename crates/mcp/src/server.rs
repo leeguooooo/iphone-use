@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rmcp::{
     handler::server::wrapper::Parameters,
     model::{
-        CallToolResult, Content, Implementation, InitializeResult, ProtocolVersion,
+        CallToolResult, ContentBlock, Implementation, InitializeResult, ProtocolVersion,
         ServerCapabilities,
     },
     schemars, tool, tool_handler, tool_router, ServerHandler,
@@ -44,6 +44,10 @@ pub struct MetricsParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TapParams {
+    /// Only after the user explicitly authorizes the actual coordinate
+    /// action on a checkout screen. Bypasses the optional checkout guard.
+    #[serde(default)]
+    pub confirm_checkout: bool,
     /// Horizontal position, normalized 0–1 (0 = left edge, 1 = right edge).
     #[schemars(range(min = 0.0, max = 1.0))]
     pub x: f64,
@@ -119,6 +123,7 @@ impl TypeParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HomeLayoutParams {
+    /// One zero-based home page to read; omit to read every page and folder.
     pub page: Option<usize>,
     /// Omit to read. `backup` saves the current layout on the Mac; `preview`
     /// shows what writing `file` would change, by app identifier; `apply`
@@ -139,7 +144,8 @@ pub struct HomeLayoutParams {
 #[serde(deny_unknown_fields)]
 pub struct AppsParams {
     /// The app's name as a person would say it (微信, WeChat, 招商银行, Settings)
-    /// or a bundle id. 1–100 characters.
+    /// or a bundle id. 1–100 characters. Omit to list this phone's installed apps.
+    #[serde(default)]
     pub query: String,
     /// `auto` (default: the phone's own app list, then the bundled catalog,
     /// then the App Store), `installed`, `catalog` (offline), or `apple`.
@@ -160,6 +166,17 @@ pub struct AppsParams {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ElementsParams {
+    /// Post-read view: app, interactive, focused, or changed (requires since).
+    pub scope: Option<String>,
+    /// Complete prior snapshot for deltas; incompatible with bounded mode.
+    pub since: Option<String>,
+    /// auto (default) or bounded: cap the first native source request, returning a partial view.
+    pub read_mode: Option<String>,
+    /// bounded only: native depth cap 1..16 (default 8).
+    pub max_depth: Option<u32>,
+    /// bounded only: native node cap 1..1500 (default 500).
+    pub max_nodes: Option<u32>,
+
     /// Show off-screen/not-drawn rows individually in the text, with their
     /// original indexes and hidden state, instead of a five-label summary.
     /// The 200-row / 32 KiB text budget still applies. Scroll them into view
@@ -269,6 +286,12 @@ pub struct ScreenFrameParams {
 #[derive(Debug,Default,Deserialize,Serialize,JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadValueParams {
+    /// Original phone_elements row index; use together with snapshot, instead of identifier/label/kind.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub element:Option<usize>,
+    /// Snapshot returned by phone_elements for the selected row; stale trees refuse.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub snapshot:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub identifier:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -297,7 +320,7 @@ pub struct KeyParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShortcutParams {
-    /// Home, Spotlight, the App Switcher (`switcher`, through a hardware bridge), Photos capture
+    /// Home, Spotlight, screen lock (`lock`), the App Switcher (`switcher`, through a hardware bridge), Photos capture
     /// (`save_screenshot`), or physical-only `volume_up` / `volume_down`.
     pub name: String,
     /// Default true: reply with the settled screen (delta since your last
@@ -344,6 +367,9 @@ pub enum PhoneStep {
     /// Tap normalized coordinates; prefer `tap_locator` when the target has
     /// a label or identifier.
     Tap {
+        /// Explicit user authorization of this coordinate action on checkout.
+        #[serde(default)]
+        confirm_checkout: bool,
         x: f64,
         y: f64,
         /// Pause after this step, ms.
@@ -364,6 +390,28 @@ pub enum PhoneStep {
     MultiLongpress {
         points: Vec<PhoneHoldPoint>,
         #[serde(default = "default_phone_multi_longpress_ms")]
+        duration_ms: u64,
+        /// Pause after this step, ms.
+        #[serde(default)]
+        after_ms: u64,
+    },
+    /// Two-finger pinch around normalized (x,y) (default the screen centre):
+    /// `scale` below 1 zooms out (fingers close), above 1 zooms in (fingers
+    /// open); 0.2–5, not within 0.05 of 1. `angle` is the finger line in
+    /// degrees (0 = horizontal); `spread` the wider finger gap as a fraction
+    /// of the shorter screen side (0.1–0.9, default 0.6); duration_ms
+    /// 100–2000, default 500. For a stronger zoom, repeat the step.
+    Pinch {
+        #[serde(default = "default_phone_pinch_center")]
+        x: f64,
+        #[serde(default = "default_phone_pinch_center")]
+        y: f64,
+        scale: f64,
+        #[serde(default)]
+        angle: f64,
+        #[serde(default = "default_phone_pinch_spread")]
+        spread: f64,
+        #[serde(default = "default_phone_pinch_ms")]
         duration_ms: u64,
         /// Pause after this step, ms.
         #[serde(default)]
@@ -449,7 +497,7 @@ pub enum PhoneStep {
         #[serde(default)]
         after_ms: u64,
     },
-    /// `home` or `spotlight`.
+    /// `home`, `spotlight`, `lock`, `save_screenshot`, `volume_up`, or `volume_down`.
     Shortcut {
         name: String,
         /// Pause after this step, ms.
@@ -539,8 +587,10 @@ pub enum PhoneStep {
         #[serde(default)]
         after_ms: u64,
     },
-    /// Poll until `expect` holds (timeout_ms default 15000, poll_ms 250);
-    /// timeout_ms:0 is one 500 ms observation without polling.
+    /// Poll until `expect` holds (timeout_ms default 15000, at most 30000, or
+    /// 60000 with ocr_present/ocr_absent; poll_ms default 250, 50..1000);
+    /// timeout_ms:0 is one 500 ms observation without polling. All waits and
+    /// pauses in one batch add up to at most 60000 ms; split longer waits.
     WaitFor {
         expect: PhoneUiExpectation,
         #[serde(default = "default_phone_wait_ms")]
@@ -548,7 +598,9 @@ pub enum PhoneStep {
         #[serde(default = "default_phone_poll_ms")]
         poll_ms: u64,
     },
-    /// Fixed pause; prefer `wait_for`.
+    /// Check a fresh fixed screen region against a PNG reference before later input.
+    AssertImage { expect: iu_core::image_assertion::ImageAssertion },
+    /// Fixed pause, 1..3000 ms; prefer `wait_for`.
     Pause { ms: u64 },
 }
 
@@ -613,6 +665,18 @@ fn default_phone_longpress_ms() -> u64 {
 
 fn default_phone_multi_longpress_ms() -> u64 {
     1000
+}
+
+fn default_phone_pinch_center() -> f64 {
+    0.5
+}
+
+fn default_phone_pinch_spread() -> f64 {
+    iu_core::pinch::DEFAULT_SPREAD
+}
+
+fn default_phone_pinch_ms() -> u64 {
+    iu_core::pinch::DEFAULT_DURATION_MS
 }
 
 fn default_phone_swipe_ms() -> u64 {
@@ -953,7 +1017,7 @@ fn reconnect_on_use_stopped(tool: &str, wait: &ReconnectWait) -> CallToolResult 
         "wait": wait.json,
     })
     .to_string();
-    CallToolResult::error(vec![Content::text(text)])
+    CallToolResult::error(vec![ContentBlock::text(text)])
 }
 
 /// What a waiting reconnect ended on.
@@ -1308,7 +1372,7 @@ impl PhoneHandler {
             .as_ref()
             .is_some_and(|json| json.get("no_progress").is_some());
         if let Some(line) = line.filter(|_| !daemon_said) {
-            result.content.push(Content::text(line));
+            result.content.push(ContentBlock::text(line));
         }
         result
     }
@@ -1446,7 +1510,7 @@ impl PhoneHandler {
     async fn phone_instances(&self) -> CallToolResult {
         let names = match crate::instances::names() {
             Ok(names) => names,
-            Err(_) => return CallToolResult::error(vec![Content::text("installed-instance discovery failed")]),
+            Err(_) => return CallToolResult::error(vec![ContentBlock::text("installed-instance discovery failed")]),
         };
         let mut rows = Vec::new();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1475,7 +1539,7 @@ impl PhoneHandler {
         }
         let body = serde_json::json!({"instances":rows,"selection":"per_call","implicit_target":"configured_daemon","scope":"installed_daemon_instances",
             "paired_device_discovery_command":"xcrun devicectl list devices"});
-        let mut result = CallToolResult::success(vec![Content::text(body.to_string())]);
+        let mut result = CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
         result.structured_content = Some(body);
         result
     }
@@ -1497,7 +1561,7 @@ impl PhoneHandler {
     async fn phone_capabilities(&self) -> CallToolResult {
         match self.daemon.capabilities().await {
             Ok(response) => daemon_read_result(&response),
-            Err(e) => CallToolResult::error(vec![Content::text(format!(
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "capabilities failed: {e:#}"
             ))]),
         }
@@ -1515,15 +1579,15 @@ impl PhoneHandler {
     async fn phone_metrics(&self, Parameters(params): Parameters<MetricsParams>) -> CallToolResult {
         let limit = params.limit.unwrap_or(5);
         if !(1..=20).contains(&limit) {
-            return CallToolResult::error(vec![Content::text("limit must be between 1 and 20")]);
+            return CallToolResult::error(vec![ContentBlock::text("limit must be between 1 and 20")]);
         }
         let response = match self.daemon.metrics().await {
             Ok(response) => response,
-            Err(error) => return CallToolResult::error(vec![Content::text(format!("metrics failed: {error:#}"))]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(format!("metrics failed: {error:#}"))]),
         };
         if !response.ok() { return daemon_read_result(&response); }
         let Some(body) = response.json.as_ref().filter(|body| body.get("ok").and_then(serde_json::Value::as_bool) == Some(true)) else {
-            return CallToolResult::error(vec![Content::text("metrics response did not contain a valid report")]);
+            return CallToolResult::error(vec![ContentBlock::text("metrics response did not contain a valid report")]);
         };
         let owner = self.daemon.owner().trim();
         let mut budget = 12 * 1024;
@@ -1532,19 +1596,19 @@ impl PhoneHandler {
             "truncated":false});
         for section in ["open", "recent"] {
             let Some(rows) = body.get(section).and_then(serde_json::Value::as_array) else {
-                return CallToolResult::error(vec![Content::text("metrics report is missing its open/recent arrays")]);
+                return CallToolResult::error(vec![ContentBlock::text("metrics report is missing its open/recent arrays")]);
             };
             let mut ordered = Vec::with_capacity(rows.len());
             for row in rows {
                 if row.pointer("/key/owner").and_then(serde_json::Value::as_str) != Some(owner) {
-                    return CallToolResult::error(vec![Content::text("metrics report did not match this client's owner; no run data returned")]);
+                    return CallToolResult::error(vec![ContentBlock::text("metrics report did not match this client's owner; no run data returned")]);
                 }
                 let (Some(start), Some(end), Some(incarnation)) = (
                     row.get("started_ms").and_then(serde_json::Value::as_u64),
                     row.get("ended_ms").and_then(serde_json::Value::as_u64),
                     row.pointer("/key/incarnation").and_then(serde_json::Value::as_u64),
                 ) else {
-                    return CallToolResult::error(vec![Content::text("metrics run is missing its timestamps or identity")]);
+                    return CallToolResult::error(vec![ContentBlock::text("metrics run is missing its timestamps or identity")]);
                 };
                 ordered.push(((end.max(start), incarnation), row));
             }
@@ -1553,7 +1617,7 @@ impl PhoneHandler {
             for (_, row) in ordered.into_iter().take(limit) {
                 let bytes = match serde_json::to_vec(row) {
                     Ok(bytes) => bytes.len(),
-                    Err(_) => return CallToolResult::error(vec![Content::text("could not encode metrics run")]),
+                    Err(_) => return CallToolResult::error(vec![ContentBlock::text("could not encode metrics run")]),
                 };
                 if bytes > budget { break; }
                 budget -= bytes;
@@ -1564,7 +1628,7 @@ impl PhoneHandler {
             report[format!("{section}_omitted")] = serde_json::json!(omitted);
             report[section] = serde_json::json!(selected);
         }
-        let mut result = CallToolResult::success(vec![Content::text(report.to_string())]);
+        let mut result = CallToolResult::success(vec![ContentBlock::text(report.to_string())]);
         result.structured_content = Some(report);
         result
     }
@@ -1584,19 +1648,19 @@ impl PhoneHandler {
     ) -> CallToolResult {
         if let Some(action) = params.action {
             if *self.profile == ToolProfile::ReadOnly {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "home layout {action} is not available with {TOOLS_ENV}=readonly; call phone_home_layout without action to read"
                 ))]);
             }
             let body = serde_json::json!({"action": action, "file": params.file, "confirm": params.confirm});
             return match self.daemon.home_layout_write(body).await {
                 Ok(response) => daemon_read_result(&response),
-                Err(error) => CallToolResult::error(vec![Content::text(format!("home layout {error:#}"))]),
+                Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("home layout {error:#}"))]),
             };
         }
         match self.daemon.home_layout(params.page).await {
             Ok(response) => daemon_read_result(&response),
-            Err(error) => CallToolResult::error(vec![Content::text(format!(
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "home layout failed: {error:#}"
             ))]),
         }
@@ -1608,12 +1672,11 @@ impl PhoneHandler {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "Find an app's bundle id by name. Read-only: no screen access, no owner lease. Searches the \
-        phone's installed apps, then a verified catalog of popular apps and Apple's built-ins, then \
-        the App Store only when neither matched; exact matches hide partial ones. Candidates carry \
-        name, bundle_id, source (installed|catalog|apple), installed_verified and publisher; \
-        installed_verified=false with installation_checked=false means unknown, not absent. Then \
-        launch_app bundle (or `app` with the exact name)."
+        description = "Omit query to list this phone's installed apps (no country/limit; source omitted or installed). \
+        With query, find an app by name: installed apps, then catalog, then App Store; exact matches hide partial ones. \
+        Candidates include name, bundle_id, source, installed_verified and publisher. \
+        installation_checked=false means installation is unknown. Read-only, no screen access or owner lease. \
+        Launch the chosen bundle_id with launch_app."
     )]
     async fn phone_apps(
         &self,
@@ -1630,7 +1693,7 @@ impl PhoneHandler {
             .await
         {
             Ok(response) => daemon_read_result(&response),
-            Err(e) => CallToolResult::error(vec![Content::text(format!(
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "app lookup failed: {e:#}"
             ))]),
         }
@@ -1679,9 +1742,9 @@ impl PhoneHandler {
         match shot {
             Ok(bytes) if !bytes.is_empty() => {
                 let b64 = B64.encode(&bytes);
-                let mut content = vec![Content::image(b64, "image/png")];
+                let mut content = vec![ContentBlock::image(b64, "image/png")];
                 if max_side != requested {
-                    content.push(Content::text(format!(
+                    content.push(ContentBlock::text(format!(
                         "downscaled to max_side={} to fit the {} MB image budget",
                         max_side.unwrap_or_default(),
                         SCREENSHOT_BUDGET_BYTES / 1_000_000
@@ -1689,12 +1752,12 @@ impl PhoneHandler {
                 }
                 CallToolResult::success(content)
             }
-            Ok(_) => CallToolResult::error(vec![Content::text(
+            Ok(_) => CallToolResult::error(vec![ContentBlock::text(
                 "screenshot returned empty data — inspect phone_status device_state, \
                  screen_state, hint, setup_blocked_on, setup_phase, and setup_message",
             )]),
             Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("screenshot failed: {e:#}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("screenshot failed: {e:#}"))])
             }
         }
     }
@@ -1710,19 +1773,26 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Tap a pixel target using normalized x,y from 0–1, with (0,0) at top-left. Prefer phone_tap_element \
-        for an accessible control; use phone_screenshot to locate a pixel-only target. Requires \
-        phone_status.drivable=true and current screen evidence: a tap may send, buy, delete or toggle \
-        whatever occupies that point, so authorize its actual effect first. observe defaults on and returns \
-        the settled screen change. Read outcome/retry_safe; if delivery is unknown, inspect the current \
-        state or receipt before considering another tap."
+        description = "Tap normalized x,y (0–1, top-left origin). Prefer phone_tap_element for accessible targets. \
+        Requires drivable=true and current screen evidence: authorize the actual effect first. \
+        On checkout screens, confirm_checkout=true bypasses the optional coordinate guard only after explicit user authorization; \
+        use element+snapshot to close a paywall. observe defaults on. If delivery is unknown, inspect the screen before another tap."
     )]
     async fn phone_tap(
         &self,
-        Parameters(TapParams { x, y, observe }): Parameters<TapParams>,
+        Parameters(TapParams { x, y, observe, confirm_checkout }): Parameters<TapParams>,
     ) -> CallToolResult {
         let guard = self.progress_guard(&crate::hints::Action::TapPoint { x, y });
-        let result = send_input_observed(&self.daemon, &InputMsg::Tap { x, y }, observe).await;
+        let result = if confirm_checkout {
+            let observe = observe.unwrap_or(true);
+            let action = serde_json::json!({"type":"tap","x":x,"y":y,"confirm_checkout":true});
+            match self.daemon.input_value_observed(&action, observe).await {
+                Ok(response) => daemon_action_result(&response, observe, "ok"),
+                Err(error) => unknown_action_result("transport_error", format!("tap failed: {error:#}")),
+            }
+        } else {
+            send_input_observed(&self.daemon, &InputMsg::Tap { x, y }, observe).await
+        };
         self.note_progress(guard, result)
     }
 
@@ -1814,7 +1884,7 @@ impl PhoneHandler {
             | "down" | "left" | "right" => {
                 send_input_observed(&self.daemon, &InputMsg::Key { name }, observe).await
             }
-            _ => CallToolResult::error(vec![Content::text(format!(
+            _ => CallToolResult::error(vec![ContentBlock::text(format!(
                 "unsupported key '{name}'; supported: return/enter, escape, space, tab, \
                  delete/backspace, up, down, left, right"
             ))]),
@@ -1832,7 +1902,8 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "System shortcut: home, spotlight, volume_up/volume_down (physical device; the ACK confirms \
+        description = "System shortcut: home, spotlight, lock (locks the screen; a passcode-protected phone \
+        requires a person to unlock it again), volume_up/volume_down (physical device; the ACK confirms \
         the request, not the level) or save_screenshot (a mutation, unlike phone_screenshot: the \
         receipt means requested, not saved; if iOS shows a preview choose Done/Save there, never \
         take another; check Photos before claiming saved). Never replay an uncertain capture or \
@@ -1847,11 +1918,11 @@ impl PhoneHandler {
         self.progress_reset();
         let name = name.trim().to_ascii_lowercase();
         match name.as_str() {
-            "home" | "spotlight" | "switcher" | "save_screenshot" | "volume_up" | "volume_down" => {
+            "home" | "spotlight" | "lock" | "switcher" | "save_screenshot" | "volume_up" | "volume_down" => {
                 send_input_observed(&self.daemon, &InputMsg::Shortcut { name }, observe).await
             }
-            _ => CallToolResult::error(vec![Content::text(format!(
-                "unsupported shortcut '{name}'; supported: home, spotlight, switcher, save_screenshot, volume_up, volume_down"
+            _ => CallToolResult::error(vec![ContentBlock::text(format!(
+                "unsupported shortcut '{name}'; supported: home, spotlight, lock, switcher, save_screenshot, volume_up, volume_down"
             ))]),
         }
     }
@@ -1881,11 +1952,25 @@ impl PhoneHandler {
         self.progress_reset();
         let mut request = match phone_steps_request(steps) {
             Ok(request) => request,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
+        let ends_with_lock = request["steps"]
+            .as_array()
+            .and_then(|steps| {
+                steps
+                    .iter()
+                    .rev()
+                    .find(|step| step.get("kind").and_then(|k| k.as_str()) != Some("pause"))
+            })
+            .is_some_and(|step| {
+                step.get("kind").and_then(|k| k.as_str()) == Some("action")
+                    && step["action"]["type"].as_str() == Some("shortcut")
+                    && step["action"]["name"].as_str() == Some("lock")
+            });
         // Observing by default: a batch is how an agent advances, and the
-        // screen it ends on is what the agent decides from next.
-        if observe.unwrap_or(true) {
+        // screen it ends on is what the agent decides from next. Skip implicit
+        // observation when the batch ends by locking the screen.
+        if observe.unwrap_or(!ends_with_lock) {
             request["observe"] = serde_json::json!(true);
         }
         // The batch entry point answers with the same structured result the
@@ -1919,7 +2004,7 @@ impl PhoneHandler {
                 })
                 .unwrap_or(body);
             return with_structure(
-                CallToolResult::success(vec![Content::text(text)]),
+                CallToolResult::success(vec![ContentBlock::text(text)]),
                 &response,
             );
         }
@@ -1937,8 +2022,12 @@ impl PhoneHandler {
                     crate::compact::label_action_steps(&mut json, &request);
                     crate::compact::failed_batch(&json)
                 })
-                .unwrap_or(body);
-            return with_structure(CallToolResult::error(vec![Content::text(text)]), &response);
+                // The legacy auth body is plain text; keep its normalized
+                // refusal visible even when structured output is disabled.
+                .unwrap_or_else(|| if response.error_code() == Some("auth_rate_limited") {
+                    response.failure_summary()
+                } else { body });
+            return with_structure(CallToolResult::error(vec![ContentBlock::text(text)]), &response);
         }
 
         // Neither a confirmation nor a refusal: the request was answered, but
@@ -1983,11 +2072,11 @@ impl PhoneHandler {
                 }
                 let json =
                     serde_json::to_string(&s).unwrap_or_else(|_| r#"{"ok":true}"#.to_string());
-                crate::screen::with_panel_session(CallToolResult::success(vec![Content::text(
+                crate::screen::with_panel_session(CallToolResult::success(vec![ContentBlock::text(
                     json,
                 )]))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("status failed: {e:#}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("status failed: {e:#}"))]),
         }
     }
 
@@ -2013,7 +2102,7 @@ impl PhoneHandler {
             }
             Err(e) => format!("panel opened; status failed: {e:#}"),
         };
-        crate::screen::with_panel_session(CallToolResult::success(vec![Content::text(text)]))
+        crate::screen::with_panel_session(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
     #[tool(
@@ -2055,7 +2144,7 @@ impl PhoneHandler {
     #[tool(
         annotations(read_only_hint=true,open_world_hint=true),
         description="Read one element's AX value without tapping, focusing, waking or a lease. Give exactly one \
-        identifier or exact label from a fresh read, optionally kind; ambiguity refuses. Use when \
+        element+snapshot, or identifier/exact label (optionally kind); stale or ambiguous targets refuse. Use when \
         phone_elements marks value_truncated or the task needs the full field text. Returns one \
         bounded value with source/completeness; complete means this API did not cut it, not that the \
         app exposes its whole document. A smaller max_utf16 gives truncated:true. Secure fields and \
@@ -2071,18 +2160,18 @@ impl PhoneHandler {
                     // Hosts may show only structuredContent when it exists.
                     // A content-only result keeps the full value visible once
                     // in every output mode, without a competing metadata copy.
-                    return CallToolResult::success(vec![Content::text(body.to_string())]);
+                    return CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
                 }
                 if let Some(body) = response.json.as_ref().filter(|body| body["ok"] == false) {
                     let mut safe = body.clone();
                     if let Some(object) = safe.as_object_mut() { object.remove("value"); }
-                    let mut result = CallToolResult::error(vec![Content::text(safe.to_string())]);
+                    let mut result = CallToolResult::error(vec![ContentBlock::text(safe.to_string())]);
                     result.structured_content = Some(safe);
                     return result;
                 }
-                CallToolResult::error(vec![Content::text("full value contract unavailable; no preview was promoted to a complete value")])
+                CallToolResult::error(vec![ContentBlock::text("full value contract unavailable; no preview was promoted to a complete value")])
             }
-            Err(_) => CallToolResult::error(vec![Content::text("value read failed; no input was sent and no preview was promoted to a complete value")]),
+            Err(_) => CallToolResult::error(vec![ContentBlock::text("value read failed; no input was sent and no preview was promoted to a complete value")]),
         }
     }
 
@@ -2096,19 +2185,18 @@ impl PhoneHandler {
     )]
     async fn phone_subtree(&self, Parameters(params): Parameters<SubtreeParams>) -> CallToolResult {
         match self.daemon.subtree(&params.snapshot, params.element, params.max_depth.unwrap_or(8), params.max_nodes.unwrap_or(500)).await {
-            Ok(body) => CallToolResult::success(vec![Content::text(body)]),
-            Err(error) => CallToolResult::error(vec![Content::text(format!("subtree read failed: {error:#}"))]),
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("subtree read failed: {error:#}"))]),
         }
     }
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "The current screen as text — use instead of screenshots. Rows carry kind, label, identifier, \
-        value, rect, state and a `snapshot` token for phone_tap_element, valid for this read only. \
-        query/limit/selector narrow rows but keep their indexes. Max 200 rows / 32 KiB; an omission \
-        notice means a partial view. `registry` lists saved flows for a newly entered app: prefer \
-        phone_flow_run. `alert` = a system alert is up: use an `alert` step, taps on alerts do not \
-        act. OCR rows: phone_tap their x/y."
+        description = "The current screen as text. read_mode=bounded caps native depth/nodes before serialization \
+        (partial, diagnostic indexes); scope filters the view after reading, since supplies a delta baseline. \
+        Default auto preserves ordinary reads. query/limit/selector keep indexes. Rows carry kind, label, \
+        value, rect and snapshot for indexed taps on complete reads; duplicates include normalized bounds. \
+        registry lists flows; alert requires an alert step. OCR is unsupported in bounded mode."
     )]
     async fn phone_elements(
         &self,
@@ -2117,24 +2205,30 @@ impl PhoneHandler {
             selector,
             limit,
             ocr,
-            include_hidden,
+            include_hidden, scope, since, read_mode, max_depth, max_nodes,
         }): Parameters<ElementsParams>,
     ) -> CallToolResult {
+        let options=iu_core::element_read::Options {scope,since,read_mode,max_depth,max_nodes};
+        if let Err(hint)=options.validate() {return CallToolResult::error(vec![ContentBlock::text(format!("{hint}; no read was sent"))]);}
+        if selector.is_some() && options.since.is_some() {return CallToolResult::error(vec![ContentBlock::text("selector requires a fresh read without since; no read was sent")]);}
         let ocr = match crate::device::ocr_param(ocr.as_deref()) {
             Ok(ocr) => ocr,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
+        if options.read_mode.as_deref()==Some("bounded") && ocr.is_some() {
+            return CallToolResult::error(vec![ContentBlock::text("bounded mode is text-only; omit ocr and request a screenshot separately when needed; no read was sent")]);
+        }
         if let Some(selector) = &selector {
             if let Err(hint) = selector.validate() {
-                return CallToolResult::error(vec![Content::text(format!("invalid selector: {hint}; nothing was sent to the daemon"))]);
+                return CallToolResult::error(vec![ContentBlock::text(format!("invalid selector: {hint}; nothing was sent to the daemon"))]);
             }
         }
         // A narrowed read is not the whole screen: it must not become the
         // no-progress tracker's baseline.
-        let narrowed = query.as_deref().is_some_and(|q| !q.trim().is_empty()) || limit.is_some() || selector.is_some();
+        let narrowed = query.as_deref().is_some_and(|q| !q.trim().is_empty()) || limit.is_some() || selector.is_some() || options.scope.is_some() || options.since.is_some() || options.read_mode.as_deref()==Some("bounded");
         match self
             .daemon
-            .elements_with_selector(query.as_deref(), limit, ocr, selector.as_ref())
+            .elements_with_options(query.as_deref(), limit, ocr, selector.as_ref(), &options)
             .await
         {
             // The daemon adds `registry` on the first read in a newly
@@ -2144,6 +2238,7 @@ impl PhoneHandler {
                 // One line per row for the model; the JSON rides along as
                 // structured content for programs.
                 let mut parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+                if let Some(json) = parsed.as_mut() { crate::compact::add_normalized_bounds(json); }
                 // The daemon decided (image=auto): an image only when the tree
                 // is unusable, fresh and within the response budget. Lift it
                 // out once as image content; the text and the structured copy
@@ -2172,10 +2267,10 @@ impl PhoneHandler {
                 if let Ok(mut tracker) = self.progress.lock() {
                     tracker.note_screen(parsed.as_ref().filter(|_| !narrowed));
                 }
-                let mut content = vec![Content::text(text)];
+                let mut content = vec![ContentBlock::text(text)];
                 if let Some(json) = parsed.as_ref() {
                     if let (Some(png), Some(image)) = (png, json.get("image")) {
-                        content.push(Content::text(format!(
+                        content.push(ContentBlock::text(format!(
                             "image: the daemon's auto image policy attached a screenshot — \
                              source {}, requested at {} and received at {} (ms), after this \
                              snapshot was read, not the same instant{}.",
@@ -2188,14 +2283,14 @@ impl PhoneHandler {
                                 ""
                             },
                         )));
-                        content.push(Content::image(png, "image/png"));
+                        content.push(ContentBlock::image(png, "image/png"));
                     } else if json.get("image_omitted").is_some() {
-                        content.push(Content::text(
+                        content.push(ContentBlock::text(
                             "image_omitted: the screenshot would not fit the response budget; \
                              the text above is complete.",
                         ));
                     } else if json.get("image_unavailable").is_some() {
-                        content.push(Content::text(
+                        content.push(ContentBlock::text(
                             "image_unavailable: the auto image policy requested a screenshot \
                              but the capture failed; the text above is still usable.",
                         ));
@@ -2211,14 +2306,14 @@ impl PhoneHandler {
                     if error.status==reqwest::StatusCode::CONFLICT {
                         if let Ok(body)=serde_json::from_str::<serde_json::Value>(&error.body) {
                             if body.get("error").and_then(serde_json::Value::as_str)==Some("ordinal_unproven") {
-                                let mut result=CallToolResult::error(vec![Content::text(body.to_string())]);
+                                let mut result=CallToolResult::error(vec![ContentBlock::text(body.to_string())]);
                                 result.structured_content=Some(body);
                                 return result;
                             }
                         }
                     }
                 }
-                CallToolResult::error(vec![Content::text(format!(
+                CallToolResult::error(vec![ContentBlock::text(format!(
                     "elements failed: {e:#}. Call phone_status and follow its `hint`; do not retry \
                      in a loop."
                 ))])
@@ -2371,7 +2466,7 @@ impl PhoneHandler {
         let wait_secs = match params.wait_secs {
             None | Some(0) => None,
             Some(secs) if secs > RECONNECT_MAX_WAIT_SECS => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "wait_secs must be between 1 and {RECONNECT_MAX_WAIT_SECS}; nothing was sent"
                 ))]);
             }
@@ -2380,19 +2475,19 @@ impl PhoneHandler {
         let body = match self.daemon.reconnect().await {
             Ok(body) => body,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "reconnect failed: {e:#}"
                 ))])
             }
         };
         let Some(wait_secs) = wait_secs else {
-            return CallToolResult::success(vec![Content::text(body)]);
+            return CallToolResult::success(vec![ContentBlock::text(body)]);
         };
         let wait = self.wait_until_drivable(std::time::Duration::from_secs(wait_secs)).await;
         let reconnect = serde_json::from_str::<serde_json::Value>(&body)
             .unwrap_or(serde_json::Value::String(body));
         let text = serde_json::json!({"reconnect": reconnect, "wait": wait.json}).to_string();
-        CallToolResult::success(vec![Content::text(text)])
+        CallToolResult::success(vec![ContentBlock::text(text)])
     }
 
     #[tool(
@@ -2419,8 +2514,8 @@ impl PhoneHandler {
             .run_start_with_trace(&params.run_id, params.complete_trace.unwrap_or(false), params.trace)
             .await
         {
-            Ok(body) => CallToolResult::success(vec![Content::text(body)]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("run start failed: {e:#}"))]),
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("run start failed: {e:#}"))]),
         }
     }
 
@@ -2430,8 +2525,8 @@ impl PhoneHandler {
     )]
     async fn phone_run_trace(&self, Parameters(params): Parameters<RunTraceParams>) -> CallToolResult {
         match self.daemon.action_trace(&params.run_id).await {
-            Ok(body) => CallToolResult::success(vec![Content::text(body)]),
-            Err(error) => CallToolResult::error(vec![Content::text(format!("trace read failed: {error:#}"))]),
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("trace read failed: {error:#}"))]),
         }
     }
 
@@ -2452,8 +2547,8 @@ impl PhoneHandler {
     async fn phone_run_end(&self, Parameters(params): Parameters<RunEndParams>) -> CallToolResult {
         self.progress_reset();
         match self.daemon.run_end(&params.run_id, params.turn_ids).await {
-            Ok(body) => CallToolResult::success(vec![Content::text(body)]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("run end failed: {e:#}"))]),
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("run end failed: {e:#}"))]),
         }
     }
 
@@ -2525,8 +2620,8 @@ impl PhoneHandler {
     )]
     async fn phone_hold(&self, Parameters(params): Parameters<HoldParams>) -> CallToolResult {
         match self.daemon.hold(params.secs, params.private.unwrap_or(false)).await {
-            Ok(body) => CallToolResult::success(vec![Content::text(body)]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("hold failed: {e:#}"))]),
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("hold failed: {e:#}"))]),
         }
     }
 
@@ -2548,8 +2643,8 @@ impl PhoneHandler {
         // A released lease is a run boundary.
         self.progress_reset();
         match self.daemon.release_owner().await {
-            Ok(body) => CallToolResult::success(vec![Content::text(body)]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("release failed: {e:#}"))]),
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("release failed: {e:#}"))]),
         }
     }
 
@@ -2588,7 +2683,7 @@ impl PhoneHandler {
             .await
         {
             Ok(response) => daemon_read_result(&response),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("login failed: {e:#}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("login failed: {e:#}"))]),
         }
     }
 
@@ -2628,12 +2723,12 @@ impl PhoneHandler {
                 } else {
                     crate::compact::flow_list(&json).unwrap_or_else(|| json.to_string())
                 };
-                let mut result = CallToolResult::success(vec![Content::text(text)]);
+                let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
                 result.structured_content = Some(json);
                 result
             }
             Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("flow list failed: {e:#}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("flow list failed: {e:#}"))])
             }
         }
     }
@@ -2652,14 +2747,14 @@ impl PhoneHandler {
         Parameters(FlowInfoParams { id }): Parameters<FlowInfoParams>,
     ) -> CallToolResult {
         if !crate::registry::valid_flow_id(&id) {
-            return CallToolResult::error(vec![Content::text(format!(
+            return CallToolResult::error(vec![ContentBlock::text(format!(
                 "{id:?} is not a registry id; expected <app>/<flow> lowercase slugs"
             ))]);
         }
         match crate::registry::info(&id) {
-            Ok(detail) => CallToolResult::success(vec![Content::text(detail.to_string())]),
+            Ok(detail) => CallToolResult::success(vec![ContentBlock::text(detail.to_string())]),
             Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("flow info failed: {e:#}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("flow info failed: {e:#}"))])
             }
         }
     }
@@ -2692,29 +2787,29 @@ impl PhoneHandler {
         self.progress_reset();
         let is_file = id.ends_with(".json");
         if !is_file && !crate::registry::valid_flow_id(&id) {
-            return CallToolResult::error(vec![Content::text(format!(
+            return CallToolResult::error(vec![ContentBlock::text(format!(
                 "{id:?} is neither a registry id (<app>/<flow> lowercase slugs) nor a .json flow file"
             ))]);
         }
         let path = match crate::registry::resolve_target(&id) {
             Ok(path) => path,
-            Err(e) => return CallToolResult::error(vec![Content::text(format!("{e:#}"))]),
+            Err(e) => return CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
         };
         let flow = match crate::flow::load_flow(&path) {
             Ok(flow) => flow,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "flow {id} failed validation: {e:#}"
                 ))])
             }
         };
         if let Err(e) = crate::flow::check_input_map(&inputs, &flow.inputs) {
-            return CallToolResult::error(vec![Content::text(format!("{e:#}"))]);
+            return CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]);
         }
         let (compat, _installed) = match crate::flow::compat_gate(&flow, &self.daemon, force).await
         {
             Ok(gate) => gate,
-            Err(e) => return CallToolResult::error(vec![Content::text(format!("{e:#}"))]),
+            Err(e) => return CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
         };
         // One shared execution path with the CLI: the daemon's failure body is
         // kept whole and diagnosed, never reverse-parsed out of an error
@@ -2727,7 +2822,7 @@ impl PhoneHandler {
             // Nothing came back at all — a transport failure, or the flow was
             // refused before dispatch. There is no result to diagnose.
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "flow {id} did not run: {e:#}. Nothing was recorded; check phone_status \
                      and do NOT replay blindly."
                 ))])
@@ -2840,10 +2935,10 @@ impl PhoneHandler {
         };
         match crate::jev::run(&self.daemon, options).await {
             Ok(report) if report["ok"] == true => {
-                CallToolResult::success(vec![Content::text(report.to_string())])
+                CallToolResult::success(vec![ContentBlock::text(report.to_string())])
             }
-            Ok(report) => CallToolResult::error(vec![Content::text(report.to_string())]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("jev did not run: {e:#}"))]),
+            Ok(report) => CallToolResult::error(vec![ContentBlock::text(report.to_string())]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("jev did not run: {e:#}"))]),
         }
     }
 
@@ -2868,18 +2963,18 @@ impl PhoneHandler {
         let response = match self.daemon.flow_draft().await {
             Ok(response) => response,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "flow draft failed: {e:#}"
                 ))])
             }
         };
         let Some(mut draft) = response.json.clone().filter(|_| response.status.is_success()) else {
-            return CallToolResult::error(vec![Content::text(response.body().to_string())]);
+            return CallToolResult::error(vec![ContentBlock::text(response.body().to_string())]);
         };
         if let Some(path) = save_as {
             // Read-only means nothing is written, a local file included.
             if *self.profile == ToolProfile::ReadOnly {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "save_as is not available with {TOOLS_ENV}=readonly; call phone_flow_draft without save_as to get the draft"
                 ))]);
             }
@@ -2889,13 +2984,13 @@ impl PhoneHandler {
                     draft["validation"] = validation;
                 }
                 Err(e) => {
-                    return CallToolResult::error(vec![Content::text(format!(
+                    return CallToolResult::error(vec![ContentBlock::text(format!(
                         "could not save the draft to {path}: {e:#}"
                     ))])
                 }
             }
         }
-        CallToolResult::success(vec![Content::text(draft.to_string())])
+        CallToolResult::success(vec![ContentBlock::text(draft.to_string())])
     }
 
     #[tool(
@@ -2924,13 +3019,13 @@ impl PhoneHandler {
         }): Parameters<FlowPublishParams>,
     ) -> CallToolResult {
         if !confirm {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "phone_flow_publish opens a public pull request; ask the user, then call again with confirm=true",
             )]);
         }
         let path = match crate::contrib::publish_source(&source) {
             Ok(path) => path,
-            Err(e) => return CallToolResult::error(vec![Content::text(format!("{e:#}"))]),
+            Err(e) => return CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
         };
         let options = crate::contrib::PublishOptions {
             id,
@@ -2940,14 +3035,14 @@ impl PhoneHandler {
             draft: false,
         };
         match tokio::task::spawn_blocking(move || crate::contrib::publish(&path, &options)).await {
-            Ok(Ok(report)) => CallToolResult::success(vec![Content::text(
+            Ok(Ok(report)) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string(&report).unwrap_or_default(),
             )]),
             Ok(Err(e)) => {
-                CallToolResult::error(vec![Content::text(format!("publish failed: {e:#}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("publish failed: {e:#}"))])
             }
             Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("publish task failed: {e}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("publish task failed: {e}"))])
             }
         }
     }
@@ -2971,12 +3066,12 @@ impl PhoneHandler {
         Parameters(FlowReportParams { id, note, confirm }): Parameters<FlowReportParams>,
     ) -> CallToolResult {
         if !confirm {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "phone_flow_report opens a public issue; ask the user, then call again with confirm=true",
             )]);
         }
         if !crate::registry::valid_flow_id(&id) {
-            return CallToolResult::error(vec![Content::text(format!(
+            return CallToolResult::error(vec![ContentBlock::text(format!(
                 "{id:?} is not a registry id"
             ))]);
         }
@@ -2987,7 +3082,7 @@ impl PhoneHandler {
                     ..Default::default()
                 });
         if context.result.is_none() && note.as_deref().is_none_or(|n| n.trim().is_empty()) {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "no captured failure for this flow in this session — run it first, or pass a note describing what went wrong",
             )]);
         }
@@ -3008,14 +3103,14 @@ impl PhoneHandler {
             }
         }
         match tokio::task::spawn_blocking(move || crate::contrib::report(&context)).await {
-            Ok(Ok(outcome)) => CallToolResult::success(vec![Content::text(
+            Ok(Ok(outcome)) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string(&outcome).unwrap_or_default(),
             )]),
             Ok(Err(e)) => {
-                CallToolResult::error(vec![Content::text(format!("report failed: {e:#}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("report failed: {e:#}"))])
             }
             Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("report task failed: {e}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("report task failed: {e}"))])
             }
         }
     }
@@ -3035,11 +3130,11 @@ impl PhoneHandler {
     )]
     async fn phone_flow_update(&self) -> CallToolResult {
         match crate::registry::update().await {
-            Ok(report) => CallToolResult::success(vec![Content::text(
+            Ok(report) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string(&report).unwrap_or_default(),
             )]),
             Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("flow update failed: {e:#}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("flow update failed: {e:#}"))])
             }
         }
     }
@@ -3071,7 +3166,7 @@ impl PhoneHandler {
             limit: params.limit,
         };
         let response = match crate::device::logs_call(params.action.as_deref(), filter) {
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
             Ok(crate::device::LogsCall::Read(path)) => {
                 match self.daemon.request_json(reqwest::Method::GET, &path, None).await {
                     Ok(response) => return list_result(&response, crate::device::logs),
@@ -3086,7 +3181,7 @@ impl PhoneHandler {
         };
         match response {
             Ok(response) => rendered_result(&response, crate::device::logs_control),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("logs failed: {e:#}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("logs failed: {e:#}"))]),
         }
     }
 
@@ -3102,7 +3197,7 @@ impl PhoneHandler {
     ) -> CallToolResult {
         let path = match crate::device::crashes_path(name.as_deref(), process.as_deref(), limit) {
             Ok(path) => path,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
         let render = if name.is_some() {
             crate::device::crash_report
@@ -3111,7 +3206,7 @@ impl PhoneHandler {
         };
         match self.daemon.request_json(reqwest::Method::GET, &path, None).await {
             Ok(response) => list_result(&response, render),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("crashes failed: {e:#}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("crashes failed: {e:#}"))]),
         }
     }
 
@@ -3135,7 +3230,7 @@ impl PhoneHandler {
     ) -> CallToolResult {
         let body = match crate::device::location_body(lat, lon, clear.unwrap_or(false)) {
             Ok(body) => body,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
         match self
             .daemon
@@ -3145,7 +3240,7 @@ impl PhoneHandler {
             Ok(response) => {
                 rendered_result(&response, |json| crate::device::location(json, &body))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!(
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "set location failed: {e:#}; whether the phone took it is unknown"
             ))]),
         }
@@ -3172,7 +3267,7 @@ impl PhoneHandler {
     ) -> CallToolResult {
         let body = match crate::device::record_body(&action) {
             Ok(body) => body,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
         let response = match &body {
             Some(body) => {
@@ -3188,7 +3283,7 @@ impl PhoneHandler {
         };
         match response {
             Ok(response) => rendered_result(&response, crate::device::recording),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("record failed: {e:#}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("record failed: {e:#}"))]),
         }
     }
 
@@ -3215,11 +3310,11 @@ impl PhoneHandler {
             fresh.unwrap_or(false),
         ) {
             Ok(body) => body,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
         match self.daemon.install(&body).await {
             Ok(response) => rendered_result(&response, crate::device::installed),
-            Err(e) => CallToolResult::error(vec![Content::text(format!(
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "install failed: {e:#}. Whether the app got installed is unknown: check with \
                  phone_apps (source=installed) before trying again."
             ))]),
@@ -3246,18 +3341,18 @@ impl PhoneHandler {
     ) -> CallToolResult {
         let path = match crate::device::app_notes_path(&bundle) {
             Ok(path) => path,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
         let Some(text) = text else {
             return match self.daemon.request_json(reqwest::Method::GET, &path, None).await {
                 Ok(response) => list_result(&response, crate::device::app_notes),
                 Err(e) => {
-                    CallToolResult::error(vec![Content::text(format!("app notes failed: {e:#}"))])
+                    CallToolResult::error(vec![ContentBlock::text(format!("app notes failed: {e:#}"))])
                 }
             };
         };
         if text.len() > crate::device::NOTES_MAX_BYTES {
-            return CallToolResult::error(vec![Content::text(format!(
+            return CallToolResult::error(vec![ContentBlock::text(format!(
                 "notes are {} bytes; the limit is {} — shorten them. Nothing was saved.",
                 text.len(),
                 crate::device::NOTES_MAX_BYTES
@@ -3269,7 +3364,7 @@ impl PhoneHandler {
             Ok(response) => rendered_result(&response, |json| {
                 (json["ok"] == true).then(|| format!("saved {bytes} bytes of notes for {bundle}"))
             }),
-            Err(e) => CallToolResult::error(vec![Content::text(format!(
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "saving app notes failed: {e:#}"
             ))]),
         }
@@ -3678,7 +3773,7 @@ impl ToolProfile {
                 names.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
             ),
         };
-        Some(CallToolResult::error(vec![Content::text(format!(
+        Some(CallToolResult::error(vec![ContentBlock::text(format!(
             "{name} is not available in this session: {why}. Nothing was sent to the phone. \
              The operator can change {TOOLS_ENV} in the MCP server's environment (all, core, \
              readonly, or a comma list of tool names)."
@@ -3822,10 +3917,15 @@ fn keep_codex_images(mut result: CallToolResult, codex_client: bool) -> CallTool
         })
         .collect::<Vec<_>>();
     if !verdict.is_empty() {
-        result.content.push(Content::text(verdict.join(" ")));
+        result.content.push(ContentBlock::text(verdict.join(" ")));
     }
     result
 }
+
+/// The newest MCP revision served. 2026-07-28 drops `initialize` and the
+/// session with it; the per-session phone owner (`http.rs`) and the client
+/// name the Codex image handling reads both come from that handshake.
+const MAX_PROTOCOL: ProtocolVersion = ProtocolVersion::V_2025_11_25;
 
 #[tool_handler]
 impl ServerHandler for PhoneHandler {
@@ -3833,7 +3933,7 @@ impl ServerHandler for PhoneHandler {
         &self,
         mut request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<CallToolResult, rmcp::ErrorData> {
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         let instance = request.arguments.as_mut().and_then(|args| args.remove("instance"));
         let instance = match instance {
             Some(serde_json::Value::String(name)) if crate::instances::valid_name(&name) => Some(name),
@@ -3845,7 +3945,7 @@ impl ServerHandler for PhoneHandler {
             return Err(rmcp::ErrorData::invalid_params("phone_instances lists all installed instances and takes no instance argument", None));
         }
         if let Some(refusal) = self.profile.refusal(&name) {
-            return Ok(refusal);
+            return Ok(refusal.into());
         }
         let codex_client = context
             .peer
@@ -3864,17 +3964,22 @@ impl ServerHandler for PhoneHandler {
                 Err(stopped) => {
                     let mut result = finish_result(&name, stopped, StructuredMode::from_env());
                     if let Some(instance) = &instance {
-                        result.content.insert(0, Content::text(format!("instance: {instance}")));
+                        result.content.insert(0, ContentBlock::text(format!("instance: {instance}")));
                     }
-                    return Ok(result);
+                    return Ok(result.into());
                 }
             }
         }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(handler, request, context);
-        let mut result = Self::tool_router().call(tcc).await?;
+        // No tool here asks the client for input or starts a task; anything
+        // but a finished result goes back as the router produced it.
+        let mut result = match Self::tool_router().call(tcc).await? {
+            rmcp::model::CallToolResponse::Complete(result) => result,
+            other => return Ok(other),
+        };
         // Last, so a result whose text is the JSON body still starts with it.
         if let Some(note) = reconnected {
-            result.content.push(Content::text(note));
+            result.content.push(ContentBlock::text(note));
         }
         if name == "phone_release_owner" || refused_as_released(&result) {
             // The task ended, or the phone was released under this session
@@ -3886,7 +3991,7 @@ impl ServerHandler for PhoneHandler {
         {
             handler.note_usable(true);
         }
-        result.meta.get_or_insert_with(rmcp::model::Meta::new).0
+        result.meta.get_or_insert_with(rmcp::model::MetaObject::new).0
             .insert("iphone-use/instance".into(), serde_json::json!(instance));
         if let Some(instance) = &instance {
             if name == "phone_status" || name == "phone_screen" {
@@ -3899,9 +4004,9 @@ impl ServerHandler for PhoneHandler {
             codex_client,
         );
         if let Some(instance) = &instance {
-            result.content.insert(0, Content::text(format!("instance: {instance}")));
+            result.content.insert(0, ContentBlock::text(format!("instance: {instance}")));
         }
-        Ok(result)
+        Ok(result.into())
     }
 
     async fn list_tools(
@@ -3909,11 +4014,9 @@ impl ServerHandler for PhoneHandler {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        Ok(rmcp::model::ListToolsResult {
-            tools: listed_tools(&self.profile),
-            meta: None,
-            next_cursor: None,
-        })
+        Ok(rmcp::model::ListToolsResult::with_all_items(listed_tools(
+            &self.profile,
+        )))
     }
 
     async fn list_resources(
@@ -3930,9 +4033,9 @@ impl ServerHandler for PhoneHandler {
         &self,
         request: rmcp::model::ReadResourceRequestParams,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::ReadResourceResult, rmcp::ErrorData> {
+    ) -> Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
         match crate::screen::read(&request.uri) {
-            Some(contents) => Ok(rmcp::model::ReadResourceResult::new(vec![contents])),
+            Some(contents) => Ok(rmcp::model::ReadResourceResult::new(vec![contents]).into()),
             None => Err(rmcp::ErrorData::resource_not_found(
                 format!("unknown resource {}", request.uri),
                 None,
@@ -3940,14 +4043,18 @@ impl ServerHandler for PhoneHandler {
         }
     }
 
-    fn get_info(&self) -> rmcp::model::ServerInfo {
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(&MAX_PROTOCOL))
+    }
+
+    fn get_info(&self) -> rmcp::model::ServerConfig {
         InitializeResult::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
                 .build(),
         )
-            .with_protocol_version(ProtocolVersion::LATEST)
+            .with_protocol_version(MAX_PROTOCOL)
             .with_server_info(Implementation::new(
                 "iphone-use-mcp",
                 env!("CARGO_PKG_VERSION"),
@@ -3984,7 +4091,8 @@ impl ServerHandler for PhoneHandler {
                  live panel; phone_screenshot is one model-visible image; phone_screen_frame belongs only to \
                  the panel. Screenshots only when pixels matter. Diagnostic/install/recording tools are for \
                  tasks that request those capabilities, not ordinary navigation.\n\
-                 4. Verify each step; `retry_safe:false` means never replay.\n\
+                 4. Verify each step; `retry_safe:false` means never replay. One action at a time per phone: \
+                 parallel phone tool calls run in no fixed order and their observations overlap; batch them instead.\n\
                  5. A response carrying `flow_suggestion`, or any finished multi-step task with no flow: \
                  ASK THE USER whether to save it. Only if they agree: phone_flow_draft, fix its todo list, \
                  phone_flow_run the file once, then phone_flow_publish(confirm=true) with their OK.\n\
@@ -4079,7 +4187,7 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
             }
         };
         let encoded_step = match step {
-            PhoneStep::Tap { x, y, after_ms } => {
+            PhoneStep::Tap { x, y, after_ms, confirm_checkout } => {
                 validate_after(after_ms)?;
                 if !x.is_finite()
                     || !y.is_finite()
@@ -4090,7 +4198,9 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                         "steps[{index}] tap coordinates must be finite values from 0 to 1; no action was sent"
                     ));
                 }
-                action_step(serde_json::json!({"type":"tap","x":x,"y":y}), after_ms)
+                let mut action=serde_json::json!({"type":"tap","x":x,"y":y});
+                if confirm_checkout { action["confirm_checkout"]=true.into(); }
+                action_step(action, after_ms)
             }
             PhoneStep::Longpress {
                 x,
@@ -4141,6 +4251,22 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                     serde_json::json!({"type":"multi_longpress", "points":points, "duration_ms":duration_ms}),
                     after_ms,
                 )
+            }
+            PhoneStep::Pinch {
+                x,
+                y,
+                scale,
+                angle,
+                spread,
+                duration_ms,
+                after_ms,
+            } => {
+                validate_after(after_ms)?;
+                let action = serde_json::json!({"type":"pinch","x":x,"y":y,"scale":scale,
+                    "angle":angle,"spread":spread,"duration_ms":duration_ms});
+                iu_core::pinch::Pinch::parse(&action)
+                    .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
+                action_step(action, after_ms)
             }
             PhoneStep::Swipe {
                 x1,
@@ -4296,9 +4422,9 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
             PhoneStep::Shortcut { name, after_ms } => {
                 validate_after(after_ms)?;
                 let name = name.trim().to_ascii_lowercase();
-                if !matches!(name.as_str(), "home" | "spotlight" | "switcher" | "save_screenshot" | "volume_up" | "volume_down") {
+                if !matches!(name.as_str(), "home" | "spotlight" | "lock" | "switcher" | "save_screenshot" | "volume_up" | "volume_down") {
                     return Err(format!(
-                        "steps[{index}] has unsupported shortcut {name:?}; supported: home, spotlight, switcher, save_screenshot, volume_up, volume_down; no action was sent"
+                        "steps[{index}] has unsupported shortcut {name:?}; supported: home, spotlight, lock, switcher, save_screenshot, volume_up, volume_down; no action was sent"
                     ));
                 }
                 action_step(serde_json::json!({"type":"shortcut","name":name}), after_ms)
@@ -4567,6 +4693,10 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                     "poll_ms": poll_ms
                 })
             }
+            PhoneStep::AssertImage { expect } => {
+                expect.validate().map_err(|hint|format!("steps[{index}]: {hint}; no action was sent"))?;
+                serde_json::json!({"kind":"assert_image","expect":expect})
+            }
             PhoneStep::Pause { ms } => {
                 if ms == 0 || ms > MAX_AFTER_MS {
                     return Err(format!(
@@ -4610,7 +4740,7 @@ fn with_structure(
             || json.get("steps").and_then(serde_json::Value::as_array).is_some_and(|steps|
                 steps.iter().any(|step| step.pointer("/system_capture/requested").and_then(serde_json::Value::as_bool) == Some(true)));
         if capture_requested {
-            result.content.insert(0, Content::text("System screenshot requested; saving to Photos is not independently verified. If a full-screen preview is open, inspect it and save that existing image with Done/Save to Photos. Check Photos or its picker; do not take another screenshot to finish the pending save."));
+            result.content.insert(0, ContentBlock::text("System screenshot requested; saving to Photos is not independently verified. If a full-screen preview is open, inspect it and save that existing image with Done/Save to Photos. Check Photos or its picker; do not take another screenshot to finish the pending save."));
         }
         result.structured_content = Some(json);
     }
@@ -4623,9 +4753,9 @@ fn with_structure(
 fn flow_run_result(summary: serde_json::Value, is_error: bool) -> CallToolResult {
     let text = crate::compact::flow_run(&summary).unwrap_or_else(|| summary.to_string());
     let mut result = if is_error {
-        CallToolResult::error(vec![Content::text(text)])
+        CallToolResult::error(vec![ContentBlock::text(text)])
     } else {
-        CallToolResult::success(vec![Content::text(text)])
+        CallToolResult::success(vec![ContentBlock::text(text)])
     };
     result.structured_content = Some(summary);
     result
@@ -4635,7 +4765,7 @@ fn flow_run_result(summary: serde_json::Value, is_error: bool) -> CallToolResult
 /// on. Never says "not sent": that is a claim about the phone we cannot make
 /// once the request left this process.
 fn unknown_action_result(reason: &str, detail: String) -> CallToolResult {
-    let mut result = CallToolResult::error(vec![Content::text(format!(
+    let mut result = CallToolResult::error(vec![ContentBlock::text(format!(
         "outcome unknown: {detail} Do NOT resend automatically — check phone_elements or \
          phone_screenshot to see whether it took effect."
     ))]);
@@ -4652,7 +4782,7 @@ fn unknown_action_result(reason: &str, detail: String) -> CallToolResult {
 /// A mutation this process refused before anything left it. Here — and only
 /// here — re-sending is known to be safe, because nothing was sent.
 fn not_sent_result(reason: &str, detail: String) -> CallToolResult {
-    let mut result = CallToolResult::error(vec![Content::text(detail)]);
+    let mut result = CallToolResult::error(vec![ContentBlock::text(detail)]);
     result.structured_content = Some(serde_json::json!({
         "ok": false,
         "error": reason,
@@ -4689,7 +4819,7 @@ fn daemon_action_result(
         } else {
             plain_success.to_string()
         };
-        return with_structure(CallToolResult::success(vec![Content::text(text)]), response);
+        return with_structure(CallToolResult::success(vec![ContentBlock::text(text)]), response);
     }
     // A refusal the daemon spelled out keeps its own fields — it knows what
     // happened and said so. "Spelled out" means a body that explicitly says
@@ -4700,7 +4830,7 @@ fn daemon_action_result(
     // Shared with the batch entry point so both agree on what counts.
     if response.explicit_refusal() {
         return with_structure(
-            CallToolResult::error(vec![Content::text(response.failure_summary())]),
+            CallToolResult::error(vec![ContentBlock::text(response.failure_summary())]),
             response,
         );
     }
@@ -4736,7 +4866,7 @@ fn daemon_action_result(
 fn daemon_read_result(response: &crate::client::DaemonResponse) -> CallToolResult {
     if !response.ok() {
         return with_structure(
-            CallToolResult::error(vec![Content::text(response.failure_summary())]),
+            CallToolResult::error(vec![ContentBlock::text(response.failure_summary())]),
             response,
         );
     }
@@ -4744,14 +4874,14 @@ fn daemon_read_result(response: &crate::client::DaemonResponse) -> CallToolResul
     // or a scalar is not this endpoint's shape, and attaching it would emit
     // something the protocol does not allow.
     if !response.json.as_ref().is_some_and(serde_json::Value::is_object) {
-        return CallToolResult::error(vec![Content::text(format!(
+        return CallToolResult::error(vec![ContentBlock::text(format!(
             "the daemon answered {} but the body was not a JSON object: {}",
             response.status,
             response.preview()
         ))]);
     }
     with_structure(
-        CallToolResult::success(vec![Content::text(response.preview())]),
+        CallToolResult::success(vec![ContentBlock::text(response.preview())]),
         response,
     )
 }
@@ -4776,9 +4906,9 @@ fn list_result(
                     == Some("app_changed") =>
         {
             let result = if response.ok() {
-                CallToolResult::success(vec![Content::text(text)])
+                CallToolResult::success(vec![ContentBlock::text(text)])
             } else {
-                CallToolResult::error(vec![Content::text(text)])
+                CallToolResult::error(vec![ContentBlock::text(text)])
             };
             with_structure(result, response)
         }
@@ -4795,7 +4925,7 @@ fn rendered_result(
 ) -> CallToolResult {
     if response.confirms_action() {
         if let Some(text) = response.json.as_ref().and_then(render) {
-            return with_structure(CallToolResult::success(vec![Content::text(text)]), response);
+            return with_structure(CallToolResult::success(vec![ContentBlock::text(text)]), response);
         }
     }
     daemon_read_result(response)
@@ -4899,6 +5029,27 @@ mod tests {
     }
 
     #[test]
+    fn pinch_steps_default_the_centre_and_refuse_a_scale_that_zooms_nothing() {
+        let encode = |v| phone_steps_request(vec![serde_json::from_value::<PhoneStep>(v).unwrap()]);
+        let request = encode(serde_json::json!({"kind":"pinch","scale":0.7})).unwrap();
+        let action = &request["steps"][0]["action"];
+        assert_eq!(action["type"], "pinch");
+        assert_eq!(action["x"], 0.5);
+        assert_eq!(action["y"], 0.5);
+        assert_eq!(action["scale"], 0.7);
+        assert_eq!(action["duration_ms"], 500);
+        for bad in [
+            serde_json::json!({"kind":"pinch","scale":1.0}),
+            serde_json::json!({"kind":"pinch","scale":9}),
+            serde_json::json!({"kind":"pinch","scale":1.4,"x":1.5}),
+            serde_json::json!({"kind":"pinch","scale":1.4,"duration_ms":10000}),
+        ] {
+            assert!(encode(bad).is_err());
+        }
+        assert!(serde_json::from_value::<PhoneStep>(serde_json::json!({"kind":"pinch"})).is_err());
+    }
+
+    #[test]
     fn multi_hold_steps_validate_all_fingers_before_dispatch() {
         let encode = |v| phone_steps_request(vec![serde_json::from_value::<PhoneStep>(v).unwrap()]);
         let action = serde_json::json!({"kind":"multi_longpress", "points":[
@@ -4929,8 +5080,8 @@ mod tests {
 
     fn image_verdict_result() -> CallToolResult {
         let mut result = CallToolResult::error(vec![
-            Content::text("Screenshot after failure · retry_safe:true"),
-            Content::image("cG5n", "image/png"),
+            ContentBlock::text("Screenshot after failure · retry_safe:true"),
+            ContentBlock::image("cG5n", "image/png"),
         ]);
         result.structured_content = Some(serde_json::json!({
             "ok": false, "error": "x", "outcome": "not_sent",
@@ -4948,7 +5099,7 @@ mod tests {
         );
         let mut expected = shaped.clone();
         expected.structured_content = None;
-        expected.content.push(Content::text(
+        expected.content.push(ContentBlock::text(
             "ok:false error:\"x\" outcome:\"not_sent\" retry_safe:true hint:\"try again\"",
         ));
         let adapted = keep_codex_images(shaped, is_codex_client("codex-mcp-client"));
@@ -5006,14 +5157,14 @@ mod tests {
     fn codex_image_device_text_does_not_suppress_verdict() {
         for mode in [StructuredMode::Slim, StructuredMode::Full] {
             let mut result = CallToolResult::success(vec![
-                Content::text("#0 [StaticText] \"Status ok:true now\""),
-                Content::image("cG5n", "image/png"),
+                ContentBlock::text("#0 [StaticText] \"Status ok:true now\""),
+                ContentBlock::image("cG5n", "image/png"),
             ]);
             result.structured_content = Some(serde_json::json!({"ok": true}));
             let shaped = finish_result("phone_screenshot", result, mode);
             let mut expected = shaped.clone();
             expected.structured_content = None;
-            expected.content.push(Content::text("ok:true"));
+            expected.content.push(ContentBlock::text("ok:true"));
             let adapted = keep_codex_images(shaped, true);
             assert_eq!(
                 serde_json::to_vec(&adapted).unwrap(),
@@ -5149,6 +5300,56 @@ mod tests {
         (format!("http://{address}"), task)
     }
 
+    fn scripted_daemon_capturing_body(
+        status: &str,
+        body: Vec<u8>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<String>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let status = status.to_string();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_slot = captured.clone();
+        let task = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).ok();
+                        stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                            .ok();
+                        stream
+                            .set_write_timeout(Some(std::time::Duration::from_secs(10)))
+                            .ok();
+                        let mut request = [0_u8; 8_192];
+                        let n = stream.read(&mut request).unwrap_or(0);
+                        let raw = String::from_utf8_lossy(&request[..n]);
+                        let req_body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        *captured_slot.lock().unwrap() = req_body.to_string();
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        return;
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        (format!("http://{address}"), captured, task)
+    }
+
     #[test]
     fn volume_shortcuts_are_sent_to_the_selected_daemon() {
         for name in ["volume_up", "volume_down"] {
@@ -5278,6 +5479,7 @@ mod tests {
             x: 0.5,
             y: 0.5,
             observe: Some(true),
+            confirm_checkout: false,
         })));
         task.join().unwrap();
 
@@ -5311,7 +5513,7 @@ mod tests {
             "hint":"The element did not supply a complete AX attribute; do not infer empty or null.","value":"PREVIEW"});
         let (url,task)=scripted_daemon("501 Not Implemented",body.to_string().into_bytes());
         let result=block(handler_for(&url).phone_read_value(Parameters(ReadValueParams {
-            identifier:Some("field-a".into()),label:None,kind:None,max_utf16:None,
+            identifier:Some("field-a".into()),..Default::default()
         })));
         task.join().unwrap();
         for mode in [StructuredMode::Full,StructuredMode::Slim,StructuredMode::Off] {
@@ -5350,6 +5552,38 @@ mod tests {
         assert_eq!(request["steps"][0]["action"]["name"], "save_screenshot");
     }
 
+    #[test]
+    fn lock_shortcut_accepted_by_tool_and_batch_validation() {
+        let (url, task) = scripted_daemon("200 OK", br#"{"ok":true,"transport":"runner"}"#.to_vec());
+        let result = block(handler_for(&url).phone_shortcut(Parameters(ShortcutParams {
+            name: "lock".into(),
+            observe: Some(false),
+        })));
+        task.join().unwrap();
+        assert_ne!(result.is_error, Some(true));
+
+        let step: PhoneStep =
+            serde_json::from_value(serde_json::json!({"kind":"shortcut","name":"lock"})).unwrap();
+        let request = phone_steps_request(vec![step]).unwrap();
+        assert_eq!(request["steps"][0]["action"]["name"], "lock");
+
+        let (url, seen_body, task) = scripted_daemon_capturing_body(
+            "200 OK",
+            br#"{"ok":true,"completed":2,"applied_actions":1,"steps":[{"index":0,"kind":"action","ok":true},{"index":1,"kind":"pause","ok":true}]}"#.to_vec(),
+        );
+        let result = block(handler_for(&url).phone_run_steps(Parameters(RunStepsParams {
+            steps: vec![
+                serde_json::from_value(serde_json::json!({"kind":"shortcut","name":" LOCK "})).unwrap(),
+                serde_json::from_value(serde_json::json!({"kind":"pause","ms":50})).unwrap(),
+            ],
+            observe: None,
+        })));
+        task.join().unwrap();
+        assert_ne!(result.is_error, Some(true));
+        let sent: serde_json::Value = serde_json::from_str(&seen_body.lock().unwrap()).unwrap();
+        assert!(sent.get("observe").is_none(), "terminal lock batch should not default observe=true: {sent}");
+    }
+
     /// With `observe:false` the result stays the short string callers
     /// already parse, and the request must not have asked for a delta.
     #[test]
@@ -5364,11 +5598,53 @@ mod tests {
             x: 0.5,
             y: 0.5,
             observe: Some(false),
+            confirm_checkout: false,
         })));
         task.join().unwrap();
 
         assert_ne!(result.is_error, Some(true));
         assert_eq!(text_of(&result), "ok");
+    }
+
+    #[test]
+    fn the_known_auth_rate_limit_is_not_an_unknown_action_or_batch() {
+        for batch in [false, true] {
+            let (url, task) = scripted_daemon("429 Too Many Requests", b"too many attempts".to_vec());
+            let handler = handler_for(&url);
+            let result = if batch {
+                block(handler.phone_run_steps(Parameters(serde_json::from_value(serde_json::json!({
+                    "steps":[{"kind":"tap","x":0.5,"y":0.5}]
+                })).unwrap())))
+            } else {
+                block(handler.phone_tap(Parameters(TapParams { x:0.5, y:0.5, observe:None, confirm_checkout:false })))
+            };
+            task.join().unwrap();
+            let value = result.structured_content.unwrap();
+            assert_eq!(value["error"], "auth_rate_limited");
+            assert_eq!(value["outcome"], "not_sent");
+            assert_eq!(value["retry_safe"], true);
+        }
+    }
+
+    #[test]
+    fn an_unrecognized_429_body_does_not_authorize_replay() {
+        for body in [b"upstream error".to_vec(), br#"{"ok":false,"error":"outcome_unknown","outcome":"unknown","retry_safe":false}"#.to_vec()] {
+            let (url, task) = scripted_daemon("429 Too Many Requests", body);
+            let result = block(handler_for(&url).phone_tap(Parameters(TapParams { x:0.5, y:0.5, observe:None, confirm_checkout:false })));
+            task.join().unwrap();
+            assert_eq!(result.structured_content.unwrap()["retry_safe"], false);
+        }
+    }
+
+    #[test]
+    fn apps_query_can_be_omitted_to_list_installed_apps() {
+        let params: AppsParams = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(params.query.is_empty());
+        let (url, task) = scripted_daemon("200 OK", br#"{"apps":[{"bundle":"com.example.notes","name":"Notes"}]}"#.to_vec());
+        let result = block(handler_for(&url).phone_apps(Parameters(params)));
+        task.join().unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(result.structured_content.unwrap()["apps"][0]["bundle"], "com.example.notes");
     }
 
     /// A refusal must arrive with the fields a caller decides on, not as prose.
@@ -5384,6 +5660,7 @@ mod tests {
             x: 0.5,
             y: 0.5,
             observe: None,
+            confirm_checkout: false,
         })));
         task.join().unwrap();
 
@@ -5418,6 +5695,7 @@ mod tests {
                 x: 0.5,
                 y: 0.5,
                 after_ms: 0,
+                confirm_checkout: false,
             }],
             observe: None,
         })));
@@ -5554,6 +5832,7 @@ mod tests {
             x: 0.5,
             y: 0.5,
             observe: None,
+            confirm_checkout: false,
         })));
         task.join().unwrap();
 
@@ -5586,6 +5865,7 @@ mod tests {
                 x: 0.5,
                 y: 0.5,
                 observe: None,
+                confirm_checkout: false,
             })));
             task.join().unwrap();
 
@@ -6588,9 +6868,9 @@ mod tests {
         assert!(!reconnect_on_use("phone_flow_run", args(serde_json::json!({"id": "Not A Flow"})).as_ref()));
         assert!(reconnect_on_use("phone_elements", None));
         assert!(!may_reconnect_for_use(&status(serde_json::json!({"screen_private_secs": 30})), "me"));
-        let refused = CallToolResult::error(vec![Content::text(r#"{"ok":false,"error":"released","reconnecting":false}"#)]);
+        let refused = CallToolResult::error(vec![ContentBlock::text(r#"{"ok":false,"error":"released","reconnecting":false}"#)]);
         assert!(refused_as_released(&refused));
-        assert!(!refused_as_released(&CallToolResult::success(vec![Content::text(r#"{"released":true}"#)])));
+        assert!(!refused_as_released(&CallToolResult::success(vec![ContentBlock::text(r#"{"released":true}"#)])));
     }
 
     #[test]
@@ -6850,7 +7130,7 @@ mod tests {
 
     #[test]
     fn a_slim_structure_keeps_how_far_a_replacement_got() {
-        let mut result = CallToolResult::error(vec![Content::text("FAILED set_value")]);
+        let mut result = CallToolResult::error(vec![ContentBlock::text("FAILED set_value")]);
         result.structured_content = Some(serde_json::json!({
             "ok": false,
             "error": "outcome_unknown",
@@ -6867,7 +7147,7 @@ mod tests {
 
     #[test]
     fn a_slim_structure_keeps_the_verdict_and_the_summary_only() {
-        let mut result = CallToolResult::error(vec![Content::text("FAILED x · step 2 of 2")]);
+        let mut result = CallToolResult::error(vec![ContentBlock::text("FAILED x · step 2 of 2")]);
         result.structured_content = Some(serde_json::json!({
             "ok": false,
             "retry_safe": false,
@@ -6899,7 +7179,7 @@ mod tests {
 
     #[test]
     fn a_result_whose_text_is_the_body_keeps_its_structure() {
-        let mut result = CallToolResult::success(vec![Content::text(r#"{"ok":true,"a":{"b":1}}"#)]);
+        let mut result = CallToolResult::success(vec![ContentBlock::text(r#"{"ok":true,"a":{"b":1}}"#)]);
         result.structured_content = Some(serde_json::json!({"ok": true, "a": {"b": 1}}));
         let slim = shape_structured(result.clone(), StructuredMode::Slim);
         assert_eq!(slim.structured_content, result.structured_content);

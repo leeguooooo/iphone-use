@@ -202,7 +202,7 @@ extension RunnerTests {
   /// The foreground app's tree with live AX elements on every node.
   func foregroundTree(_ target: Foreground? = nil) throws -> UINode {
     let target = target ?? foreground()
-    if let element = target.element {
+    if let element = try target.checkedElement() {
       let tree = IPURBridge.runnerTree(
         forAXElement: element, maxDepth: Self.defaultMaxDepth, maxNodes: Self.defaultMaxNodes,
         extensionCallLimit: Self.defaultExtensionCalls,
@@ -212,7 +212,7 @@ extension RunnerTests {
       }
       NSLog("ipu-runner: element tree via private AX failed: %@", tree[IPURTreeErrorKey] as? String ?? "?")
     }
-    let application = target.application
+    let application = try target.checkedApplication()
     var snapshot: XCUIElementSnapshot?
     var failure: Error?
     IPURBridge.performWithoutQuiescence(application) {
@@ -270,7 +270,8 @@ extension RunnerTests {
     guard let ax = stored.axElement else {
       throw RunnerError(status: 501, code: "unsupported operation", message: "element has no live AX handle")
     }
-    guard stored.pid > 0, IPURBridge.pid(forAXElement: ax) == stored.pid else { throw RunnerError.staleElement(id) }
+    guard ElementOwnership.live(current: IPURBridge.pid(forAXElement: ax), app: stored.pid,
+        registered: elements.owner(id)) else { throw RunnerError.staleElement(id) }
     return stored
   }
 
@@ -403,7 +404,8 @@ extension RunnerTests {
     IPURBridge.invalidateRequestCache()
     elements.prune()
     let current = try freshNode(token)
-    guard let ax = current.axElement, IPURBridge.pid(forAXElement: ax) == original.pid else {
+    guard let ax = current.axElement, ElementOwnership.live(current: IPURBridge.pid(forAXElement: ax),
+        app: original.pid, registered: elements.owner(token)) else {
       throw RunnerError.failed("replacement original AX process unavailable")
     }
     if let refusal = InputTargetCheck.replacementRefusal(original: original, current: current,
@@ -517,8 +519,8 @@ extension RunnerTests {
     return .value(["token": token])
   }
 
-  private func checkInputTarget(_ node: UINode) throws {
-    if let reason = InputTargetCheck.refusal(type: node.type, focused: node.isFocused,
+  private func checkInputTarget(_ node: UINode, requireFocus: Bool = true) throws {
+    if let reason = InputTargetCheck.refusal(type: node.type, focused: node.isFocused || !requireFocus,
         enabled: node.isEnabled, pid: node.pid, foregroundPID: foreground().pid,
         live: node.axElement != nil) {
       throw RunnerError.invalidArgument("\(reason); nothing was sent")
@@ -528,13 +530,13 @@ extension RunnerTests {
     }
   }
 
-  private func checkedInputTarget(_ token: String) throws -> UINode {
+  private func checkedInputTarget(_ token: String, requireFocus: Bool = true) throws -> UINode {
     IPURBridge.invalidateRequestCache()
     elements.prune()
     guard inputBinding == token, let node = try? freshNode(token) else {
       throw RunnerError.invalidArgument("input_target_expired_or_invalidated; nothing was sent")
     }
-    try checkInputTarget(node)
+    try checkInputTarget(node, requireFocus: requireFocus)
     return node
   }
 
@@ -543,16 +545,45 @@ extension RunnerTests {
     if (text.contains("\n") || text.contains("\r")), node.type != "XCUIElementTypeTextView" {
       throw RunnerError.invalidArgument("newline_requires_multiline_field; nothing was sent")
     }
-    let path = try typeIntoFocus(text, frequency: frequency, mapKeys: false, targetPID: node.pid)
-    // This check follows dispatch: failure is uncertain, never a not-sent receipt.
-    let after: UINode
-    do { after = try checkedInputTarget(token) }
-    catch {
-      inputBinding = nil
-      throw RunnerError.failed("input target changed during typing; text outcome unknown; do not retry input")
+    let keyboard = text.isEmpty ? KeyboardSettle.Verdict.absent : waitForKeyboard()
+    if keyboard == .wait {
+      throw Self.keyboardNotReady
     }
-    elements.renew(token, node: after)
-    return .value(NSNull(), headers: ["X-IPU-Gesture": path])
+    let before = Self.completeText(try? fullElementValue(token, limit: 32768))
+    let path = try typeIntoFocus(text, frequency: frequency, mapKeys: false, targetPID: node.pid)
+    // Only re-read the original bound field; never refocus, reselect or type
+    // again. An OTP flow may legitimately move focus after accepting the text.
+    var now: String?
+    for sample in 0..<4 {
+      if sample > 0 { Thread.sleep(forTimeInterval: 0.1) }
+      let after: UINode
+      do { after = try checkedInputTarget(token, requireFocus: false) }
+      catch {
+        inputBinding = nil
+        throw RunnerError.failed("input target changed during typing; text outcome unknown; do not retry input")
+      }
+      elements.renew(token, node: after)
+      now = Self.completeText(try? fullElementValue(token, limit: 32768))
+      if let now, TypedTextCheck.landed(typed: text, before: before ?? "", after: now) {
+        return .value(["verified": true], headers: ["X-IPU-Gesture": path, "X-IPU-Keyboard": keyboard.rawValue])
+      }
+    }
+    if let before, let now {
+      throw RunnerError.failed(
+        "text_short: typed \(text.count) characters but the original field did not match (length change \(now.count - before.count)); text outcome unknown; read the field before typing again")
+    }
+    throw RunnerError.failed("text_unverified: original field value unavailable after typing; text outcome unknown; read before typing again")
+  }
+
+  /// Refused before any key: the daemon reads "nothing was sent" as safe to retry.
+  static let keyboardNotReady = RunnerError(
+    status: 400, code: "invalid element state",
+    message: "keyboard_not_ready: the keyboard was still coming up after 2.5 s; nothing was sent")
+
+  /// A full value read's text when it is complete; nil when it cannot prove anything.
+  static func completeText(_ value: [String: Any]?) -> String? {
+    guard let value, value["complete"] as? Bool == true else { return nil }
+    return value["value"] as? String
   }
 
   // MARK: - Element reads
@@ -833,6 +864,10 @@ extension RunnerTests {
       throw RunnerError.invalidArgument("'value' or 'text' is required")
     }
     let (before, focused) = try focusForTyping(id)
+    let keyboard = text.isEmpty ? KeyboardSettle.Verdict.absent : waitForKeyboard()
+    if keyboard == .wait {
+      throw Self.keyboardNotReady
+    }
     let path = try typeIntoFocus(text, frequency: UInt((body["frequency"] as? NSNumber)?.intValue ?? 60))
     // An element that never reported focus (a web field) must show the text afterwards; otherwise
     // the keystrokes went to some other field and success would be a lie.
@@ -840,7 +875,42 @@ extension RunnerTests {
       throw RunnerError.failed(
         "typed into the focused field, but element \(id) did not report focus and its value did not change; the text may have gone to another field")
     }
-    return .value(NSNull(), headers: ["X-IPU-Gesture": path])
+    return .value(NSNull(), headers: ["X-IPU-Gesture": path, "X-IPU-Keyboard": keyboard.rawValue])
+  }
+
+  /// The keyboard frame as the trees show it (the app's, then SpringBoard's), else XCTest's query.
+  private func keyboardFrame() -> CGRect? {
+    if let root = try? foregroundTree() {
+      if let node = root.descendants().first(where: { $0.type == "XCUIElementTypeKeyboard" }) { return node.rect }
+      if let node = springBoardTreeIfRelevant(foregroundPID: root.pid)?
+        .descendants().first(where: { $0.type == "XCUIElementTypeKeyboard" }) {
+        return node.rect
+      }
+    }
+    let application = foreground().application
+    var frame: CGRect?
+    IPURBridge.performWithoutQuiescence(application) {
+      _ = IPURBridge.catchException {
+        let keyboard = application.keyboards.firstMatch
+        if keyboard.exists { frame = keyboard.frame }
+      }
+    }
+    return frame
+  }
+
+  /// Waits, before any key is sent, for an arriving keyboard to settle (see `KeyboardSettle`).
+  /// Returns `.wait` when it never did within `timeout`; nothing has been typed then.
+  func waitForKeyboard(timeout: TimeInterval = 2.5) -> KeyboardSettle.Verdict {
+    var settle = KeyboardSettle()
+    let start = Date()
+    while true {
+      let frame = keyboardFrame()
+      let elapsed = Date().timeIntervalSince(start)
+      let verdict = settle.observe(frame, elapsed: elapsed)
+      if verdict != .wait { return verdict }
+      if elapsed >= timeout { return .wait }
+      RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+    }
   }
 
   private func clearElement(_ id: String, _ request: HTTPRequest) throws -> HTTPResponse {
@@ -853,6 +923,8 @@ extension RunnerTests {
     }
     var node = try focusForTyping(id).node
     var remaining = Self.clearableCount(node)
+    // Deletes sent while the keyboard slides in are dropped like any other key.
+    if remaining > 0, waitForKeyboard() == .wait { throw Self.keyboardNotReady }
     for _ in 0..<3 where remaining > 0 {
       _ = try typeIntoFocus(String(repeating: XCUIKeyboardKey.delete.rawValue, count: min(remaining, 500)), frequency: 120)
       guard let fresh = try? freshNode(id) else { break }
@@ -1325,8 +1397,12 @@ extension RunnerTests {
       }
       return try boundKeys(text, token: token, frequency: frequency)
     }
+    let keyboard = text.isEmpty ? KeyboardSettle.Verdict.absent : waitForKeyboard()
+    if keyboard == .wait {
+      throw Self.keyboardNotReady
+    }
     let path = try typeIntoFocus(text, frequency: frequency)
-    return .value(NSNull(), headers: ["X-IPU-Gesture": path])
+    return .value(NSNull(), headers: ["X-IPU-Gesture": path, "X-IPU-Keyboard": keyboard.rawValue])
   }
 
   private func dismissKeyboard(_ request: HTTPRequest) throws -> HTTPResponse {
@@ -1409,9 +1485,13 @@ extension RunnerTests {
     case nil: throw RunnerError.failed("the lock state could not be read; nothing was pressed")
     case true?: break
     }
-    // A set passcode cannot be entered from here: say so without pressing anything, so a dark
-    // phone is not lit up just to show its keypad.
-    if IPURBridge.screenLockStatus()?["passcodeEnabled"]?.boolValue == true {
+    // A set or unreadable passcode cannot be entered from here: fail closed without pressing
+    // anything, so a dark phone is not lit up just to show its keypad.
+    guard let passcodeEnabled = IPURBridge.screenLockStatus()?["passcodeEnabled"]?.boolValue else {
+      throw RunnerError(status: 409, code: "unknown error",
+                        message: "passcode_status_unknown: could not verify whether a passcode is set; nothing was pressed")
+    }
+    if passcodeEnabled {
       throw RunnerError(status: 409, code: "unknown error",
                         message: "passcode_required: a passcode is set on this iPhone, so it cannot be unlocked remotely; unlock it in hand")
     }

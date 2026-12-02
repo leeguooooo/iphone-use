@@ -10,6 +10,30 @@ final class StateWindow: UIWindow {
   }
 }
 
+// A menu-dispatch oracle: standard UIKit menu selectors are intercepted only
+// in this explicit mode; never call the system clipboard for the probe.
+final class MenuProbeField: UITextField {
+  var interceptMenu = false
+  var menuActions: [String:Int] = [:]
+  var menuChanged: (() -> Void)?
+  override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+    if interceptMenu && [#selector(cut(_:)),#selector(copy(_:)),#selector(paste(_:))].contains(action) { return true }
+    return super.canPerformAction(action, withSender: sender)
+  }
+  override func cut(_ sender: Any?) {
+    if !interceptMenu { super.cut(sender); return }
+    menuActions["cut",default:0] += 1; menuChanged?()
+  }
+  override func copy(_ sender: Any?) {
+    if !interceptMenu { super.copy(sender); return }
+    menuActions["copy",default:0] += 1; menuChanged?()
+  }
+  override func paste(_ sender: Any?) {
+    if !interceptMenu { super.paste(sender); return }
+    menuActions["paste",default:0] += 1; menuChanged?()
+  }
+}
+
 final class StateController: UIViewController, UITextFieldDelegate {
   let runID: String
   let controllerID = UUID().uuidString
@@ -17,8 +41,13 @@ final class StateController: UIViewController, UITextFieldDelegate {
   let disabled = UIButton(type: .system)
   let selected = UIButton(type: .system)
   let unselected = UIButton(type: .system)
-  let field = UITextField()
+  let field = MenuProbeField()
+  var menuSequence = 0
+  var menuReceipt: [String:Any]?
   let otherField = UITextField()
+  let multiline = UITextView()
+  var multilineSequence = 0
+  var multilineFocusReceipt: [String:Any]?
   var returnEvents = 0
   var sequence = 0
   var focusReceipt: [String:Any]?
@@ -48,6 +77,7 @@ final class StateController: UIViewController, UITextFieldDelegate {
     field.autocorrectionType = .no
     field.autocapitalizationType = .none
     field.delegate = self
+    field.menuChanged = { [weak self] in self?.save() }
     view.addSubview(field)
     otherField.frame = CGRect(x:20,y:435,width:330,height:50)
     otherField.borderStyle = .roundedRect
@@ -56,6 +86,12 @@ final class StateController: UIViewController, UITextFieldDelegate {
     otherField.autocorrectionType = .no
     otherField.autocapitalizationType = .none
     view.addSubview(otherField)
+    multiline.frame = CGRect(x:20,y:100,width:330,height:220)
+    multiline.accessibilityIdentifier = "state.multiline"
+    multiline.autocorrectionType = .no
+    multiline.autocapitalizationType = .none
+    multiline.isHidden = true
+    view.addSubview(multiline)
   }
   func textFieldShouldReturn(_ textField: UITextField) -> Bool {
     returnEvents += 1
@@ -71,6 +107,48 @@ final class StateController: UIViewController, UITextFieldDelegate {
     return ["focused":input.isFirstResponder,"characters":text.unicodeScalars.count,
       "utf16_length":text.utf16.count,"sha256":digest,"selection_location":location,"selection_length":length]
   }
+  func multilineState() -> [String:Any] {
+    let text = multiline.text ?? ""
+    return ["focused":multiline.isFirstResponder,"hidden":multiline.isHidden,
+      "characters":text.unicodeScalars.count,"utf16_length":text.utf16.count,
+      "newlines":text.filter { $0 == "\n" }.count,
+      "sha256":SHA256.hash(data:Data(text.utf8)).map {String(format:"%02x",$0)}.joined()]
+  }
+  func consumeMultilineCommand() {
+    guard let bytes = try? Data(contentsOf:documents.appendingPathComponent("multiline-command.json")),
+          let command = (try? JSONSerialization.jsonObject(with:bytes)) as? [String:Any],
+          command["run_id"] as? String == runID,
+          command["pid"] as? Int == Int(ProcessInfo.processInfo.processIdentifier),
+          let next = command["sequence"] as? Int, next > multilineSequence,
+          let focused = command["focused"] as? Bool else { return }
+    multilineSequence = next
+    let before = multiline.isFirstResponder
+    if focused { multiline.isHidden = false }
+    let acknowledged = focused ? multiline.becomeFirstResponder() : multiline.resignFirstResponder()
+    multilineFocusReceipt = ["sequence":next,"requested":focused,"acknowledged":acknowledged,
+      "before":before,"after":multiline.isFirstResponder]
+    save()
+  }
+  func consumeMenuCommand() {
+    guard let bytes = try? Data(contentsOf:documents.appendingPathComponent("menu-command.json")),
+          let command = (try? JSONSerialization.jsonObject(with:bytes)) as? [String:Any],
+          command["run_id"] as? String == runID,
+          command["pid"] as? Int == Int(ProcessInfo.processInfo.processIdentifier),
+          let next = command["sequence"] as? Int, next > menuSequence else { return }
+    menuSequence = next
+    field.interceptMenu = true
+    field.frame = CGRect(x:20,y:300,width:330,height:200)
+    field.text = "native menu dispatch oracle"
+    let focused = field.becomeFirstResponder()
+    field.selectedTextRange = field.textRange(from:field.beginningOfDocument,to:field.endOfDocument)
+    menuReceipt = ["sequence":next,"acknowledged":focused,"focused":field.isFirstResponder]
+    DispatchQueue.main.asyncAfter(deadline:.now()+0.5) { [weak self] in
+      guard let self, self.menuSequence == next, self.field.isFirstResponder else { return }
+      let rect = CGRect(x:self.field.bounds.midX,y:self.field.bounds.midY,width:1,height:1)
+      UIMenuController.shared.showMenu(from:self.field,rect:rect)
+    }
+    save()
+  }
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
     appeared = true
@@ -78,6 +156,8 @@ final class StateController: UIViewController, UITextFieldDelegate {
       guard let self else { return }
       self.tick += 1
       self.consumeCommand()
+      self.consumeMultilineCommand()
+      self.consumeMenuCommand()
       self.save()
     }
     save()
@@ -126,6 +206,10 @@ final class StateController: UIViewController, UITextFieldDelegate {
       ],
     ]
     var result = state
+    result["menu_actions"] = field.menuActions
+    if let menuReceipt { result["menu_command"] = menuReceipt }
+    result["multiline"] = multilineState()
+    if let multilineFocusReceipt { result["multiline_focus_command"] = multilineFocusReceipt }
     if let focusReceipt { result["focus_command"] = focusReceipt }
     if let bytes = try? JSONSerialization.data(withJSONObject:result) {
       try? bytes.write(to:documents.appendingPathComponent("state-oracle.json"),options:.atomic)

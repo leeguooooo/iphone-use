@@ -178,6 +178,9 @@ pub struct RunnerTransitionToken {
 #[derive(Debug)]
 pub struct RunnerLifecycle {
     state: std::sync::atomic::AtomicU64,
+    /// Lifecycle generation whose authorized reconnect armed bring-up unlock
+    /// (`0` when none). Only matching-generation completions may consume it.
+    bringup_unlock_generation: std::sync::atomic::AtomicU64,
     /// Serialises phase changes with evidence published under a token.
     ///
     /// Checking ownership and then writing shared health is a TOCTOU: the
@@ -194,6 +197,7 @@ impl RunnerLifecycle {
     pub fn new() -> Self {
         Self {
             state: std::sync::atomic::AtomicU64::new(RunnerLifecycleTransition::Active as u64),
+            bringup_unlock_generation: std::sync::atomic::AtomicU64::new(0),
             gate: Mutex::new(()),
         }
     }
@@ -223,9 +227,53 @@ impl RunnerLifecycle {
         Self::decode(self.state.load(std::sync::atomic::Ordering::Acquire)).1
     }
 
+    fn state_snapshot(&self) -> (u64, RunnerLifecycleTransition) {
+        Self::decode(self.state.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     fn active_stamp(&self) -> Option<u64> {
         let state = self.state.load(std::sync::atomic::Ordering::Acquire);
         (Self::decode(state).1 == RunnerLifecycleTransition::Active).then_some(state)
+    }
+
+    fn matches_active_stamp(&self, stamp: Option<u64>) -> bool {
+        let Some(stamp) = stamp else {
+            return false;
+        };
+        let (_, phase) = Self::decode(stamp);
+        phase == RunnerLifecycleTransition::Active
+            && self.state.load(std::sync::atomic::Ordering::Acquire) == stamp
+    }
+
+    fn is_same_non_releasing_generation(&self, generation: u64) -> bool {
+        let (cur_generation, phase) = self.state_snapshot();
+        cur_generation == generation && phase != RunnerLifecycleTransition::Releasing
+    }
+
+    fn has_bringup_unlock(&self, generation: u64) -> bool {
+        generation != 0
+            && self
+                .bringup_unlock_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                == generation
+    }
+
+    fn clear_bringup_unlock_for_generation(&self, generation: u64) {
+        if generation != 0 {
+            let _ = self.bringup_unlock_generation.compare_exchange(
+                generation,
+                0,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            );
+        }
+    }
+
+    #[allow(dead_code)]
+    fn clear_bringup_unlock_for_stamp(&self, stamp: Option<u64>) {
+        if let Some(stamp) = stamp {
+            self.clear_bringup_unlock_for_generation(Self::decode(stamp).0);
+        }
     }
 
     fn try_begin(&self, transition: RunnerLifecycleTransition) -> Option<RunnerTransitionToken> {
@@ -305,9 +353,22 @@ impl RunnerLifecycle {
         self.publish_if_current(RunnerTransitionToken {generation,phase}, publish)
     }
 
+    fn publish_if_active_generation<R>(&self, generation: u64, publish: impl FnOnce() -> R) -> Option<R> {
+        self.publish_if_current(
+            RunnerTransitionToken {
+                generation,
+                phase: RunnerLifecycleTransition::Active,
+            },
+            publish,
+        )
+    }
+
     fn try_begin_releasing(&self) -> Option<RunnerTransitionToken> {
         let _gate = recover(self.gate.lock());
-        self.try_begin(RunnerLifecycleTransition::Releasing)
+        let token = self.try_begin(RunnerLifecycleTransition::Releasing)?;
+        self.bringup_unlock_generation
+            .store(0, std::sync::atomic::Ordering::Release);
+        Some(token)
     }
 
     fn finish_releasing(&self, token: RunnerTransitionToken) -> bool {
@@ -318,7 +379,10 @@ impl RunnerLifecycle {
 
     fn try_begin_reconnecting(&self) -> Option<RunnerTransitionToken> {
         let _gate = recover(self.gate.lock());
-        self.try_begin(RunnerLifecycleTransition::Reconnecting)
+        let token = self.try_begin(RunnerLifecycleTransition::Reconnecting)?;
+        self.bringup_unlock_generation
+            .store(token.generation, std::sync::atomic::Ordering::Release);
+        Some(token)
     }
 
     fn finish_reconnecting(&self, token: RunnerTransitionToken) -> bool {
@@ -527,6 +591,17 @@ pub struct AppState {
 pub struct PhoneOwner {
     pub name: String,
     pub last_seen: Instant,
+    /// Actual last admitted activity, separate from a hold's virtual expiry.
+    pub last_active: Instant,
+    /// Local identities are OS-verified when registered; foreign identities
+    /// are correlation only and can never be reaped using a local PID.
+    pub process: Option<core::owner_process::Identity>,
+}
+
+impl PhoneOwner {
+    pub fn new(name: String, now: Instant) -> Self {
+        Self { name, last_seen: now, last_active: now, process: None }
+    }
 }
 
 /// Time left on a lease whose owner last acted at `last_seen` (which a hold
@@ -573,6 +648,8 @@ fn lease_idle_clock(
 struct OwnedByOther {
     owner: String,
     lease_remaining_secs: u64,
+    idle_secs: u64,
+    process: Option<core::owner_process::Identity>,
 }
 
 /// Arbitrate one control request against the current lease and, when it is
@@ -598,22 +675,24 @@ fn arbitrate_owner(
             Ok(())
         }
         (None, OwnerClaim::Named(name) | OwnerClaim::Takeover(name)) => {
-            *slot = Some(PhoneOwner { name: name.to_string(), last_seen: now });
+            *slot = Some(PhoneOwner::new(name.to_string(), now));
             Ok(())
         }
         (Some(current), OwnerClaim::Named(name)) if current.name == name => {
             // Never shorten a lease a hold extended.
             let last_seen = current.last_seen.max(now);
-            *slot = Some(PhoneOwner { name: current.name, last_seen });
+            *slot = Some(PhoneOwner { last_seen, last_active: now, ..current });
             Ok(())
         }
         (Some(_), OwnerClaim::Takeover(name)) => {
-            *slot = Some(PhoneOwner { name: name.to_string(), last_seen: now });
+            *slot = Some(PhoneOwner::new(name.to_string(), now));
             Ok(())
         }
         (Some(current), _) => Err(OwnedByOther {
             lease_remaining_secs: lease_remaining(current.last_seen, now, lease).as_secs(),
+            idle_secs: now.saturating_duration_since(current.last_active).as_secs(),
             owner: current.name,
+            process: current.process,
         }),
     }
 }
@@ -649,6 +728,58 @@ fn owner_claim_from_headers(headers: &HeaderMap) -> Result<OwnerClaim<'_>, Respo
     Ok(if takeover { OwnerClaim::Takeover(name) } else { OwnerClaim::Named(name) })
 }
 
+fn registered_owner_process(headers: &HeaderMap) -> Result<Option<core::owner_process::Identity>, Response> {
+    let Some(owner) = named_owner(headers) else { return Ok(None); };
+    let Some(header) = headers.get(core::owner_process::HEADER).and_then(|value| value.to_str().ok()) else { return Ok(None); };
+    let Some(identity) = core::owner_process::Identity::parse(owner, header) else { return Ok(None); };
+    if core::owner_process::domain() != Some(identity.domain.as_str()) {
+        return Ok(Some(identity)); // Foreign correlation only; never local reaping.
+    }
+    let probe = core::owner_process::probe(identity.pid);
+    if identity.verified_by(core::owner_process::domain(), probe) { return Ok(Some(identity)); }
+    if matches!(probe, core::owner_process::Probe::Gone)
+        || matches!(probe, core::owner_process::Probe::Alive { started, is_mcp: true } if started != identity.started)
+    {
+        return Err(ControlRefusal::new(StatusCode::CONFLICT, "owner_process_exited", false)
+            .with("hint", serde_json::json!("the request names an exited or replaced local MCP process; no control was sent"))
+            .into_response());
+    }
+    Ok(None) // Unsupported/permission-denied inspection is not proof of death.
+}
+
+fn owner_process_stale(owner: &PhoneOwner) -> bool {
+    owner.process.as_ref().is_some_and(|identity| identity.stale_here())
+}
+
+fn phone_owned_response(other: &OwnedByOther, private_secs: u64) -> Response {
+    let pid = core::owner_process::owner_pid(&other.owner);
+    let probe = pid.map(core::owner_process::probe).unwrap_or(core::owner_process::Probe::Unknown);
+    let alive = match probe {
+        core::owner_process::Probe::Alive { .. } => Some(true),
+        core::owner_process::Probe::Gone => Some(false),
+        core::owner_process::Probe::Unknown => None,
+    };
+    let local = other.process.as_ref().is_some_and(|identity|
+        core::owner_process::domain() == Some(identity.domain.as_str()));
+    let body = serde_json::json!({
+        "ok":false,"error":"phone_owned","owner":other.owner,
+        "owner_pid":pid,"owner_pid_alive_locally":alive,"owner_process_verified_local":local,
+        "owner_idle_secs":other.idle_secs,"owner_lease_remaining_secs":other.lease_remaining_secs,
+        "screen_private_secs":private_secs,
+        "outcome":"not_sent","retry_safe":true,
+        "hint":if private_secs > 0 {
+            "A private user handoff is active. Its lease stays protected even if the MCP exits; wait for the handoff to end or ask the user before taking control."
+        } else {
+            "Another session holds this phone. Ask its owner to call phone_release_owner (POST /agent/owner with release:true), or wait for expiry. Verified local MCP processes are reclaimed automatically after exit. A matching local PID alone does not identify a remote or legacy owner; ask the user before takeover."
+        }
+    });
+    let mut response = json_response(StatusCode::CONFLICT, body);
+    if let Ok(value) = HeaderValue::from_str(&other.lease_remaining_secs.max(1).to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
 /// Gate a device-control request on the phone owner lease. Call right after
 /// the mutation-header check in every handler that drives the phone.
 ///
@@ -657,19 +788,48 @@ fn owner_claim_from_headers(headers: &HeaderMap) -> Result<OwnerClaim<'_>, Respo
 /// released runner (see [`maybe_prewarm`]).
 fn claim_phone_owner(state: &AppState, headers: &HeaderMap) -> Result<bool, Response> {
     let claim = owner_claim_from_headers(headers)?;
+    let incoming = registered_owner_process(headers)?;
     let lease = std::time::Duration::from_secs(state.owner_lease_secs);
     let now = Instant::now();
     let mut traces = recover(state.action_traces.lock());
     let mut slot = recover(state.owner.lock());
     let previous = slot.clone();
-    let outcome = arbitrate_owner(&mut slot, claim, now, lease);
+    let reaped = !screen_private_now(&state.private_until) && slot.as_ref().is_some_and(owner_process_stale);
+    if reaped { *slot = None; }
+    let identity_collision = slot.as_ref().is_some_and(|owner|
+        now.saturating_duration_since(owner.last_seen) < lease && matches!(claim, OwnerClaim::Named(name) if name == owner.name)
+            && owner.process.is_some() && incoming.is_some() && owner.process != incoming);
+    let identity_takeover = matches!(claim, OwnerClaim::Takeover(_))
+        && previous.as_ref().is_some_and(|owner| owner.process != incoming);
+    let outcome = if identity_collision {
+        let current = slot.as_ref().expect("collision has an owner");
+        Err(OwnedByOther {
+            owner: current.name.clone(),
+            lease_remaining_secs: lease_remaining(current.last_seen, now, lease).as_secs(),
+            idle_secs: now.saturating_duration_since(current.last_active).as_secs(),
+            process: current.process.clone(),
+        })
+    } else { arbitrate_owner(&mut slot, claim, now, lease) };
     if outcome.is_ok() {
         let before = previous.as_ref().filter(|o| now.saturating_duration_since(o.last_seen) < lease).map(|o| &o.name);
         let after = slot.as_ref().map(|o| &o.name);
-        let access_changed=before != after;
+        let access_changed=reaped || identity_takeover || before != after;
         if access_changed {
             state.owner_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             crate::activity::clear_live();
+        }
+        if let Some(owner) = slot.as_mut() {
+            // Do not upgrade an unidentified legacy lease on same-name refresh:
+            // a remote process may happen to have the same PID.
+            if reaped || before.is_none() || matches!(claim, OwnerClaim::Takeover(_)) {
+                owner.process = incoming;
+            }
+        }
+        if reaped {
+            if let Some(previous) = previous.as_ref() {
+                recover(state.owner_snapshots.lock()).remove(&previous.name);
+                tracing::info!(owner=%previous.name, "released abandoned local MCP owner");
+            }
         }
         // Removing an already-lapsed slot does not revoke owner-less reads
         // started after expiry. It still must release that slot's old trace.
@@ -694,23 +854,12 @@ fn claim_phone_owner(state: &AppState, headers: &HeaderMap) -> Result<bool, Resp
                 .map(|owner| owner.name);
             Ok(match claim {
                 OwnerClaim::Named(name) | OwnerClaim::Takeover(name) => {
-                    live_previous.as_deref() != Some(name)
+                    reaped || identity_takeover || live_previous.as_deref() != Some(name)
                 }
                 OwnerClaim::Anonymous => false,
             })
         }
-        Err(other) => Err(with_security_headers(
-            Response::builder()
-                .status(StatusCode::CONFLICT)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::RETRY_AFTER, other.lease_remaining_secs.max(1).to_string())
-                .body(Body::from(format!(
-                    r#"{{"ok":false,"error":"phone_owned","owner":{},"owner_lease_remaining_secs":{},"outcome":"not_sent","hint":"another session is driving this phone; wait for its lease to lapse, or ask the user whether that session can release it (POST /agent/owner)"}}"#,
-                    serde_json::to_string(&other.owner).unwrap_or_else(|_| "null".into()),
-                    other.lease_remaining_secs
-                )))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        )),
+        Err(other) => Err(phone_owned_response(&other, private_secs_left(&state.private_until))),
     }
 }
 
@@ -720,8 +869,9 @@ const HUMAN_VIEWER_OWNER: &str = "ios-remote";
 /// Give up a lease held by the app's remote viewer or its startup launch, and
 /// only those: another agent's lease still wins.
 fn yield_viewer_lease(state: &AppState) {
-    if matches!(owner_status(state).0.as_deref(), Some(HUMAN_VIEWER_OWNER | "iphone-local-startup")) {
-        state.release_owner_lease();
+    let (owner, _, epoch) = owner_status_versioned(state);
+    if matches!(owner.as_deref(), Some(HUMAN_VIEWER_OWNER | "iphone-local-startup")) {
+        state.release_owner_lease_epoch(Some(epoch));
     }
 }
 
@@ -732,6 +882,9 @@ fn owner_status(state: &AppState) -> (Option<String>, u64) {
 }
 
 fn owner_status_versioned(state: &AppState) -> (Option<String>, u64, u64) {
+    // Housekeeping only: expire proven dead local owners without taking
+    // control, reconnecting, or clearing a human/private hold.
+    state.reap_abandoned_mcp_owner();
     let lease = std::time::Duration::from_secs(state.owner_lease_secs);
     let now = Instant::now();
     let slot = recover(state.owner.lock());
@@ -812,23 +965,34 @@ async fn agent_owner_inner(
         Ok(claim) => claim,
         Err(response) => return response,
     };
-    let (current, remaining) = owner_status(&state);
-    let allowed = match (&current, claim) {
+    state.reap_abandoned_mcp_owner();
+    let now = Instant::now();
+    let lease = std::time::Duration::from_secs(state.owner_lease_secs);
+    let (snapshot, epoch) = {
+        let slot = recover(state.owner.lock());
+        (slot.clone(), state.owner_epoch.load(std::sync::atomic::Ordering::Acquire))
+    };
+    let live = snapshot.as_ref().filter(|owner| now.saturating_duration_since(owner.last_seen) < lease);
+    let current = live.map(|owner| owner.name.clone());
+    let incoming = match registered_owner_process(&headers) {
+        Ok(identity) => identity,
+        Err(refused) => return refused,
+    };
+    let collision = live.is_some_and(|owner|
+        owner.process.is_some() && incoming.is_some() && owner.process != incoming);
+    let allowed = !collision && match (&current, claim) {
         (None, _) => true,
         (Some(owner), OwnerClaim::Named(name) | OwnerClaim::Takeover(name)) => owner == name,
         (Some(_), OwnerClaim::Anonymous) => false,
     };
     if !allowed {
-        return with_security_headers(
-            Response::builder()
-                .status(StatusCode::CONFLICT)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(format!(
-                    r#"{{"ok":false,"error":"phone_owned","owner":{},"owner_lease_remaining_secs":{remaining}}}"#,
-                    serde_json::to_string(&current).unwrap_or_else(|_| "null".into())
-                )))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        );
+        let owner = live.expect("only a live lease can refuse release");
+        return phone_owned_response(&OwnedByOther {
+            owner: owner.name.clone(),
+            lease_remaining_secs: lease_remaining(owner.last_seen, now, lease).as_secs(),
+            idle_secs: now.saturating_duration_since(owner.last_active).as_secs(),
+            process: owner.process.clone(),
+        }, private_secs_left(&state.private_until));
     }
     // A lapsed lease still names who held it last: only that session ending
     // its task may end it after the lapse (its own reads do not renew the
@@ -836,11 +1000,15 @@ async fn agent_owner_inner(
     // itself, so its release is the one that counts.
     let lapsed_own = match claim {
         OwnerClaim::Named(name) | OwnerClaim::Takeover(name) => {
-            recover(state.owner.lock()).as_ref().is_some_and(|owner| owner.name == name)
+            snapshot.as_ref().is_some_and(|owner| owner.name == name)
         }
         OwnerClaim::Anonymous => false,
     };
-    state.release_owner_lease();
+    if !state.release_owner_lease_epoch(Some(epoch)) {
+        return ControlRefusal::new(StatusCode::CONFLICT, "control_scope_changed", true)
+            .with("hint", serde_json::json!("the lease changed while releasing; check status and release only this session's current lease"))
+            .into_response();
+    }
     // While a lease is live the idle watchdog leaves the phone alone; the
     // idle window starts when it is given back, not at the last action.
     state.touch_activity();
@@ -885,12 +1053,35 @@ impl AppState {
         )
     }
 
-    fn release_owner_lease(&self) {
+    fn reap_abandoned_mcp_owner(&self) {
+        if screen_private_now(&self.private_until) { return; }
         let mut traces = recover(self.action_traces.lock());
         let mut owner = recover(self.owner.lock());
+        // The hold writer uses this same owner lock while publishing privacy.
+        if screen_private_now(&self.private_until) || !owner.as_ref().is_some_and(owner_process_stale) { return; }
+        if let Some(previous) = owner.take() {
+            traces.end_owner(&previous.name);
+            recover(self.owner_snapshots.lock()).remove(&previous.name);
+            self.owner_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            crate::activity::clear_live();
+            tracing::info!(owner=%previous.name, "released abandoned local MCP owner");
+        }
+    }
+
+    fn release_owner_lease(&self) {
+        self.release_owner_lease_epoch(None);
+    }
+
+    fn release_owner_lease_epoch(&self, expected: Option<u64>) -> bool {
+        let mut traces = recover(self.action_traces.lock());
+        let mut owner = recover(self.owner.lock());
+        if expected.is_some_and(|epoch| epoch != self.owner_epoch.load(std::sync::atomic::Ordering::Acquire)) {
+            return false;
+        }
         if let Some(previous) = owner.take() { traces.end_owner(&previous.name); }
         self.owner_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         crate::activity::clear_live();
+        true
     }
 
     /// Stamp "remote driving happened just now" for the idle-release watchdog.
@@ -934,6 +1125,7 @@ impl AppState {
     /// lease keeps it, and the idle window counts from whichever came later,
     /// the last action or the end of the lease (see [`lease_idle_clock`]).
     fn idle_release_waits(&self, window: std::time::Duration) -> bool {
+        self.reap_abandoned_mcp_owner();
         let lease = std::time::Duration::from_secs(self.owner_lease_secs);
         let owner_age = recover(self.owner.lock())
             .as_ref()
@@ -945,6 +1137,7 @@ impl AppState {
     /// ([`crate::keep_awake`]): a hold lease, an open live view, a live owner
     /// lease, or a driving request within `window`.
     pub fn phone_in_use(&self, window: std::time::Duration) -> bool {
+        self.reap_abandoned_mcp_owner();
         if self.held() || self.viewer_busy() || self.idle_for() < window {
             return true;
         }
@@ -1159,8 +1352,8 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/agent/flows", get(agent_flows))
         .route("/agent/flow/run", post(agent_flow_run))
         .route("/agent/task", post(agent_task_start))
-        .route("/agent/task/:id", get(agent_task_get))
-        .route("/agent/task/:id/:verb", post(agent_task_act))
+        .route("/agent/task/{id}", get(agent_task_get))
+        .route("/agent/task/{id}/{verb}", post(agent_task_act))
         .route("/agent/tasks", get(agent_tasks))
         .route("/agent/reference", get(agent_reference))
         // Shortcuts RPC return path: the phone POSTs structured results here.
@@ -1192,7 +1385,7 @@ fn api_routes() -> Router<Arc<AppState>> {
         // screen recording (`recording`) and per-app notes (`flows`).
         .route("/agent/logs", get(agent_logs_get).post(agent_logs_post))
         .route("/agent/crashes", get(agent_crashes))
-        .route("/agent/crashes/:name", get(agent_crash))
+        .route("/agent/crashes/{name}", get(agent_crash))
         .route("/agent/location", post(agent_location))
         .route("/agent/record", get(agent_record_get).post(agent_record_post))
         .route(
@@ -1207,11 +1400,11 @@ fn api_routes() -> Router<Arc<AppState>> {
         )
         .route("/agent/schedules/runs", get(crate::schedules::all_runs))
         .route(
-            "/agent/schedules/:id",
+            "/agent/schedules/{id}",
             axum::routing::delete(crate::schedules::remove).patch(crate::schedules::update),
         )
-        .route("/agent/schedules/:id/runs", get(crate::schedules::runs))
-        .route("/agent/schedules/:id/run", post(crate::schedules::run_now))
+        .route("/agent/schedules/{id}/runs", get(crate::schedules::runs))
+        .route("/agent/schedules/{id}/run", post(crate::schedules::run_now))
 }
 
 // ---------------------------------------------------------------------------
@@ -1572,7 +1765,7 @@ async fn login_submit(
         state.auth_limiter.lock().unwrap().record_success();
         redirect_with_cookie(&state, destination, &headers)
     } else {
-        state.auth_limiter.lock().unwrap().record_failure();
+        record_auth_failure(&state, &headers, "login_form");
         let body = render_login(&state.base_path, Some(LOGIN_WRONG), Some(destination), chinese);
         let mut resp = Html(body).into_response();
         *resp.status_mut() = StatusCode::UNAUTHORIZED;
@@ -1965,7 +2158,7 @@ async fn pair_submit(
             state.auth_limiter.lock().unwrap().record_success();
             return redirect_with_cookie(&state, "/phone", &headers);
         }
-        state.auth_limiter.lock().unwrap().record_failure();
+        record_auth_failure(&state, &headers, "pair_form");
         let chinese = crate::locale::request_prefers_chinese(&headers);
         let mut resp = Html(pair_expired_html(chinese)).into_response();
         *resp.status_mut() = StatusCode::UNAUTHORIZED;
@@ -1975,7 +2168,7 @@ async fn pair_submit(
     let req: PairJson = serde_json::from_slice(&body).unwrap_or_default();
     let device_token = if let Some(code) = req.code.as_deref() {
         if !(pair_code_shape_ok(code) && state.pairing.redeem(code)) {
-            state.auth_limiter.lock().unwrap().record_failure();
+            record_auth_failure(&state, &headers, "pair_code");
             return pair_json(
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({"ok": false, "error": "pairing_code_invalid", "hint": "the code was already used or is older than 5 minutes; scan a fresh QR code"}),
@@ -1988,7 +2181,7 @@ async fn pair_submit(
         ))
     } else if let Some(token) = req.device_token.as_deref() {
         if !core::auth::check_token(&device_key(&state), token, now_secs()) {
-            state.auth_limiter.lock().unwrap().record_failure();
+            record_auth_failure(&state, &headers, "pair_device_token");
             return pair_json(
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({"ok": false, "error": "device_token_invalid", "hint": "the pairing expired or the control password changed; scan a new QR code"}),
@@ -2150,7 +2343,7 @@ enum AgentAuth {
 
 /// Check the agent bearer token and advance the rate limiter.
 ///
-/// * Checks the limiter BEFORE credential verification.
+/// * Valid bearers always pass and reset the limiter; only guesses are limited.
 /// * Records a failure (wrong bearer) or success (correct) in the shared
 ///   [`AuthLimiter`]. A request that presents no `Authorization` header at
 ///   all is refused without touching the limiter: nothing was guessed, and a
@@ -2164,21 +2357,47 @@ fn agent_auth(state: &AppState, headers: &HeaderMap) -> AgentAuth {
         crate::timing::authenticated();
         return AgentAuth::Ok;
     }
-    if recover(state.auth_limiter.lock()).is_locked() {
-        return AgentAuth::Locked;
-    }
-    if !headers.contains_key(header::AUTHORIZATION) {
-        return AgentAuth::Denied;
-    }
     if check_bearer(state, headers) {
         recover(state.auth_limiter.lock()).record_success();
         // Only now does the request count for task metrics.
         crate::timing::authenticated();
         AgentAuth::Ok
     } else {
-        recover(state.auth_limiter.lock()).record_failure();
+        if recover(state.auth_limiter.lock()).is_locked() {
+            return AgentAuth::Locked;
+        }
+        if headers.contains_key(header::AUTHORIZATION) {
+            record_auth_failure(state, headers, "agent_bearer");
+        }
         AgentAuth::Denied
     }
+}
+
+/// Count only rejected guesses. Never include credentials or URL query strings
+/// (pairing links can contain one-time codes) in the diagnostic.
+fn record_auth_failure(state: &AppState, headers: &HeaderMap, kind: &'static str) {
+    recover(state.auth_limiter.lock()).record_failure();
+    let metadata = |name: &str| -> String {
+        let value = headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if matches!(name, "origin" | "referer") {
+            let Ok(mut url) = reqwest::Url::parse(value) else { return String::new() };
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string().chars().take(256).collect()
+        } else {
+            value.chars().take(256).collect()
+        }
+    };
+    tracing::warn!(
+        kind,
+        user_agent = %metadata("user-agent"),
+        owner = %metadata("x-phone-owner"),
+        origin = %metadata("origin"),
+        referer = %metadata("referer"),
+        "authentication failed"
+    );
 }
 
 /// Would this request authenticate? Read-only: it neither advances the auth
@@ -2193,9 +2412,6 @@ fn credentials_ok(state: &AppState, headers: &HeaderMap) -> bool {
     if is_authed(state, headers) {
         return true;
     }
-    if recover(state.auth_limiter.lock()).is_locked() {
-        return false;
-    }
     check_bearer(state, headers)
 }
 
@@ -2204,9 +2420,6 @@ fn credentials_ok(state: &AppState, headers: &HeaderMap) -> bool {
 fn bearer_ok(state: &AppState, headers: &HeaderMap) -> bool {
     if state.agent_token.is_none() && state.password.is_none() {
         return true;
-    }
-    if state.auth_limiter.lock().is_ok_and(|limiter| limiter.is_locked()) {
-        return false;
     }
     check_bearer(state, headers)
 }
@@ -2316,6 +2529,65 @@ fn target_not_configured_response() -> Response {
     )
 }
 
+fn can_auto_unlock(report: &crate::runner::KeepAwakeReport) -> bool {
+    report.locked == Some(true) && report.passcode == Some(false)
+}
+
+async fn try_unlock_on_bringup(
+    client: &mut crate::runner::RunnerClient,
+    context: &str,
+    permit: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Option<(crate::runner::RunnerHealth, Option<String>)> {
+    if !permit() {
+        return None;
+    }
+    let endpoint = client.keep_awake_endpoint();
+    let report = tokio::time::timeout(std::time::Duration::from_secs(3), endpoint.read())
+        .await
+        .ok()?
+        .ok()?;
+    if report.locked.is_some() || report.passcode.is_some() || report.auto_lock.is_some() {
+        crate::lock_readiness::note_runner_report(&report);
+    }
+    if !can_auto_unlock(&report) || !permit() {
+        return None;
+    }
+    match crate::timing::with_control_permit(
+        permit.clone(),
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.unlock()),
+    )
+    .await
+    {
+        Err(_) => None,
+        Ok(Ok(Ok(()))) => {
+            if !permit() {
+                return None;
+            }
+            tracing::info!(
+                "{context}: the phone was locked (no passcode); unlocked it on runner bring-up"
+            );
+            let (health, error) = handoff_probe(client).await;
+            if !permit() {
+                return None;
+            }
+            if health.up && health.locked == Some(false) {
+                crate::keep_awake::note_unlocked();
+            }
+            Some((health, error))
+        }
+        Ok(Ok(Err(unlock_error))) => {
+            tracing::info!(
+                "{context}: the phone is locked without a passcode, but unlock failed: {unlock_error:#}"
+            );
+            None
+        }
+        Ok(Err(_)) => {
+            tracing::info!("{context}: unlocking the phone timed out");
+            None
+        }
+    }
+}
+
 /// Return cached runner health and, when idle, start one background refresh.
 ///
 /// A cold runner session can legitimately take longer than the old 1.5-second
@@ -2329,6 +2601,9 @@ async fn cached_runner_health(state: &AppState) -> crate::runner::RunnerHealth {
     let cached = *recover(state.runner_health.lock());
     let Some(runner) = &state.runner else {
         return crate::runner::RunnerHealth::down();
+    };
+    let Some(active_stamp) = state.runner_lifecycle.active_stamp() else {
+        return cached;
     };
     let mut probe_slot = recover(state.runner_health_probe.lock());
     if probe_slot
@@ -2352,15 +2627,41 @@ async fn cached_runner_health(state: &AppState) -> crate::runner::RunnerHealth {
     let released = state.released.clone();
     let death = state.runner_death.clone();
     let read_degraded = state.runner_read_degraded.clone();
-    let releasing = state.runner_lifecycle.is_releasing();
+    let lifecycle = state.runner_lifecycle.clone();
+    let control_pending = state.runner_control_pending.clone();
     *probe_slot = Some(tokio::spawn(async move {
         let Ok(mut client) = runner.try_lock() else {
             return;
         };
         match tokio::time::timeout(std::time::Duration::from_secs(15), client.probe_health()).await
         {
-            Ok(health) => {
+            Ok(mut health) => {
                 use std::sync::atomic::Ordering;
+                let active_generation = RunnerLifecycle::decode(active_stamp).0;
+                let mut consume_bringup = false;
+                if lifecycle.has_bringup_unlock(active_generation)
+                    && health.up
+                    && health.locked == Some(true)
+                    && lifecycle.matches_active_stamp(Some(active_stamp))
+                    && !human_handoff_active()
+                    && control_pending.load(Ordering::Acquire) == 0
+                {
+                    let permit_lifecycle = lifecycle.clone();
+                    let permit_pending = control_pending.clone();
+                    let permit: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                        permit_lifecycle.matches_active_stamp(Some(active_stamp))
+                            && !human_handoff_active()
+                            && permit_pending.load(Ordering::Acquire) == 0
+                    });
+                    if let Some((unlocked_health, _)) =
+                        try_unlock_on_bringup(&mut client, "runner health poll", permit).await
+                    {
+                        health = unlocked_health;
+                    }
+                    consume_bringup = true;
+                } else if health.up && health.locked == Some(false) {
+                    consume_bringup = true;
+                }
                 let degraded = read_degraded.load(Ordering::Acquire);
                 // Only a runner that otherwise looks fine needs the read: if it
                 // is down or not actionable, that already keeps it undrivable.
@@ -2377,27 +2678,34 @@ async fn cached_runner_health(state: &AppState) -> crate::runner::RunnerHealth {
                     None
                 };
                 let (health, still) = gate_on_read_path(health, degraded, read_ok);
-                if degraded && !still {
-                    tracing::info!("screen reads work again; the device runner is drivable");
-                }
-                read_degraded.store(still, Ordering::Release);
-                apply_runner_health_probe_tracked(
-                    &health_cache,
-                    &actionable,
-                    &released,
-                    releasing,
-                    Some(&death),
-                    health,
-                );
+                let _ = lifecycle.publish_if_active_stamp(Some(active_stamp), || {
+                    if consume_bringup {
+                        lifecycle.clear_bringup_unlock_for_generation(active_generation);
+                    }
+                    if degraded && !still {
+                        tracing::info!("screen reads work again; the device runner is drivable");
+                    }
+                    read_degraded.store(still, Ordering::Release);
+                    apply_runner_health_probe_tracked(
+                        &health_cache,
+                        &actionable,
+                        &released,
+                        false,
+                        Some(&death),
+                        health,
+                    );
+                });
             }
             Err(_) => {
                 // A timeout does not prove the runner is down or locked, but
                 // old actionability is no longer evidence that inputs work.
                 // Do not release or restart it; the next completed probe can
                 // restore readiness (#313).
-                recover(health_cache.lock()).actionable = false;
-                actionable.store(false, std::sync::atomic::Ordering::Release);
-                tracing::warn!("runner health probe timed out; actionability is unverified");
+                let _ = lifecycle.publish_if_active_stamp(Some(active_stamp), || {
+                    recover(health_cache.lock()).actionable = false;
+                    actionable.store(false, std::sync::atomic::Ordering::Release);
+                    tracing::warn!("runner health probe timed out; actionability is unverified");
+                });
             }
         }
     }));
@@ -2671,6 +2979,95 @@ impl Drop for RunnerReadinessOwnership {
     }
 }
 
+enum ReadinessUnlockResult {
+    NotUnlocked,
+    Unlocked(Option<crate::runner::RunnerHealth>),
+}
+
+async fn try_unlock_during_readiness(
+    state: &Arc<AppState>,
+    token: RunnerTransitionToken,
+    runner: &Arc<tokio::sync::Mutex<crate::runner::RunnerClient>>,
+    deadline: tokio::time::Instant,
+    probe_budget: std::time::Duration,
+) -> ReadinessUnlockResult {
+    if !state.runner_lifecycle.owns(token)
+        || human_handoff_active()
+        || tokio::time::Instant::now() >= deadline
+    {
+        return ReadinessUnlockResult::NotUnlocked;
+    }
+    let keep_awake_deadline = deadline.min(tokio::time::Instant::now() + probe_budget);
+    let endpoint = {
+        let Ok(client) = tokio::time::timeout_at(keep_awake_deadline, runner.lock()).await else {
+            return ReadinessUnlockResult::NotUnlocked;
+        };
+        client.keep_awake_endpoint()
+    };
+    let report = match tokio::time::timeout_at(keep_awake_deadline, endpoint.read()).await {
+        Ok(Ok(report)) => report,
+        _ => return ReadinessUnlockResult::NotUnlocked,
+    };
+    if report.locked.is_some() || report.passcode.is_some() || report.auto_lock.is_some() {
+        crate::lock_readiness::note_runner_report(&report);
+    }
+    if !can_auto_unlock(&report) {
+        return ReadinessUnlockResult::NotUnlocked;
+    }
+    if !state.runner_lifecycle.owns(token)
+        || human_handoff_active()
+        || tokio::time::Instant::now() >= deadline
+    {
+        return ReadinessUnlockResult::NotUnlocked;
+    }
+    let _priority = state.begin_runner_control();
+    let unlock_deadline =
+        deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+    let mut client = match tokio::time::timeout_at(unlock_deadline, runner.lock()).await {
+        Ok(client) => client,
+        Err(_) => return ReadinessUnlockResult::NotUnlocked,
+    };
+    let permit_lifecycle = state.runner_lifecycle.clone();
+    let permit: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        permit_lifecycle.owns(token)
+            && !human_handoff_active()
+            && tokio::time::Instant::now() < deadline
+    });
+    if !permit() {
+        return ReadinessUnlockResult::NotUnlocked;
+    }
+    match crate::timing::with_control_permit(
+        permit.clone(),
+        tokio::time::timeout_at(unlock_deadline, client.unlock()),
+    )
+    .await
+    {
+        Err(_) => return ReadinessUnlockResult::NotUnlocked,
+        Ok(Ok(Ok(()))) => {
+            tracing::info!("managed runner is up and the phone was locked (no passcode); unlocked it during reconnect");
+        }
+        Ok(Ok(Err(error))) => {
+            tracing::info!(
+                "managed runner is up and the phone is locked without a passcode, but unlock failed: {error:#}"
+            );
+            return ReadinessUnlockResult::NotUnlocked;
+        }
+        Ok(Err(_)) => {
+            tracing::info!("unlocking the phone during reconnect timed out");
+            return ReadinessUnlockResult::NotUnlocked;
+        }
+    }
+    if !state.runner_lifecycle.owns(token) || tokio::time::Instant::now() >= deadline {
+        return ReadinessUnlockResult::Unlocked(None);
+    }
+    let reprobe_deadline = deadline.min(tokio::time::Instant::now() + probe_budget);
+    let health = tokio::time::timeout_at(reprobe_deadline, client.probe_health_detailed())
+        .await
+        .ok()
+        .map(|(health, _)| health);
+    ReadinessUnlockResult::Unlocked(health)
+}
+
 /// Drive one readiness wait to an outcome. Contains no lifecycle bookkeeping
 /// so it can be awaited directly by tests with a short budget.
 async fn run_runner_readiness_wait(
@@ -2693,6 +3090,7 @@ async fn run_runner_readiness_wait(
         "managed runner readiness wait started"
     );
     let mut seen_up = false;
+    let mut unlock_attempted = false;
     let mut setup_blocker = String::new();
     // Why the last probe failed, so a reconnect that runs out of time says
     // what it kept hitting instead of only that it did not finish.
@@ -2768,11 +3166,79 @@ async fn run_runner_readiness_wait(
                     Some(false) => {}
                 }
                 if health.up && health.locked == Some(true) {
-                    // runner is up and only the lock screen stands between it and
-                    // actions. That is the user's to clear, not the daemon's,
-                    // so the reconnect is complete: end the lifecycle now
-                    // instead of hiding the "unlock" hint behind
-                    // `reconnecting` for the rest of the budget.
+                    if !unlock_attempted {
+                        unlock_attempted = true;
+                        match try_unlock_during_readiness(
+                            state,
+                            token,
+                            runner,
+                            deadline,
+                            budget.probe,
+                        )
+                        .await
+                        {
+                            ReadinessUnlockResult::Unlocked(Some(unlocked_health)) => {
+                                if tokio::time::Instant::now() >= deadline {
+                                    break RunnerReadinessOutcome::Deadline;
+                                }
+                                let published = state.runner_lifecycle.publish_if_current(token, || {
+                                    apply_runner_health_probe(
+                                        &state.runner_health,
+                                        &state.runner_actionable,
+                                        &state.released,
+                                        unlocked_health,
+                                    )
+                                });
+                                match published {
+                                    None => break RunnerReadinessOutcome::Superseded,
+                                    Some(true) => {
+                                        crate::keep_awake::note_unlocked();
+                                        state
+                                            .runner_lifecycle
+                                            .clear_bringup_unlock_for_generation(token.generation);
+                                        break RunnerReadinessOutcome::Ready;
+                                    }
+                                    Some(false)
+                                        if unlocked_health.up
+                                            && unlocked_health.locked == Some(true) =>
+                                    {
+                                        state
+                                            .runner_lifecycle
+                                            .clear_bringup_unlock_for_generation(token.generation);
+                                        break RunnerReadinessOutcome::Locked;
+                                    }
+                                    Some(false) => {
+                                        if unlocked_health.locked == Some(false) {
+                                            crate::keep_awake::note_unlocked();
+                                        }
+                                        let remaining = deadline
+                                            .saturating_duration_since(tokio::time::Instant::now());
+                                        if remaining.is_zero() {
+                                            break RunnerReadinessOutcome::Deadline;
+                                        }
+                                        tokio::time::sleep(budget.poll.min(remaining)).await;
+                                        continue;
+                                    }
+                                }
+                            }
+                            ReadinessUnlockResult::Unlocked(None) => {
+                                if !state.runner_lifecycle.owns(token) {
+                                    break RunnerReadinessOutcome::Superseded;
+                                }
+                                let remaining =
+                                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                                if remaining.is_zero() {
+                                    break RunnerReadinessOutcome::Deadline;
+                                }
+                                tokio::time::sleep(budget.poll.min(remaining)).await;
+                                continue;
+                            }
+                            ReadinessUnlockResult::NotUnlocked => {}
+                        }
+                    }
+                    state
+                        .runner_lifecycle
+                        .clear_bringup_unlock_for_generation(token.generation);
                     break RunnerReadinessOutcome::Locked;
                 }
             }
@@ -2785,6 +3251,9 @@ async fn run_runner_readiness_wait(
     };
     match outcome {
         RunnerReadinessOutcome::Ready => {
+            state
+                .runner_lifecycle
+                .clear_bringup_unlock_for_generation(token.generation);
             state.touch_activity();
             tracing::info!(
                 elapsed_secs = started.elapsed().as_secs(),
@@ -5240,6 +5709,7 @@ pub fn spawn_idle_release_watchdog(state: Arc<AppState>) {
                 _ = tokio::time::sleep(POLL) => {}
                 _ = TASK_END_WAKE.notified() => {}
             }
+            state.reap_abandoned_mcp_owner();
             if state.released.load(Ordering::Acquire) {
                 clear_task_end();
                 continue; // already let go — reconnect is on-demand (agent_input)
@@ -5863,6 +6333,7 @@ const CAPABILITY_SINGLE_STEP_ACTIONS: &[&str] = &[
     "open_url",
     "perform",
     "picker",
+    "pinch",
     "scroll",
     "set_value",
     "shortcut",
@@ -5919,6 +6390,18 @@ const ACTION_TYPE_GUESSES: &[(&[&str], &str)] = &[
         ],
         r#"{"type":"open_url","url":"https://example.com/page"} (http/https always; other schemes only when the phone owner allows them)"#,
     ),
+    (
+        &[
+            "zoom",
+            "zoom_in",
+            "zoom_out",
+            "pinch_zoom",
+            "pinch_in",
+            "pinch_out",
+            "two_finger_zoom",
+        ],
+        r#"{"type":"pinch","x":0.5,"y":0.5,"scale":0.7} (scale below 1 zooms out, above 1 zooms in)"#,
+    ),
     (&["go_back", "navigate_back"], r#"{"type":"back"}"#),
     (&["press_home", "home_button"], r#"{"type":"home"}"#),
     (
@@ -5953,6 +6436,7 @@ const CAPABILITY_BATCH_ACTIONS: &[&str] = &[
     "open_url",
     "perform",
     "picker",
+    "pinch",
     "scroll",
     "set_value",
     "shortcut",
@@ -6517,6 +7001,17 @@ async fn agent_runner_handoff(State(state): State<Arc<AppState>>, headers: Heade
             serde_json::json!({"ok": false, "error": "client_busy"}),
         );
     };
+    let was_released = state.released.load(std::sync::atomic::Ordering::Acquire);
+    let (generation_before, lifecycle_before) = state.runner_lifecycle.state_snapshot();
+    let bringup_pending = state.runner_lifecycle.has_bringup_unlock(generation_before);
+    let caller_owner = named_owner(&headers).map(str::to_string);
+    let (owner_before, _, owner_epoch_before) = owner_status_versioned(&state);
+    let is_genuine_bringup = bringup_pending
+        || was_released
+        || lifecycle_before == RunnerLifecycleTransition::Reconnecting;
+    let owner_allows_unlock =
+        owner_before.is_none() || owner_before.as_deref() == caller_owner.as_deref();
+
     client.forget_runner();
     state
         .runner_read_degraded
@@ -6539,18 +7034,87 @@ async fn agent_runner_handoff(State(state): State<Arc<AppState>>, headers: Heade
             );
         }
     }
-    drop(client);
-    let lifecycle = state.runner_lifecycle.current();
-    if lifecycle == RunnerLifecycleTransition::Active {
-        apply_runner_health_probe_tracked(
-            &state.runner_health,
-            &state.runner_actionable,
-            &state.released,
-            false,
-            Some(&state.runner_death),
-            health,
-        );
+    let live_bringup_authority = |state: &AppState| -> bool {
+        state.released.load(std::sync::atomic::Ordering::Acquire)
+            || state.runner_lifecycle.current() == RunnerLifecycleTransition::Reconnecting
+            || state
+                .runner_lifecycle
+                .has_bringup_unlock(generation_before)
+    };
+    let mut consume_bringup = false;
+    if is_genuine_bringup
+        && live_bringup_authority(&state)
+        && owner_allows_unlock
+        && lifecycle_before != RunnerLifecycleTransition::Releasing
+        && health.up
+        && health.locked == Some(true)
+        && !human_handoff_active()
+        && state
+            .runner_lifecycle
+            .is_same_non_releasing_generation(generation_before)
+    {
+        let weak_state = Arc::downgrade(&state);
+        let caller = caller_owner.clone();
+        let permit: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            let Some(state) = weak_state.upgrade() else {
+                return false;
+            };
+            if human_handoff_active()
+                || !state
+                    .runner_lifecycle
+                    .is_same_non_releasing_generation(generation_before)
+                || !(state.released.load(std::sync::atomic::Ordering::Acquire)
+                    || state.runner_lifecycle.current() == RunnerLifecycleTransition::Reconnecting
+                    || state
+                        .runner_lifecycle
+                        .has_bringup_unlock(generation_before))
+            {
+                return false;
+            }
+            let (cur_owner, _, cur_epoch) = owner_status_versioned(&state);
+            cur_epoch == owner_epoch_before
+                && (cur_owner.is_none() || cur_owner.as_deref() == caller.as_deref())
+        });
+        if let Some((unlocked_health, unlocked_error)) =
+            try_unlock_on_bringup(&mut client, "runner handoff", permit).await
+        {
+            health = unlocked_health;
+            error = unlocked_error;
+        }
+        consume_bringup = true;
+    } else if health.up && health.locked == Some(false) {
+        consume_bringup = true;
     }
+    if consume_bringup
+        && state
+            .runner_lifecycle
+            .is_same_non_releasing_generation(generation_before)
+    {
+        state
+            .runner_lifecycle
+            .clear_bringup_unlock_for_generation(generation_before);
+    }
+    let lifecycle = state.runner_lifecycle.current();
+    if lifecycle_before != RunnerLifecycleTransition::Releasing {
+        let _ = state
+            .runner_lifecycle
+            .publish_if_active_generation(generation_before, || {
+                if consume_bringup {
+                    state
+                        .runner_lifecycle
+                        .clear_bringup_unlock_for_generation(generation_before);
+                }
+                apply_runner_health_probe_tracked(
+                    &state.runner_health,
+                    &state.runner_actionable,
+                    &state.released,
+                    false,
+                    Some(&state.runner_death),
+                    health,
+                );
+            });
+    }
+    drop(client);
     let lifecycle = match lifecycle {
         RunnerLifecycleTransition::Active => "active",
         RunnerLifecycleTransition::Releasing => "releasing",
@@ -8283,9 +8847,7 @@ async fn set_value_snapshot_element(
         .map_err(set_value_dispatch_error)?;
     let typed = w.type_into(&element_id, &text).await;
     if secure {
-        // A secure field reads back as bullets; nothing to compare.
-        set_value_verification(detail, false, "secure_field");
-        return typed.map_err(set_value_dispatch_error);
+        return secure_set_value_outcome(w, row, &element_id, &text, typed, allowed, detail).await;
     }
     // Read the field back. Web inputs (WKWebView, Chrome) and some custom
     // fields acknowledge a direct value write and keep their old contents
@@ -8319,6 +8881,105 @@ async fn set_value_snapshot_element(
         ))),
         // No readback: keep the dispatch outcome as runner reported it.
         _ => typed.map_err(set_value_dispatch_error),
+    }
+}
+
+/// What a password field's value shows after a write. Its text can never be
+/// read back: it reads as dots, a web view's a fixed eight whatever the
+/// length (simulator, iOS 27.2). Only an empty
+/// field — no value, or its placeholder, which an empty web input reports as
+/// its value — proves the write did not land.
+#[derive(Debug, PartialEq)]
+enum SecureReadback {
+    Filled,
+    Empty,
+    Unknown,
+}
+
+fn secure_readback(value: Option<&str>, placeholder: Option<&str>) -> SecureReadback {
+    let dots = |text: &str| {
+        !text.is_empty() && text.chars().all(|c| matches!(c, '•' | '●' | '∙' | '*'))
+    };
+    let Some(value) = value.map(str::trim) else {
+        return SecureReadback::Unknown;
+    };
+    if value.is_empty() {
+        return SecureReadback::Empty;
+    }
+    let placeholder = placeholder.map(str::trim).filter(|p| !p.is_empty());
+    // A placeholder drawn as dots reads like a filled field.
+    if placeholder.is_some_and(dots) {
+        return SecureReadback::Unknown;
+    }
+    if Some(value) == placeholder {
+        SecureReadback::Empty
+    } else if dots(value) {
+        SecureReadback::Filled
+    } else {
+        SecureReadback::Unknown
+    }
+}
+
+const SECURE_SET_VALUE_NOT_APPLIED_HINT: &str = "the password field is still empty: neither the direct write nor typing into it after a tap reached it (web views often ignore direct writes), and nothing was left in it. Read the screen: a sheet or another field may have taken the focus. Or use phone_login (POST /agent/login) to sign in from the password vault";
+const SECURE_SET_VALUE_SHEET_HINT: &str = "iOS's password picker opened over the field and would not close, so the password was not typed and the field is empty. Close the picker on the phone, then send set_value again";
+
+/// `set_value` on a password field: the direct write, read back as far as a
+/// password field can be (issue #449: a web view's field acknowledged the
+/// write and stayed empty, and `ok:true` came back). An empty field gets the
+/// keyboard fallback phone_login uses — a tap on the field, then the value
+/// typed into the focus inside the daemon — so the caller never has to tap a
+/// password out key by key.
+async fn secure_set_value_outcome(
+    w: &mut crate::runner::RunnerClient,
+    row: &crate::runner::ElementRow,
+    element_id: &str,
+    text: &str,
+    typed: anyhow::Result<()>,
+    allowed: &(dyn Fn() -> bool + Sync),
+    detail: &mut Option<serde_json::Value>,
+) -> Result<(), SnapshotElementTapError> {
+    let now = w.element_value(element_id).await.ok().flatten();
+    match (typed, secure_readback(now.as_deref(), row.placeholder.as_deref())) {
+        (Ok(()), SecureReadback::Filled | SecureReadback::Unknown) => {
+            set_value_verification(detail, false, "secure_field");
+            return Ok(());
+        }
+        (Err(error), SecureReadback::Filled | SecureReadback::Unknown) => {
+            return Err(set_value_dispatch_error(error));
+        }
+        (_, SecureReadback::Empty) => {}
+    }
+    if !allowed() {
+        return Err(SnapshotElementTapError::NoEffect(
+            "value_not_applied",
+            SECURE_SET_VALUE_NOT_APPLIED_HINT,
+        ));
+    }
+    let secret = crate::login::Secret::new(text.to_string());
+    match crate::login::type_like_a_person(w, row, element_id, &secret, "password").await {
+        Ok(()) => {
+            set_value_verification(detail, false, "secure_field");
+            Ok(())
+        }
+        // The field was cleared again after the attempt.
+        Err(error) if error.error == "value_not_applied" => Err(SnapshotElementTapError::NoEffect(
+            "value_not_applied",
+            SECURE_SET_VALUE_NOT_APPLIED_HINT,
+        )),
+        // Nothing was typed.
+        Err(error) if error.error == "autofill_sheet" => Err(SnapshotElementTapError::NoEffect(
+            "autofill_sheet",
+            SECURE_SET_VALUE_SHEET_HINT,
+        )),
+        Err(error) if error.error == "value_landed_elsewhere" => {
+            Err(SnapshotElementTapError::AfterDispatch(anyhow::anyhow!(
+                "set_value: the password went into another field and was cleared from it; read the screen before trying again"
+            )))
+        }
+        // The runner's own error text is not passed on: it can quote the typed text.
+        Err(_) => Err(SnapshotElementTapError::AfterDispatch(anyhow::anyhow!(
+            "set_value: typing the password after a tap did not complete; read the screen before trying again"
+        ))),
     }
 }
 
@@ -8545,6 +9206,11 @@ fn set_value_verification(detail: &mut Option<serde_json::Value>, verified: bool
 fn set_value_dispatch_error(error: anyhow::Error) -> SnapshotElementTapError {
     if runner_error_is_missing_element(&error) {
         SnapshotElementTapError::NotFound
+    } else if crate::runner::runner_http_error(&error)
+        .is_some_and(crate::runner::RunnerHttpError::nothing_sent)
+    {
+        // Refused before any key (keyboard_not_ready): safe to send again.
+        SnapshotElementTapError::BeforeDispatch(error)
     } else {
         SnapshotElementTapError::AfterDispatch(error)
     }
@@ -9414,11 +10080,14 @@ enum UniqueLabelTapError {
     /// the ambiguity came from runner's live query (locator taps).
     Ambiguous(Option<serde_json::Value>),
     InvalidTarget,
+    StateUnproven(serde_json::Value),
     /// Refused before dispatch: `(error code, hint)`.
     Refused(&'static str, &'static str),
     BeforeDispatch(anyhow::Error),
     AfterDispatch(anyhow::Error),
 }
+
+const TARGET_STATE_UNPROVEN_HINT: &str = "Nothing was sent: a candidate's requested value or state is unavailable. Inspect target_diagnostics; candidate indexes are diagnostic positions, not action references.";
 
 const TARGET_SCOPE_UNPROVEN_HINT: &str = "Nothing was sent: a complete accessibility scope is required to prove this locator unique. Read again after the screen settles; update the Native Runner if coverage is unknown.";
 
@@ -9692,6 +10361,7 @@ fn row_is_on_screen(rows: &[crate::runner::ElementRow], index: usize) -> bool {
 /// Kinds that take a touch, or bars pinned over scrolling content.
 const OCCLUDER_KINDS: &[&str] = &[
     "Button",
+    "MenuItem",
     "Link",
     "Cell",
     "Switch",
@@ -9721,6 +10391,31 @@ fn bar_item(rows: &[crate::runner::ElementRow], index: usize) -> bool {
     })
 }
 
+/// A native menu layer is above page content, including content in its
+/// enclosing sheet. Keep same-menu controls, foreign modal layers, keyboard
+/// and SpringBoard overlays as possible covers. AX ordinals are used only
+/// within this one tree, never as durable element identity or draw order.
+fn menu_above_content(rows: &[crate::runner::ElementRow], index: usize, j: usize) -> bool {
+    let (target,other)=(&rows[index],&rows[j]);
+    if target.kind != "MenuItem" || other.kind == "Keyboard" || other.overlay.is_some() { return false; }
+    match (&target.modal_path,&other.modal_path) {
+        (Some(target),Some(other)) if target.last().is_some_and(|(_,kind)|*kind=="MenuItem") => {
+            let parent=&target[..target.len()-1];
+            other.len()<target.len() && target.starts_with(other)
+                && !(parent.last().is_some_and(|(_,kind)|*kind=="Menu") && other==parent)
+        }
+        // Older/manual row fixtures lack provenance: only the edited field's
+        // semantic relationship is known, never arbitrary background buttons.
+        _ => matches!(other.kind.as_str(),"TextField"|"SecureTextField"|"SearchField"|"TextView"),
+    }
+}
+fn foreign_menu_cover(rows: &[crate::runner::ElementRow], index: usize, j: usize) -> bool {
+    rows[index].kind=="MenuItem" && match (&rows[index].modal_path,&rows[j].modal_path) {
+        (Some(target),Some(other)) => !other.is_empty() && !target.starts_with(other),
+        _ => false,
+    }
+}
+
 /// `row` can cover `rows[index]`. A bar item sits on top of the scrolling
 /// content, so only what is drawn above bars covers it: the keyboard or
 /// another bar. Hardware, 17 Pro Max, GitHub's home tab: the content's
@@ -9729,11 +10424,13 @@ fn bar_item(rows: &[crate::runner::ElementRow], index: usize) -> bool {
 /// `element_occluded` (a coordinate tap at the same spot worked).
 fn can_cover(rows: &[crate::runner::ElementRow], index: usize, j: usize) -> bool {
     let row = &rows[j];
-    !inline_siblings(rows, index, j)
-        && !larger_sibling(rows, index, j)
-        && (!bar_item(rows, index)
-            || row.kind == "Keyboard"
-            || (BAR_KINDS.contains(&row.kind.as_str()) && row.rect[3] <= MAX_BAR_HEIGHT))
+    !menu_above_content(rows,index,j)
+        && (foreign_menu_cover(rows,index,j)
+            || (!inline_siblings(rows, index, j)
+                && !larger_sibling(rows, index, j)
+                && (!bar_item(rows, index)
+                    || row.kind == "Keyboard"
+                    || (BAR_KINDS.contains(&row.kind.as_str()) && row.rect[3] <= MAX_BAR_HEIGHT))))
 }
 
 /// The nearest row above `rows[index]` in the tree.
@@ -9807,7 +10504,7 @@ fn occluding_row(rows: &[crate::runner::ElementRow], index: usize) -> Option<&cr
             && row.visible != Some(false)
             && OCCLUDER_KINDS.contains(&row.kind.as_str())
             && contains(row.rect, cx, cy)
-            && !wraps_target(row.rect)
+            && (!wraps_target(row.rect) || foreign_menu_cover(rows,index,j))
             && can_cover(rows, index, j))
         .then_some(row)
     })
@@ -9864,7 +10561,7 @@ fn clear_tap_point(rows: &[crate::runner::ElementRow], index: usize) -> Option<(
                 && !ancestor
                 && row.visible != Some(false)
                 && OCCLUDER_KINDS.contains(&row.kind.as_str())
-                && !wraps_target(row.rect)
+                && (!wraps_target(row.rect) || foreign_menu_cover(rows,index,*j))
                 && can_cover(rows, index, *j)
         })
         .map(|(_, row)| {
@@ -10058,6 +10755,42 @@ async fn reveal_element(w: &mut crate::runner::RunnerClient, id: &str) {
     }
 }
 
+/// Diagnostic positions from this complete tree, never action references.
+/// Do not echo labels, identifiers or value contents (including the requested
+/// value); field names and unknown-state reasons explain the failed predicate.
+fn target_state_diagnostics(rows: &[crate::runner::ElementRow], locator: &AgentElementLocator) -> serde_json::Value {
+    let mut candidates = Vec::new();
+    let mut count = 0usize;
+    for (index, row) in rows.iter().enumerate() {
+        let assessment = agent_locator_assessment(row, locator);
+        if assessment == Some(false) { continue; }
+        count += 1;
+        if candidates.len() == 12 { continue; }
+        let mut unproven = Vec::new();
+        if locator.value.is_some() {
+            let reason = if row.kind == "SecureTextField" { Some("secure_value") }
+                else if row.value_unavailable { Some("value_unavailable") }
+                else if row.value_truncated == Some(true) { Some("value_truncated") } else { None };
+            if let Some(reason) = reason {
+                unproven.push(serde_json::json!({"field":"value","predicate":"equals_requested","reason":reason}));
+            }
+        }
+        for (field, actual, expected) in [("focused",row.focused,locator.focused),
+            ("enabled",row.enabled,locator.enabled),("visible",row.visible,locator.visible)] {
+            if let (None,Some(expected)) = (actual,expected) {
+                unproven.push(serde_json::json!({"field":field,"predicate":"equals","expected":expected,"reason":"state_unavailable"}));
+            }
+        }
+        let mut candidate = serde_json::json!({"index":index,"kind":row.kind.chars().take(80).collect::<String>(),
+            "assessment":if assessment == Some(true) {"matches"} else {"unproven"},"unproven":unproven});
+        if row.rect.iter().all(|number| number.is_finite()) { candidate["rect"]=serde_json::json!(row.rect); }
+        else { candidate["bounds_unavailable"]=true.into(); }
+        candidates.push(candidate);
+    }
+    serde_json::json!({"candidates":candidates,"candidate_count":count,"omitted":count.saturating_sub(12),
+        "indexes":"current_full_tree","action_refs":false})
+}
+
 fn unique_locator_index(rows: &[crate::runner::ElementRow], locator: &AgentElementLocator) -> Result<usize, UniqueLabelTapError> {
     let mut known = Vec::new();
     let mut unproven = false;
@@ -10070,7 +10803,7 @@ fn unique_locator_index(rows: &[crate::runner::ElementRow], locator: &AgentEleme
         if known.len() > 1 { return Err(UniqueLabelTapError::Ambiguous(None)); }
     }
     if unproven {
-        return Err(UniqueLabelTapError::Refused("target_state_unproven", "Nothing was sent: another row may match this locator because its requested value or state is unavailable."));
+        return Err(UniqueLabelTapError::StateUnproven(target_state_diagnostics(rows, locator)));
     }
     known.first().copied().ok_or(UniqueLabelTapError::NotFound)
 }
@@ -10252,6 +10985,27 @@ fn is_capture_or_volume(value: &serde_json::Value) -> bool {
             .is_some_and(|name| matches!(name, "save_screenshot" | "volume_up" | "volume_down"))
 }
 
+fn is_lock_shortcut(value: &serde_json::Value) -> bool {
+    value.get("type").and_then(serde_json::Value::as_str) == Some("shortcut")
+        && value.get("name").and_then(serde_json::Value::as_str) == Some("lock")
+}
+
+fn mark_runner_locked(state: &Arc<AppState>, scope: &ScreenReadScope) {
+    let _ = state.runner_lifecycle.publish_if_active_stamp(scope.lifecycle_stamp, || {
+        if state.released.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+            up: true,
+            actionable: false,
+            locked: Some(true),
+        };
+        state
+            .runner_actionable
+            .store(false, std::sync::atomic::Ordering::Release);
+    });
+}
+
 fn system_request_private_refusal(state: &AppState, value: &serde_json::Value) -> Option<Response> {
     (is_capture_or_volume(value) && screen_private_now(&state.private_until)).then(||
         ControlRefusal::new(StatusCode::LOCKED, SCREEN_PRIVATE, false)
@@ -10295,6 +11049,10 @@ async fn runner_control_with_client(
                 }
                 Err(UniqueLabelTapError::InvalidTarget) => {
                     return RunnerControlOutcome::InvalidElementTarget;
+                }
+                Err(UniqueLabelTapError::StateUnproven(diagnostics)) => {
+                    *detail = Some(serde_json::json!({"target_diagnostics": diagnostics}));
+                    return RunnerControlOutcome::Refused("target_state_unproven", TARGET_STATE_UNPROVEN_HINT);
                 }
                 Err(UniqueLabelTapError::Refused(error, hint)) => {
                     return RunnerControlOutcome::Refused(error, hint);
@@ -10463,6 +11221,39 @@ async fn runner_control_with_client(
             }
             .await
         }
+        "pinch" => {
+            let pinch = match core::pinch::Pinch::parse(v) {
+                Ok(pinch) => pinch,
+                Err(hint) => return RunnerControlOutcome::InvalidValue(hint),
+            };
+            let (sw, sh) = match w.window_size().await {
+                Ok(size) => size,
+                Err(error) => {
+                    w.invalidate_session();
+                    tracing::warn!("runner control (pinch) failed before dispatch: {error:#}");
+                    return RunnerControlOutcome::NotSent;
+                }
+            };
+            let band = core::pinch::Band {
+                x: scroll_edge_band(sw),
+                y: scroll_edge_band(sh),
+            };
+            let strokes = match pinch.strokes(sw, sh, band) {
+                Ok(strokes) => strokes.map(|s| (s.from, s.to)),
+                Err(hint) => return RunnerControlOutcome::InvalidValue(hint),
+            };
+            if refuse_scroll_alert(w, guard_alert, detail).await {
+                return RunnerControlOutcome::Refused("alert_present", SCROLL_ALERT_HINT);
+            }
+            tracing::info!(
+                "pinch: scale {:.2} at ({:.0},{:.0}) over {} ms",
+                pinch.scale,
+                pinch.x * sw,
+                pinch.y * sh,
+                pinch.duration_ms
+            );
+            w.move_fingers(&strokes, pinch.duration_ms).await
+        }
         "longpress"
             if v.get("fingers").is_some_and(|f| f.as_u64() != Some(1))
                 || v.get("points").is_some() =>
@@ -10550,6 +11341,13 @@ async fn runner_control_with_client(
                     Some(outcome) => return outcome,
                     None => Err(error),
                 },
+            },
+            Some("lock") => match w.lock().await {
+                Ok(()) => {
+                    actionable.store(false, Ordering::Release);
+                    return RunnerControlOutcome::Applied;
+                }
+                Err(error) => Err(error),
             },
             Some(name @ ("volume_up" | "volume_down")) => {
                 let button = if name == "volume_up" { crate::runner::VolumeButton::Up } else { crate::runner::VolumeButton::Down };
@@ -10812,6 +11610,11 @@ fn input_target_refusal(error: &anyhow::Error) -> Option<RunnerControlOutcome> {
         Some(RunnerControlOutcome::Refused(
             "no_focused_field",
             "no single text field has keyboard focus, so nothing was typed; tap the field you mean (or use set_value with its element) and type again",
+        ))
+    } else if message.starts_with("input_target_secure_field_requires_human") {
+        Some(RunnerControlOutcome::Refused(
+            "secure_field_use_set_value",
+            "the focused field is a password field, so nothing was typed. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with secs=120 and private=true and let the user enter it, wait for the user to explicitly confirm completion, then call phone_hold with secs=0 before resuming screen reads. Timer expiry is not confirmation; if entry is still in progress, renew the private hold without reading the screen. set_value is HTTP-only (POST /agent/input with type=set_value, element and snapshot); it is not a phone_run_steps kind or an MCP tool. Do not tap password characters on the keyboard",
         ))
     } else if message.starts_with("newline_requires_multiline_field") {
         Some(RunnerControlOutcome::Refused(
@@ -11283,6 +12086,7 @@ async fn type_text_chunked(
         }
     }
     let mut confirmed = 0;
+    let mut all_verified = !text.is_empty();
     for piece in split(text, CHUNK_CHARS) {
         if dispatch_allowed.is_some_and(|allowed| !allowed()) {
             return if confirmed == 0 && !clear {
@@ -11340,8 +12144,9 @@ async fn type_text_chunked(
                 w.keys_to_target(piece, token, chunk_timeout(n).min(left))
                     .await
             }
-            None => w.keys_with_timeout(piece, chunk_timeout(n).min(left)).await,
+            None => w.keys_with_timeout(piece, chunk_timeout(n).min(left)).await.map(|()| None),
         };
+        if let Ok(verified) = &result { all_verified &= *verified == Some(true); }
         if let Err(error) = result {
             let not_sent = crate::runner::runner_http_error(&error)
                 .is_some_and(crate::runner::RunnerHttpError::nothing_sent);
@@ -11359,6 +12164,30 @@ async fn type_text_chunked(
         }
         confirmed += n;
     }
+    // Chunk-local matches do not establish that earlier chunks survived:
+    // a field can auto-select/replace between bursts. Verify the full suffix.
+    if all_verified && char_count(text) > CHUNK_CHARS {
+        let limit = 65536;
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now())
+            .min(std::time::Duration::from_secs(2));
+        let full = match target.as_deref() {
+            Some(token) => tokio::time::timeout(budget, w.read_element_value(token, limit)).await,
+            None => unreachable!("unbound keys never carry readback proof"),
+        };
+        let matches = matches!(full, Ok(Ok(ref value)) if core::value_read::valid_contract(value, limit)
+            && value["complete"] == true && value["value"].as_str().is_some_and(|value| value.ends_with(text)));
+        if !matches {
+            return runner_failure_outcome(w, actionable,
+                &anyhow::anyhow!("text_readback_unproven: whole original field value could not verify all chunks; text outcome unknown; do not replay"),
+                "text readback", detail);
+        }
+    }
+    detail.get_or_insert_with(|| serde_json::json!({}))["verification"] = serde_json::json!({
+        "status": if all_verified { "verified" } else { "unverified" },
+        "verified": all_verified, "scope": "element_value",
+        "reason": if all_verified { "typed_value" } else { "runner_readback_unavailable" },
+        "application_commit": "not_verified"
+    });
     actionable.store(true, Ordering::Release);
     RunnerControlOutcome::Applied
 }
@@ -11493,6 +12322,7 @@ fn renew_after_long_text(state: &AppState, headers: &HeaderMap, action: &serde_j
     if let Some(owner) = slot.as_mut() {
         if lease_remaining(owner.last_seen, now, lease).is_zero() { return; }
         owner.last_seen = owner.last_seen.max(now);
+        owner.last_active = now;
     }
     state.touch_activity();
 }
@@ -11591,10 +12421,21 @@ async fn refuse_scroll_alert(
     false
 }
 
+async fn with_target_state_detail(response: Response, detail: Option<&serde_json::Value>) -> Response {
+    let Some(diagnostics) = detail.and_then(|detail| detail.get("target_diagnostics")) else { return response; };
+    let (response, body) = read_json_response(response).await;
+    let Some(mut body) = body else { return response; };
+    body["target_diagnostics"] = diagnostics.clone();
+    let (mut parts, _) = response.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(body.to_string()))
+}
+
 async fn with_scroll_alert_detail(
     response: Response,
     detail: Option<&serde_json::Value>,
 ) -> Response {
+    let response = with_target_state_detail(response, detail).await;
     let Some(detail) = detail.filter(|d| d.get("alert").is_some()) else {
         return response;
     };
@@ -11631,6 +12472,30 @@ async fn direct_agent_action(
         .get("type")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
+    if typ == "tap" && value.get("confirm_checkout").is_some_and(|value| !value.is_boolean()) {
+        return RunnerControlOutcome::InvalidValue("confirm_checkout must be a boolean");
+    }
+    let raw_tap = typ == "tap" && value.get("element").is_none() && value.get("label").is_none()
+        && value.get("x").and_then(serde_json::Value::as_f64).is_some_and(|x| x.is_finite() && (0.0..=1.0).contains(&x))
+        && value.get("y").and_then(serde_json::Value::as_f64).is_some_and(|y| y.is_finite() && (0.0..=1.0).contains(&y));
+    if raw_tap && crate::checkout_guard::enabled() && value.get("confirm_checkout") != Some(&serde_json::Value::Bool(true)) {
+        // Use the existing action permit and a fresh tree: a previous batch
+        // step may have opened a paywall. Never infer safety from stale pixels.
+        let snapshot = tokio::time::timeout_at(deadline, w.element_snapshot()).await;
+        if dispatch_allowed.is_some_and(|allowed| !allowed()) {
+            return RunnerControlOutcome::Refused("control_scope_changed",
+                "control or privacy scope changed during checkout inspection; the decision was withheld and no tap was sent");
+        }
+        match snapshot {
+            Ok(Ok(snapshot)) if crate::checkout_guard::has_checkout_cues(&snapshot.rows) => {
+                return RunnerControlOutcome::Refused("checkout_confirmation_required",
+                    "Visible billing cues: no coordinate tap was sent. Use element+snapshot for Close or another semantic target; confirm_checkout:true requires the user's explicit authorization of the actual coordinate action.");
+            }
+            Ok(Ok(snapshot)) if snapshot.coverage == crate::runner::SnapshotCoverage::Complete => {}
+            _ => return RunnerControlOutcome::Refused("checkout_screen_unproven",
+                "Checkout protection could not obtain a complete current screen; no coordinate tap was sent. Read the screen and use a snapshot-bound element, or confirm only the actual action explicitly authorized by the user."),
+        }
+    }
     if !is_input_continuation(value) { w.discard_input_continuation(); }
     let custom_result: Option<anyhow::Result<()>> = match typ {
         "launch_app" => {
@@ -11727,6 +12592,10 @@ async fn direct_agent_action(
                 Err(UniqueLabelTapError::InvalidTarget) => {
                     return RunnerControlOutcome::InvalidElementTarget;
                 }
+                Err(UniqueLabelTapError::StateUnproven(diagnostics)) => {
+                    *detail = Some(serde_json::json!({"target_diagnostics": diagnostics}));
+                    return RunnerControlOutcome::Refused("target_state_unproven", TARGET_STATE_UNPROVEN_HINT);
+                }
                 Err(UniqueLabelTapError::Refused(error, hint)) => {
                     return RunnerControlOutcome::Refused(error, hint);
                 }
@@ -11766,6 +12635,10 @@ async fn direct_agent_action(
                 }
                 Err(UniqueLabelTapError::InvalidTarget) => {
                     return RunnerControlOutcome::InvalidElementTarget;
+                }
+                Err(UniqueLabelTapError::StateUnproven(diagnostics)) => {
+                    *detail = Some(serde_json::json!({"target_diagnostics": diagnostics}));
+                    return RunnerControlOutcome::Refused("target_state_unproven", TARGET_STATE_UNPROVEN_HINT);
                 }
                 Err(UniqueLabelTapError::Refused(error, hint)) => {
                     return RunnerControlOutcome::Refused(error, hint);
@@ -11989,6 +12862,28 @@ async fn direct_control(
             false,
             Some(&dispatch_allowed),
         )).await;
+        if outcome == RunnerControlOutcome::Applied {
+            state.touch_activity();
+            if is_lock_shortcut(&value) {
+                mark_runner_locked(&state, &capture_scope);
+            } else {
+                let locked = recover(state.runner_health.lock()).locked;
+                *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                    up: true,
+                    actionable: true,
+                    locked,
+                };
+            }
+        } else if outcome == RunnerControlOutcome::Failed {
+            let locked = recover(state.runner_health.lock()).locked;
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                up: true,
+                actionable: false,
+                locked,
+            };
+        } else if outcome == RunnerControlOutcome::NotSent {
+            mark_runner_read_path_unactionable(&state);
+        }
         Some((outcome, recorded_locator))
     })
     .await;
@@ -12006,13 +12901,6 @@ async fn direct_control(
         }
     };
     if outcome == RunnerControlOutcome::Applied {
-        state.touch_activity();
-        let locked = recover(state.runner_health.lock()).locked;
-        *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
-            up: true,
-            actionable: true,
-            locked,
-        };
         let mut body = serde_json::json!({"ok":true});
         if let Some(capture) = detail.as_ref().and_then(|value| value.get("system_capture")) {
             body["system_capture"] = capture.clone();
@@ -12032,19 +12920,12 @@ async fn direct_control(
         return with_app_lifecycle_receipt(control_scope_interrupted_response(), detail.as_ref()).await;
     }
     if outcome == RunnerControlOutcome::Failed {
-        let locked = recover(state.runner_health.lock()).locked;
-        *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
-            up: true,
-            actionable: false,
-            locked,
-        };
         return runner_failed_after_dispatch_response_with(detail.as_ref());
     }
     if outcome == RunnerControlOutcome::RunnerRejected {
         return runner_rejected_response(detail.as_ref());
     }
     if outcome == RunnerControlOutcome::NotSent {
-        mark_runner_read_path_unactionable(&state);
         return runner_failed_before_dispatch_response();
     }
     if outcome == RunnerControlOutcome::InvalidElementSnapshot {
@@ -12137,8 +13018,9 @@ enum AgentActionStep {
         #[serde(default = "default_agent_actions_poll_ms")]
         poll_ms: u64,
     },
-    /// A bounded animation pause. This is deliberately small and should not be
-    /// used instead of a semantic `wait_for` gate.
+    /// One fresh image check before the following input; no polling or image in the result.
+    AssertImage { expect: core::image_assertion::ImageAssertion },
+    /// A bounded animation pause; prefer a semantic or image precondition.
     Pause { ms: u64 },
 }
 
@@ -12341,7 +13223,7 @@ async fn guard_foreground(
 /// endpoint used to answer `device_not_drivable` and leave it released).
 /// Whether an action should first try to open a locked phone: the last
 /// observation says it is locked, and nothing says a passcode guards it.
-fn should_unlock_before_action(
+fn should_probe_unlock_before_action(
     cached_locked: Option<bool>,
     report: crate::keep_awake::LockReport,
 ) -> bool {
@@ -12370,15 +13252,48 @@ async fn unlock_before_action(
             && weak.upgrade().is_some_and(|state| original.current(&state)));
     if !allowed() { return Err(crate::timing::ControlInterruption {mutations_admitted:false}); }
     let cached = recover(state.runner_health.lock()).locked;
-    if !should_unlock_before_action(cached, crate::keep_awake::lock_report()) { return Ok(()); }
+    if !should_probe_unlock_before_action(cached, crate::keep_awake::lock_report()) { return Ok(()); }
     let budget = deadline.saturating_duration_since(tokio::time::Instant::now())
         .saturating_sub(std::time::Duration::from_secs(6))
         .min(std::time::Duration::from_secs(5));
     if budget.is_zero() {
         return if allowed() {Ok(())} else {Err(crate::timing::ControlInterruption {mutations_admitted:false})};
     }
+    let unlock_deadline = tokio::time::Instant::now() + budget;
+    let endpoint = client.keep_awake_endpoint();
+    let report = match tokio::time::timeout_at(unlock_deadline, endpoint.read()).await {
+        Ok(Ok(report)) => report,
+        _ => {
+            return if allowed() {
+                Ok(())
+            } else {
+                Err(crate::timing::ControlInterruption { mutations_admitted: false })
+            };
+        }
+    };
+    if report.locked.is_some() || report.passcode.is_some() || report.auto_lock.is_some() {
+        crate::lock_readiness::note_runner_report(&report);
+    }
+    if !can_auto_unlock(&report) {
+        return if allowed() {
+            Ok(())
+        } else {
+            Err(crate::timing::ControlInterruption { mutations_admitted: false })
+        };
+    }
+    if !allowed() {
+        return Err(crate::timing::ControlInterruption { mutations_admitted: false });
+    }
+    let remaining = unlock_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return if allowed() {
+            Ok(())
+        } else {
+            Err(crate::timing::ControlInterruption { mutations_admitted: false })
+        };
+    }
     let result = crate::timing::with_control_permit(allowed.clone(),
-        tokio::time::timeout(budget, client.unlock())).await;
+        tokio::time::timeout(remaining, client.unlock())).await;
     match result {
         Err(interrupted) => return Err(interrupted),
         Ok(Ok(Ok(()))) => {
@@ -12580,6 +13495,10 @@ fn validate_agent_action_value(
     let invalid = |detail: &str| Err(format!("steps[{index}].action {detail}"));
     match typ {
         "tap" => {
+            if action.get("confirm_checkout").is_some_and(|value| !value.is_boolean()) {
+                return invalid("tap confirm_checkout must be a boolean");
+            }
+
             let modes = usize::from(action.contains_key("label"))
                 + usize::from(action.contains_key("element"))
                 + usize::from(action.contains_key("x") || action.contains_key("y"));
@@ -12639,6 +13558,11 @@ fn validate_agent_action_value(
         "multi_longpress" => {
             if multi_hold_points(&serde_json::Value::Object(action.clone())).is_none() {
                 return invalid("multi_longpress needs 2–5 distinct normalized points and duration_ms from 1 to 10000");
+            }
+        }
+        "pinch" => {
+            if let Err(hint) = core::pinch::Pinch::parse(&serde_json::Value::Object(action.clone())) {
+                return invalid(hint);
             }
         }
         "longpress" => {
@@ -12764,9 +13688,9 @@ fn validate_agent_action_value(
             if !action
                 .get("name")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|name| matches!(name, "home" | "spotlight" | "switcher" | "save_screenshot" | "volume_up" | "volume_down"))
+                .is_some_and(|name| matches!(name, "home" | "spotlight" | "lock" | "switcher" | "save_screenshot" | "volume_up" | "volume_down"))
             {
-                return invalid("shortcut must be home, spotlight, switcher, save_screenshot, volume_up or volume_down");
+                return invalid("shortcut must be home, spotlight, lock, switcher, save_screenshot, volume_up or volume_down");
             }
         }
         "drag" if action.contains_key("points") => {
@@ -13079,6 +14003,9 @@ fn validate_agent_actions(request: &AgentActionsRequest) -> Result<(), String> {
                     ));
                 }
                 declared_wait_ms = declared_wait_ms.saturating_add(if *timeout_ms == 0 {core::SINGLE_READ_WAIT_BUDGET_MS} else {*timeout_ms});
+            }
+            AgentActionStep::AssertImage { expect } => {
+                crate::image_assertion::prepare(expect).map_err(|error| format!("steps[{index}]: {error}"))?;
             }
             AgentActionStep::Pause { ms } => {
                 if *ms == 0 || *ms > AGENT_ACTIONS_MAX_PAUSE_MS {
@@ -13725,8 +14652,13 @@ fn private_batch_refusal_with_steps(index: usize, completed: usize, applied: usi
 }
 
 fn batch_needs_private_scope(request: &AgentActionsRequest) -> bool {
-    request.observe || request.steps.iter().any(|step|
-        matches!(step, AgentActionStep::WaitFor { .. })
+    request.steps.iter().any(|step| matches!(step, AgentActionStep::Action {action,..} if action["type"]=="tap_locator"))
+        || (crate::checkout_guard::enabled() && request.steps.iter().any(|step|
+        matches!(step, AgentActionStep::Action {action,..} if action["type"]=="tap"
+            && action.get("element").is_none() && action.get("label").is_none()
+            && action.get("confirm_checkout") != Some(&serde_json::Value::Bool(true)))))
+        || request.observe || request.steps.iter().any(|step|
+        matches!(step, AgentActionStep::WaitFor { .. } | AgentActionStep::AssertImage { .. })
             || matches!(step, AgentActionStep::Action { action, .. } if is_capture_or_volume(action) || action.get("type").and_then(serde_json::Value::as_str) == Some("set_value")))
 }
 
@@ -13784,13 +14716,26 @@ async fn agent_actions_generation(
     }
     let single_read_only = matches!(
         request.steps.as_slice(),
-        [AgentActionStep::WaitFor { timeout_ms: 0, .. }]
+        [AgentActionStep::WaitFor { timeout_ms: 0, .. } | AgentActionStep::AssertImage { .. }]
     );
     let observes_screen = batch_needs_private_scope(&request);
     match claim_phone_owner(&state, &headers) {
         Err(refused) => return refused,
         Ok(true) if !single_read_only && !request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if is_input_continuation(action))) => prewarm_on_new_lease(&state, &headers),
         Ok(_) => {}
+    }
+    // A released phone has no active read scope. Report/start its lifecycle
+    // recovery before the scope fence can misclassify it as a private screen.
+    // An actual private hold must still block recovery and observations.
+    if !screen_private_now(&state.private_until)
+        && (state.released.load(std::sync::atomic::Ordering::Acquire)
+            || state.runner_lifecycle.is_transitioning())
+    {
+        let refusal = if single_read_only { transition_refusal(&state) }
+            else { control_readiness_refusal(&state) };
+        if let Some(refusal) = refusal {
+            return refusal.for_batch().into_response();
+        }
     }
     let mut capture_scope = ScreenReadScope::capture(&state);
     capture_scope.privacy_epoch = privacy_generation;
@@ -13891,11 +14836,15 @@ async fn agent_actions_scoped(
     // Control priority first: a health probe must not hold the runner while
     // the focus step (or the action after it) waits for it.
     let _priority = state.begin_runner_control();
-    let single_read_only = matches!(request.steps.as_slice(), [AgentActionStep::WaitFor {timeout_ms: 0, ..}]);
-    let system_request_only = request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if is_capture_or_volume(action)))
-        && !request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if !is_capture_or_volume(action)));
+    let single_read_only = matches!(request.steps.as_slice(), [AgentActionStep::WaitFor {timeout_ms: 0, ..} | AgentActionStep::AssertImage { .. }]);
+    let system_request_only = request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if is_capture_or_volume(action) || is_lock_shortcut(action)))
+        && !request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if !is_capture_or_volume(action) && !is_lock_shortcut(action)));
     let has_continuation = request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if is_input_continuation(action)));
-    if !system_request_only && !single_read_only && !has_continuation { engage_agent_focus(&state, runner, first_launch.flatten(), true).await; }
+    // Do not open a Focus helper before a leading visual guard: that would
+    // change the very screen the precondition must observe.
+    let image_before_input=request.steps.iter().take_while(|step| !matches!(step,AgentActionStep::Action {..}))
+        .any(|step|matches!(step,AgentActionStep::AssertImage {..}));
+    if !system_request_only && !single_read_only && !has_continuation && !image_before_input { engage_agent_focus(&state, runner, first_launch.flatten(), true).await; }
     // Long text steps add their typing time (zero for text up to one chunk).
     let typing_allowance: std::time::Duration = request
         .steps
@@ -13907,7 +14856,9 @@ async fn agent_actions_scoped(
         .sum();
     // A standalone single-read wait also bounds waiting for the runner mutex.
     // In a longer batch its read window starts when that step is reached.
-    let batch_budget = if single_read_only {
+    let batch_budget = if matches!(request.steps.as_slice(),[AgentActionStep::AssertImage {..}]) {
+        std::time::Duration::from_secs(5)
+    } else if single_read_only {
         std::time::Duration::from_millis(core::SINGLE_READ_WAIT_BUDGET_MS)
     } else { AGENT_ACTIONS_DEADLINE + typing_allowance };
     let batch_deadline = tokio::time::Instant::now() + batch_budget;
@@ -13935,6 +14886,7 @@ async fn agent_actions_scoped(
 
     let mut completed = 0_usize;
     let mut applied_actions = 0_usize;
+    let mut last_applied_was_lock = false;
     let mut step_results = Vec::with_capacity(request.steps.len());
     for (index, step) in request.steps.iter().enumerate() {
         if batch_privacy_revoked(&state, observes_screen, privacy_generation, &capture_scope) {
@@ -13971,45 +14923,71 @@ async fn agent_actions_scoped(
 
         match step {
             AgentActionStep::Action { action, after_ms } => {
-                if let Err(refusal) = scoped_observation(&state, &capture_scope, guard_foreground(&mut w, action)).await {
-                    let mut body = agent_actions_failure_body(
-                        index,
-                        completed,
-                        applied_actions,
-                        refusal.error(),
-                        "not_sent",
-                        applied_actions == 0
-                            && matches!(refusal, crate::guard::Refusal::ForegroundUnknown),
-                        &step_results,
-                        None,
-                    );
-                    if let (Some(body), serde_json::Value::Object(extra)) =
-                        (body.as_object_mut(), refusal.to_json())
-                    {
-                        for key in ["hint", "app"] {
-                            if let Some(value) = extra.get(key) {
-                                body.insert(key.to_string(), value.clone());
-                            }
-                        }
-                    }
-                    return agent_actions_json(StatusCode::FORBIDDEN, body);
-                }
                 // Dispatch exactly once. If the batch deadline wins after this
                 // point, the action outcome is unknown and the whole batch must
                 // not be replayed automatically.
                 let post_mark = w.last_post();
                 let mut step_detail = None;
+                let mut guard_blocked: Option<crate::guard::Refusal> = None;
                 let dispatch_allowed = || capture_scope.current(&state) && tokio::time::Instant::now() < batch_deadline;
                 let outcome = match tokio::time::timeout_at(
                     batch_deadline,
-                    scoped_runner_action(&state, &capture_scope, batch_deadline, direct_agent_action(
-                        &mut w,
-                        &state.runner_actionable,
-                        action,
-                        &mut step_detail,
-                        batch_deadline,
-                        Some(&dispatch_allowed),
-                    capture_scope.text_scope(named_owner(&headers)).as_ref(), )),
+                    scoped_runner_action(&state, &capture_scope, batch_deadline, async {
+                        if !is_capture_or_volume(action) && !is_input_continuation(action) {
+                            if let Err(interrupted) = unlock_before_action(
+                                &state,
+                                &mut w,
+                                batch_deadline,
+                                &capture_scope,
+                            )
+                            .await
+                            {
+                                return control_interruption_outcome(interrupted);
+                            }
+                        }
+                        if let Err(refusal) =
+                            scoped_observation(&state, &capture_scope, guard_foreground(&mut w, action)).await
+                        {
+                            if capture_scope.current(&state) {
+                                guard_blocked = Some(refusal);
+                            }
+                            return if w.last_post() != post_mark {
+                                RunnerControlOutcome::ScopeInterrupted
+                            } else {
+                                RunnerControlOutcome::Refused("guard_refused", "")
+                            };
+                        }
+                        if !capture_scope.current(&state) {
+                            return if w.last_post() != post_mark {
+                                RunnerControlOutcome::ScopeInterrupted
+                            } else {
+                                control_interruption_outcome(crate::timing::ControlInterruption {
+                                    mutations_admitted: false,
+                                })
+                            };
+                        }
+                        let outcome = direct_agent_action(
+                            &mut w,
+                            &state.runner_actionable,
+                            action,
+                            &mut step_detail,
+                            batch_deadline,
+                            Some(&dispatch_allowed),
+                            capture_scope.text_scope(named_owner(&headers)).as_ref(),
+                        )
+                        .await;
+                        if outcome == RunnerControlOutcome::NotSent && !capture_scope.current(&state)
+                        {
+                            return if w.last_post() != post_mark {
+                                RunnerControlOutcome::ScopeInterrupted
+                            } else {
+                                control_interruption_outcome(crate::timing::ControlInterruption {
+                                    mutations_admitted: false,
+                                })
+                            };
+                        }
+                        outcome
+                    }),
                 )
                 .await
                 {
@@ -14042,6 +15020,30 @@ async fn agent_actions_scoped(
                         ), step_detail.as_ref()).await;
                     }
                 };
+                if let Some(refusal) = guard_blocked {
+                    let mut body = agent_actions_failure_body(
+                        index,
+                        completed,
+                        applied_actions,
+                        refusal.error(),
+                        "not_sent",
+                        applied_actions == 0
+                            && w.last_post() == post_mark
+                            && matches!(refusal, crate::guard::Refusal::ForegroundUnknown),
+                        &step_results,
+                        None,
+                    );
+                    if let (Some(body), serde_json::Value::Object(extra)) =
+                        (body.as_object_mut(), refusal.to_json())
+                    {
+                        for key in ["hint", "app"] {
+                            if let Some(value) = extra.get(key) {
+                                body.insert(key.to_string(), value.clone());
+                            }
+                        }
+                    }
+                    return agent_actions_json(StatusCode::FORBIDDEN, body);
+                }
                 // An optional alert step ({"if_present":true}) that found no
                 // alert is a pass: occasional system prompts ("Allow Paste")
                 // can be written into a flow without failing it when they do
@@ -14215,6 +15217,13 @@ async fn agent_actions_scoped(
                         None,
                     );
                     copy_app_lifecycle_receipt(&mut body, step_detail.as_ref());
+                    // The correction for a refused value (e.g. a pinch centre in the
+                    // edge zone vs. fingers too close) is what the caller acts on.
+                    if let RunnerControlOutcome::InvalidValue(hint) = &outcome {
+                        if body.get("hint").is_none() {
+                            body["hint"] = serde_json::Value::String((*hint).to_string());
+                        }
+                    }
                     if let Some(replacement) = step_detail.as_ref().and_then(|d| d.get("replacement")) {
                         body["replacement"] = replacement.clone();
                     }
@@ -14231,6 +15240,10 @@ async fn agent_actions_scoped(
                     .await;
                 }
                 applied_actions += 1;
+                last_applied_was_lock = is_lock_shortcut(action);
+                if last_applied_was_lock {
+                    mark_runner_locked(&state, &capture_scope);
+                }
                 let rebound_rect=w.activity_rebound_rect.take();
                 record_activity(&state, &headers, action, w.cached_window_size(), &capture_scope, rebound_rect);
                 let mut receipt = serde_json::json!({
@@ -14276,6 +15289,40 @@ async fn agent_actions_scoped(
                         &step_results,
                         None,
                     );
+                }
+            }
+            AgentActionStep::AssertImage { expect } => {
+                let prepared=match crate::image_assertion::prepare(expect) {
+                    Ok(prepared)=>prepared,
+                    Err(_) => return agent_actions_failure(StatusCode::UNPROCESSABLE_ENTITY,index,completed,applied_actions,
+                        "image_reference_invalid","not_sent",applied_actions==0,&step_results,None),
+                };
+                let deadline=std::cmp::min(batch_deadline,tokio::time::Instant::now()+std::time::Duration::from_secs(5));
+                let capture=scoped_observation(&state,&capture_scope,async {
+                    let shot=crate::runner::ShotRequest {max_side:Some(1600),jpeg:false,quality:crate::runner::ShotRequest::DEFAULT_QUALITY};
+                    tokio::time::timeout_at(deadline,w.screenshot_sized(shot,deadline.saturating_duration_since(tokio::time::Instant::now()))).await
+                }).await;
+                if batch_privacy_revoked(&state,true,privacy_generation,&capture_scope) {
+                    return private_batch_refusal_with_steps(index,completed,applied_actions,&step_results);
+                }
+                let mut observation=match capture {
+                    Ok(Ok(capture)) => match crate::image_assertion::compare(&prepared,&capture.bytes) {
+                        Ok(observation)=>observation,
+                        Err(reason)=>serde_json::json!({"read":false,"source":"fresh_region_image","reason":reason}),
+                    },
+                    _=>serde_json::json!({"read":false,"source":"fresh_region_image","reason":"capture_unavailable"}),
+                };
+                observation["checked_region"]=serde_json::json!(expect.region());
+                observation["min_similarity"]=expect.threshold().into();
+                if observation.get("similarity").is_none() { observation["similarity"]=serde_json::Value::Null; }
+                if observation.get("matched").is_none() { observation["matched"]=false.into(); }
+                if observation.get("matched_region").is_none() { observation["matched_region"]=serde_json::Value::Null; }
+                let matched=observation["matched"]==true;
+                step_results.push(serde_json::json!({"index":index,"kind":"assert_image","ok":matched,"observation":observation}));
+                if !matched {
+                    let error=if observation["read"]==true {"image_mismatch"} else {"image_unreadable"};
+                    return agent_actions_failure(StatusCode::CONFLICT,index,completed,applied_actions,error,"not_sent",
+                        applied_actions==0,&step_results,Some(observation));
                 }
             }
             AgentActionStep::Pause { ms } => {
@@ -14539,7 +15586,7 @@ async fn agent_actions_scoped(
     }
     state.touch_activity();
     // A read-only wait (including /alert/text) proves no input capability.
-    if applied_actions > 0 {
+    if applied_actions > 0 && !last_applied_was_lock {
         let mut health = recover(state.runner_health.lock());
         health.up = true;
         health.actionable = true;
@@ -14550,7 +15597,7 @@ async fn agent_actions_scoped(
         "applied_actions": applied_actions,
         "steps": step_results
     });
-    if request.observe {
+    if request.observe && !last_applied_was_lock {
         // Observation only: the batch's verdict is already fixed above.
         let budget = std::time::Duration::from_millis(AGENT_INPUT_SETTLE_DEFAULT_MS);
         let (observed, report) =
@@ -14700,6 +15747,8 @@ fn value_scope_failure() -> serde_json::Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ValueReadRequest {
+    element: Option<usize>,
+    snapshot: Option<String>,
     identifier: Option<String>,
     label: Option<String>,
     kind: Option<String>,
@@ -14727,6 +15776,40 @@ fn unsupported_value_read(error: &crate::runner::RunnerHttpError) -> Response {
             "The selected Runner did not provide a usable complete-value endpoint. Check the selected Runner's capabilities or use another permitted read; no preview was promoted to a complete value."),
     };
     unavailable_value_read(reason, hint)
+}
+
+/// A read reference must still name the exact served tree. Never use a
+/// duplicate's ordinal as evidence: resolve its live frame uniquely, or refuse.
+async fn value_read_snapshot_target(
+    client: &mut crate::runner::RunnerClient,
+    rows: &[crate::runner::ElementRow], index: usize, expected: &str,
+) -> anyhow::Result<Result<String, &'static str>> {
+    let live = client.element_snapshot().await?;
+    if !live.coverage.is_complete() { return Ok(Err("target_scope_unproven")); }
+    if element_snapshot_id(&live.rows)? != expected { return Ok(Err("stale_element_snapshot")); }
+    let row = &rows[index];
+    if row.kind.is_empty() || element_center(row).is_none() { return Ok(Err("invalid_element_target")); }
+    let mut selector = format!("type == {}", runner_predicate_literal(&format!("XCUIElementType{}", row.kind)));
+    if let Some(id) = row.identifier.as_deref().filter(|id| !id.is_empty()) {
+        selector.push_str(&format!(" AND identifier == {}", runner_predicate_literal(id)));
+    } else if !row.label.is_empty() {
+        selector.push_str(&format!(" AND label == {}", runner_predicate_literal(&row.label)));
+    }
+    let matches = client.find_element_matches("predicate string", &selector).await?;
+    if !matches.coverage.is_complete() { return Ok(Err("target_scope_unproven")); }
+    if matches.ids.is_empty() { return Ok(Err("element_not_found")); }
+    if matches.ids.len() > SNAPSHOT_PICK_MAX_RECT_READS { return Ok(Err("ambiguous_element")); }
+    let mut selected = None;
+    for id in matches.ids {
+        // Every candidate must be readable; an unreadable frame could be the
+        // selected field too. Do not return another field's contents.
+        let rect = client.element_rect(&id).await?;
+        if rects_match(rect, row.rect) {
+            if selected.is_some() { return Ok(Err("ambiguous_element")); }
+            selected = Some(id);
+        }
+    }
+    Ok(selected.ok_or("stale_element_snapshot"))
 }
 
 async fn agent_value(
@@ -14758,19 +15841,32 @@ async fn agent_value(
         Ok(request) => request,
         Err(_) => return invalid_list_request("invalid value-read request".into()),
     };
-    let selector = match (request.identifier.as_deref(), request.label.as_deref()) {
+    let indexed = request.element.is_some() || request.snapshot.is_some();
+    let retained = if indexed {
+        if request.identifier.is_some() || request.label.is_some() || request.kind.is_some() {
+            return invalid_list_request("element+snapshot cannot be combined with identifier, label or kind".into());
+        }
+        let (Some(index), Some(snapshot)) = (request.element, request.snapshot.as_deref().filter(|id| !id.is_empty())) else {
+            return invalid_list_request("give element and nonempty snapshot together".into());
+        };
+        let Some(rows) = lookup_element_snapshot(&state, snapshot) else { return stale_element_snapshot_response(); };
+        let Some(row) = rows.get(index) else { return invalid_element_snapshot_response(); };
+        if row.kind == "SecureTextField" {
+            return json_response(StatusCode::FORBIDDEN,
+                serde_json::json!({"ok":false,"error":"secure_value_read_requires_human"}));
+        }
+        Some((rows, index))
+    } else { None };
+    let selector = if indexed { String::new() } else { match (request.identifier.as_deref(), request.label.as_deref()) {
         (Some(id), None) if !id.is_empty() && id.chars().count() <= 512 => {
             format!("identifier == {}", runner_predicate_literal(id))
         }
         (None, Some(label)) if !label.is_empty() && label.chars().count() <= 512 => {
             format!("label == {}", runner_predicate_literal(label))
         }
-        _ => {
-            return invalid_list_request(
-                "give exactly one nonempty identifier or label, at most 512 characters".into(),
-            )
-        }
-    };
+        _ => return invalid_list_request(
+            "give element+snapshot, or one nonempty identifier/label (at most 512 characters)".into()),
+    }};
     let limit = request.max_utf16.unwrap_or(8192);
     if !(1..=65536).contains(&limit) {
         return invalid_list_request("max_utf16 must be 1...65536".into());
@@ -14800,15 +15896,17 @@ async fn agent_value(
     let work = scoped_value_read(&state, &scope, async {
         let _priority = state.begin_runner_control();
         let mut client = runner.lock().await;
-        let ids = client.find_elements("predicate string", &selector).await?;
-        if ids.len() != 1 {
-            return Ok::<_, anyhow::Error>(Err(if ids.is_empty() {
-                "element_not_found"
-            } else {
-                "ambiguous_element"
-            }));
-        }
-        client.read_element_value(&ids[0], limit).await.map(Ok)
+        let target = if let Some((rows, index)) = retained.as_ref() {
+            value_read_snapshot_target(&mut client, rows, *index, request.snapshot.as_deref().unwrap_or("")).await?
+        } else {
+            let matches = client.find_element_matches("predicate string", &selector).await?;
+            if !matches.coverage.is_complete() { Err("target_scope_unproven") }
+            else { match matches.ids.as_slice() {
+                [] => Err("element_not_found"), [only] => Ok(only.clone()), _ => Err("ambiguous_element")
+            }}
+        };
+        let id = match target { Ok(id) => id, Err(error) => return Ok::<_, anyhow::Error>(Err(error)) };
+        client.read_element_value(&id, limit).await.map(Ok)
     });
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), work).await;
     let current = || scope.current(&state);
@@ -14821,7 +15919,8 @@ async fn agent_value(
                 json_response(StatusCode::OK, value)
             }
             Ok(Some(Ok(Err(error)))) => json_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
+                if matches!(error, "stale_element_snapshot" | "target_scope_unproven") { StatusCode::CONFLICT }
+                else { StatusCode::UNPROCESSABLE_ENTITY },
                 serde_json::json!({"ok":false,"error":error}),
             ),
             Err(_) => json_response(
@@ -15148,7 +16247,20 @@ fn remember_page(
     Some(snapshot)
 }
 
+fn foreground_unproven(error: &anyhow::Error) -> bool {
+    crate::runner::runner_http_error(error).is_some_and(|error|
+        error.status == reqwest::StatusCode::CONFLICT && error.code.as_deref() == Some("foreground_unproven"))
+}
+
+fn foreground_read_refusal() -> Response {
+    json_response(StatusCode::CONFLICT, serde_json::json!({
+        "ok":false,"elements":[],"error":"foreground_unproven","outcome":"not_sent","retry_safe":true,
+        "hint":"The visible foreground process could not be proven, so no application tree was returned. Close the floating overlay or bring the intended app fully to the foreground, then read again. The runner was not restarted."
+    }))
+}
+
 fn first_read_failed(state: &AppState, error: &anyhow::Error) -> Response {
+    if foreground_unproven(error) { return foreground_read_refusal(); }
     tracing::warn!("list read failed before any swipe: {error:#}");
     mark_runner_read_path_unactionable(state);
     json_response(
@@ -16531,7 +17643,7 @@ async fn agent_input_inner(
     // the focus step (or the action after it) waits for it.
     let _priority = state.begin_runner_control();
     let focus_started = tokio::time::Instant::now();
-    if !is_capture_or_volume(&value) && !is_input_continuation(&value) {
+    if !is_capture_or_volume(&value) && !is_input_continuation(&value) && !is_lock_shortcut(&value) {
         engage_agent_focus(&state, runner, crate::focus::launch_bundle(&value), true).await;
     }
     // A long text gets its typing time on top (zero for text up to one chunk),
@@ -16542,28 +17654,7 @@ async fn agent_input_inner(
     if tokio::time::Instant::now() >= agent_runner_deadline {
         return runner_deadline_response(false);
     }
-    // Owner limits (`crate::guard`), checked last so a refused action costs
-    // no budget; the foreground read happens only with a blocklist.
     let policy = crate::guard::Policy::get();
-    if policy.is_active() {
-        if policy.needs_foreground(&value) {
-            let checked = tokio::time::timeout_at(agent_runner_deadline, async {
-                let mut client = runner.lock().await;
-                guard_foreground(&mut client, &value).await
-            })
-            .await;
-            match checked {
-                Ok(Ok(())) => {}
-                Ok(Err(refusal)) => return guard_refusal(&refusal, false),
-                Err(_) => return runner_deadline_response(false),
-            }
-        }
-        if let Err(refusal) =
-            crate::guard::charge(policy, &guard_owner(&headers), 1, crate::metrics::now_ms())
-        {
-            return guard_refusal(&refusal, false);
-        }
-    }
     let dispatched = Arc::new(std::sync::Mutex::new(None::<Option<std::time::Instant>>));
     let dispatch_marker = dispatched.clone();
     let want_delta = query.return_mode.as_deref() == Some("delta");
@@ -16579,6 +17670,11 @@ async fn agent_input_inner(
     // follows gets its own, strictly shorter deadline, so a slow `/source`
     // or `/alert/text` can never turn an applied action into
     // `outcome_unknown` and can never cause the mutation to be re-sent.
+    enum SingleInputDispatch<'a> {
+        Expired,
+        Refused(Response),
+        Done(tokio::sync::MutexGuard<'a, crate::runner::RunnerClient>, RunnerControlOutcome),
+    }
     let mut detail = None;
     let dispatch = tokio::time::timeout_at(agent_runner_deadline, async {
         let mut client = runner.lock().await;
@@ -16586,31 +17682,89 @@ async fn agent_input_inner(
             || state.runner_lifecycle.is_transitioning()
             || state.released.load(std::sync::atomic::Ordering::Acquire)
         {
-            return None;
+            return SingleInputDispatch::Expired;
         }
-        *recover(dispatch_marker.lock()) = Some(client.last_post());
+        let post_mark = client.last_post();
+        *recover(dispatch_marker.lock()) = Some(post_mark);
         let dispatch_allowed = || capture_scope.current(&state) && tokio::time::Instant::now() < agent_runner_deadline;
+        let mut guard_blocked: Option<crate::guard::Refusal> = None;
         let outcome = scoped_runner_action(&state, &capture_scope, agent_runner_deadline, async {
-            if !is_capture_or_volume(&value) && !is_input_continuation(&value) {
+            if !is_capture_or_volume(&value) && !is_input_continuation(&value) && !is_lock_shortcut(&value) {
                 if let Err(interrupted) = unlock_before_action(&state, &mut client, agent_runner_deadline, &capture_scope).await {
                     return control_interruption_outcome(interrupted);
                 }
             }
-            direct_agent_action(
+            // Owner limits (`crate::guard`), checked against the post-unlock screen
+            // under the same runner guard so a refused action costs no budget.
+            if policy.is_active() {
+                if policy.needs_foreground(&value) {
+                    if let Err(refusal) = scoped_observation(&state, &capture_scope, guard_foreground(&mut client, &value)).await {
+                        if capture_scope.current(&state) {
+                            guard_blocked = Some(refusal);
+                        }
+                        return if client.last_post() != post_mark {
+                            RunnerControlOutcome::ScopeInterrupted
+                        } else {
+                            RunnerControlOutcome::Refused("guard_refused", "")
+                        };
+                    }
+                }
+                if !capture_scope.current(&state) {
+                    return if client.last_post() != post_mark {
+                        RunnerControlOutcome::ScopeInterrupted
+                    } else {
+                        control_interruption_outcome(crate::timing::ControlInterruption {
+                            mutations_admitted: false,
+                        })
+                    };
+                }
+                if let Err(refusal) =
+                    crate::guard::charge(policy, &guard_owner(&headers), 1, crate::metrics::now_ms())
+                {
+                    guard_blocked = Some(refusal);
+                    return RunnerControlOutcome::Refused("guard_refused", "");
+                }
+            }
+            if !capture_scope.current(&state) {
+                return if client.last_post() != post_mark {
+                    RunnerControlOutcome::ScopeInterrupted
+                } else {
+                    control_interruption_outcome(crate::timing::ControlInterruption {
+                        mutations_admitted: false,
+                    })
+                };
+            }
+            let outcome = direct_agent_action(
                 &mut client,
                 &state.runner_actionable,
                 &value,
                 &mut detail,
                 agent_runner_deadline,
                 Some(&dispatch_allowed),
-            capture_scope.text_scope(named_owner(&headers)).as_ref(), ).await
+                capture_scope.text_scope(named_owner(&headers)).as_ref(),
+            )
+            .await;
+            if outcome == RunnerControlOutcome::NotSent && !capture_scope.current(&state) {
+                return if client.last_post() != post_mark {
+                    RunnerControlOutcome::ScopeInterrupted
+                } else {
+                    control_interruption_outcome(crate::timing::ControlInterruption {
+                        mutations_admitted: false,
+                    })
+                };
+            }
+            outcome
         }).await;
-        Some((client, outcome))
+        if let Some(refusal) = guard_blocked {
+            return SingleInputDispatch::Refused(guard_refusal(&refusal, false));
+        }
+        SingleInputDispatch::Done(client, outcome)
     })
     .await;
     let (mut client, outcome) = match dispatch {
-        Ok(Some(dispatched)) => dispatched,
-        Ok(None) => return runner_deadline_response(false),
+        Ok(SingleInputDispatch::Done(client, outcome)) => (client, outcome),
+        Ok(SingleInputDispatch::Refused(response)) => return response,
+        Ok(SingleInputDispatch::Expired) => return runner_deadline_response(false),
         Err(_) => {
             let mark = *recover(dispatched.lock());
             return with_app_lifecycle_receipt(runner_deadline_response(posted_since(runner, mark).await), detail.as_ref()).await;
@@ -16618,6 +17772,9 @@ async fn agent_input_inner(
     };
     let activity_rebound_rect=client.activity_rebound_rect.take();
     if outcome==RunnerControlOutcome::Applied {
+        if is_lock_shortcut(&value) {
+            mark_runner_locked(&state, &capture_scope);
+        }
         record_activity(&state,&headers,&value,client.cached_window_size(),&capture_scope,activity_rebound_rect);
     }
     renew_after_long_text(&state, &headers, &value, &capture_scope);
@@ -16627,7 +17784,7 @@ async fn agent_input_inner(
     // `settle_ms` and what is left of the endpoint deadline.
     let mut settled = None;
     let mut alert = None;
-    if want_delta && outcome == RunnerControlOutcome::Applied && capture_scope.current(&state) {
+    if want_delta && outcome == RunnerControlOutcome::Applied && !is_lock_shortcut(&value) && capture_scope.current(&state) {
         // The observation's clock starts HERE, after the action is
         // confirmed — it is not carved out of what the action left of its
         // own deadline. Otherwise a slow action silently eats the
@@ -16836,7 +17993,16 @@ async fn agent_input_inner(
             hinted_control_response(StatusCode::CONFLICT, error, "no_effect", hint)
         }
         RunnerControlOutcome::Refused(error, hint) => {
-            with_scroll_alert_detail(hinted_control_response(StatusCode::CONFLICT, error, "not_sent", hint), detail.as_ref()).await
+            let mut response = with_scroll_alert_detail(
+                hinted_control_response(StatusCode::CONFLICT, error, "not_sent", hint), detail.as_ref()).await;
+            if matches!(error, "checkout_confirmation_required" | "checkout_screen_unproven" | "target_state_unproven") {
+                response.extensions_mut().insert(ValueReadFence {
+                    state: state.clone(), scope: capture_scope.clone(), max_bytes: 16 * 1024,
+                    failure: serde_json::json!({"ok":false,"error":"control_scope_changed","outcome":"not_sent",
+                        "retry_safe":true,"hint":"screen inspection was withheld after control/privacy scope changed; no action was sent"})
+                });
+            }
+            response
         }
         RunnerControlOutcome::NoAlert if optional_alert(&value) => with_security_headers(
             Response::builder()
@@ -17376,7 +18542,7 @@ fn flow_after_actions(
                     }
                 }
             }
-            Some("wait_for" | "pause") => {
+            Some("wait_for" | "pause" | "assert_image") => {
                 recover(state.flow_trail.lock()).record_step(step.clone(), now)
             }
             _ => {}
@@ -17928,9 +19094,23 @@ async fn agent_elements_unfenced(
     read_scope: ScreenReadScope,
 ) -> Response {
     let owner = trusted_owner(&state, &headers);
-    let full_read = query.since.is_none();
+    if let Err(error)=crate::scope::validate(query.scope.as_deref(),query.since.as_deref()) {
+        return json_response(StatusCode::BAD_REQUEST,error);
+    }
+    let limits=query.max_depth.as_deref().map(str::parse::<u32>).transpose()
+        .and_then(|depth|query.max_nodes.as_deref().map(str::parse::<u32>).transpose().map(|nodes|(depth,nodes)));
+    let (max_depth,max_nodes)=match limits {
+        Ok(limits)=>limits,
+        Err(_)=>return json_response(StatusCode::BAD_REQUEST,serde_json::json!({"ok":false,"error":"invalid_read_options","hint":"max_depth/max_nodes must be positive integers"})),
+    };
+    let read_options=core::element_read::Options {scope:query.scope.clone(),since:query.since.clone(),read_mode:query.read_mode.clone(),max_depth,max_nodes};
+    let bounds=match read_options.validate() {
+        Ok(bounds)=>bounds,
+        Err(hint)=>return json_response(StatusCode::BAD_REQUEST,serde_json::json!({"ok":false,"error":"invalid_read_options","hint":hint})),
+    };
+    let full_read = query.since.is_none() && bounds.is_none();
     let scope = query.scope.clone();
-    let image_auto = query.image.as_deref() == Some("auto");
+    let image_auto = bounds.is_none() && query.image.as_deref() == Some("auto");
     let selector = crate::scope::parse_selector(query.selector.as_deref());
     let filter_query = query.query.clone();
     let filter_limit = query.limit.as_deref().and_then(|l| l.trim().parse::<usize>().ok());
@@ -17954,7 +19134,11 @@ async fn agent_elements_unfenced(
                     "hint":"locator_state=1 requires a full read without since"})),
             }
         })
-        .and_then(|()| ocr_mode.clone().map(|_| ()))
+        .and_then(|()| {
+            if bounds.is_some() && ocr_mode.as_ref().is_ok_and(|mode|mode.is_some()) {
+                Err(serde_json::json!({"ok":false,"error":"bounded_read_text_only","hint":"bounded mode is a capped native text read; omit OCR and request a screenshot separately when needed"}))
+            } else {ocr_mode.clone().map(|_| ())}
+        })
     {
         // Authenticate first: a refused caller learns nothing about scopes.
         return match browser_or_agent_auth(&state, &headers) {
@@ -17982,7 +19166,7 @@ async fn agent_elements_unfenced(
             );
         }
     }
-    let response = agent_elements_inner(state.clone(), query, headers.clone(), read_scope, selector.as_ref()).await;
+    let response = agent_elements_inner(state.clone(), query, headers.clone(), read_scope, selector.as_ref(), bounds).await;
     if refused_as_unauthenticated(&response) {
         return response;
     }
@@ -18093,6 +19277,7 @@ async fn agent_elements_inner(
     headers: HeaderMap,
     read_scope: ScreenReadScope,
     selector: Option<&core::element_selector::ElementSelector>,
+    explicit_bounds: Option<core::element_read::Bounds>,
 ) -> Response {
     // The browser's accessible-controls drawer reads the same on-device tree
     // that agents use. It is read-only, so accept the authenticated browser
@@ -18148,7 +19333,7 @@ async fn agent_elements_inner(
     // MCP waits 45 seconds for this endpoint. Bound mutex wait + optional
     // read-only stale-session retry + screen-size lookup to 35 seconds so the
     // daemon, not a disconnected client, owns the final outcome.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(35);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(if explicit_bounds.is_some() {3} else {35});
     let result = tokio::time::timeout_at(deadline, async {
         let mut w = runner.lock().await;
 
@@ -18157,6 +19342,10 @@ async fn agent_elements_inner(
         let weak_state = Arc::downgrade(&state);
         w.begin_element_read(Arc::new(move ||
             weak_state.upgrade().is_some_and(|state| cache_scope.current(&state))));
+        if let Some(bounds)=explicit_bounds {
+            let rows=w.elements_capped(bounds).await?;
+            return Ok((rows,w.cached_window_size(),None,true,crate::runner::SnapshotCoverage::Truncated));
+        }
         let mut first_source_error = None;
         let read_started = tokio::time::Instant::now();
         let mut alert_probes = 0u8;
@@ -18173,6 +19362,14 @@ async fn agent_elements_inner(
             match attempt {
                 Ok(rows) => break rows,
                 Err(error) => {
+                    // An overlay ambiguity is not a dead session. Do not
+                    // queue alert probes or rebuild/retry the same AX query.
+                    if foreground_unproven(&error) { return Err(error); }
+                    if native_source_deadline(&error) {
+                        return Err(anyhow::Error::new(NativeSourceDeadline {
+                            elapsed_ms: read_started.elapsed().as_millis() as u64,
+                        }));
+                    }
                     let error = format!("{error:#}");
                     source_failures += 1;
                     if first_source_error.is_none() {
@@ -18265,8 +19462,30 @@ async fn agent_elements_inner(
             "elements": [], "error": "observation_scope_changed", "observation_omitted": true
         }).to_string());
     }
+    if let Some(bounds)=explicit_bounds {
+        if !matches!(&result,Ok(Ok(_))) {
+            if matches!(&result,Ok(Err(error)) if foreground_unproven(error)) {return foreground_read_refusal();}
+            return json_response(if result.is_err() {StatusCode::GATEWAY_TIMEOUT} else {StatusCode::BAD_GATEWAY},
+                serde_json::json!({"ok":false,"elements":[],"error":if result.is_err() {"bounded_read_timeout"} else {"bounded_read_failed"},
+                    "read_mode":"bounded","partial":true,"read_limits":{"max_depth":bounds.max_depth,"max_nodes":bounds.max_nodes},
+                    "hint":"one capped read did not complete; no full-tree fallback, alert probe or restart was queued. Check status before another read if the Runner is busy."}));
+        }
+    }
     let (rows, screen, alert, geometric, coverage) = match result {
         Ok(Ok(result)) => result,
+        Ok(Err(error)) if foreground_unproven(&error) => return foreground_read_refusal(),
+        Ok(Err(error)) if error.downcast_ref::<NativeSourceDeadline>().is_some() => {
+            // A completed native timeout is a slow app, not a dead Runner.
+            // begin_element_read already revoked the reused tree; no recovery
+            // mark, alert probe, session reset or second query is needed.
+            let timeout = error.downcast_ref::<NativeSourceDeadline>().expect("checked above");
+            return json_body(StatusCode::GATEWAY_TIMEOUT, serde_json::json!({
+                "elements": [], "error": "runner_source_timeout", "native_timeout": true,
+                "source_attempts": 1, "elapsed_ms": timeout.elapsed_ms,
+                "retry_after_secs": RUNNER_SOURCE_TIMEOUT_RETRY_AFTER_SECS,
+                "hint": "the native snapshot reached its AX/work deadline; no retry, alert probe or restart was queued. Use read_mode=bounded for this screen, or bring a lighter screen forward before another read"
+            }).to_string());
+        }
         Ok(Err(error)) if error.downcast_ref::<BlockingAlert>().is_some() => {
             // The phone is fine; an alert is waiting for an answer.
             let BlockingAlert(alert) = error.downcast::<BlockingAlert>().expect("checked above");
@@ -18346,8 +19565,10 @@ async fn agent_elements_inner(
         }
     };
     let rows = Arc::new(rows);
-    remember_element_snapshot(&state, &snapshot, &rows);
-    note_owner_snapshot(&state, &headers, &snapshot);
+    if explicit_bounds.is_none() {
+        remember_element_snapshot(&state, &snapshot, &rows);
+        note_owner_snapshot(&state, &headers, &snapshot);
+    }
     // Additive, read-only usability signals over the same rows (visual-fallback
     // design §1.3): the client decides AX-vs-vision policy; the daemon only
     // reports. Computed before `screen` is consumed by JSON conversion.
@@ -18426,6 +19647,13 @@ async fn agent_elements_inner(
         mark_partial(&mut body);
         body["coverage"] = coverage.as_str().into();
     }
+    if let Some(bounds)=explicit_bounds {
+        body["read_mode"]="bounded".into();
+        body["action_refs"]=false.into();
+        body["read_limits"]=serde_json::json!({"max_depth":bounds.max_depth,"max_nodes":bounds.max_nodes});
+        body["partial_hint"]="explicit bounded native read: deeper/later nodes may be missing; this view does not establish absence, uniqueness or list completion and cannot be a delta baseline".into();
+    }
+
     if let (Some(object), Some(alert)) = (body.as_object_mut(), alert_json(alert)) {
         object.insert("alert".to_string(), alert);
     }
@@ -18884,6 +20112,7 @@ fn hold_owner_lease(
         return false;
     };
     let reincarnated = lease_remaining(owner.last_seen, now, lease).is_zero();
+    owner.last_active = now;
     let hold = std::time::Duration::from_secs(secs);
     owner.last_seen = if hold > lease {
         now + (hold - lease)
@@ -18893,10 +20122,10 @@ fn hold_owner_lease(
     reincarnated
 }
 
-fn extend_hold_owner(state: &AppState, holder: &str, now: Instant, secs: u64) {
-    let mut owner = recover(state.owner.lock());
+// The caller holds the owner lock through the hold/privacy write.
+fn extend_hold_owner(state: &AppState, owner: &mut Option<PhoneOwner>, holder: &str, now: Instant, secs: u64) {
     if hold_owner_lease(
-        &mut owner,
+        owner,
         holder,
         now,
         secs,
@@ -19062,6 +20291,20 @@ async fn agent_hold(
         Ok(OwnerClaim::Named(name) | OwnerClaim::Takeover(name)) => Some(name.to_string()),
         _ => None,
     };
+    // Publish ownership, hold expiry and privacy as one owner-locked update.
+    // Otherwise a reaper could remove the owner between admission and the
+    // private handoff, letting a successor clear a handoff it did not start.
+    let mut slot = recover(state.owner.lock());
+    let incoming = named_owner(&headers).and_then(|name| headers.get(core::owner_process::HEADER)
+        .and_then(|value| value.to_str().ok()).and_then(|value| core::owner_process::Identity::parse(name, value)));
+    let same_name = slot.as_ref().map(|owner| owner.name.as_str()) == holder.as_deref();
+    let same_process = slot.as_ref().is_none_or(|owner|
+        owner.process.is_none() || incoming.is_none() || owner.process == incoming);
+    if !same_name || !same_process {
+        return ControlRefusal::new(StatusCode::CONFLICT, "control_scope_changed", true)
+            .with("hint", serde_json::json!("ownership changed before the hold was published; no hold or privacy state was changed"))
+            .into_response();
+    }
     if !try_take_hold(&state.runner_lifecycle, &state.hold_until, secs) {
         return with_security_headers(
             Response::builder()
@@ -19075,9 +20318,10 @@ async fn agent_hold(
         );
     }
     if let Some(holder) = holder {
-        extend_hold_owner(&state, &holder, Instant::now(), secs);
+        extend_hold_owner(&state, &mut slot, &holder, Instant::now(), secs);
     }
     set_screen_private(&state, private, secs);
+    drop(slot);
     state.touch_activity();
     let screen_private_secs = state.screen_private_secs();
     with_security_headers(
@@ -19163,6 +20407,12 @@ async fn agent_subtree(State(state): State<Arc<AppState>>, headers: HeaderMap, b
 
 #[derive(Debug, Default, Deserialize)]
 struct AgentElementsQuery {
+    #[serde(default)]
+    read_mode: Option<String>,
+    #[serde(default)]
+    max_depth: Option<String>,
+    #[serde(default)]
+    max_nodes: Option<String>,
     /// Prior `snapshot` token to diff against (see [`agent_elements`]).
     #[serde(default)]
     since: Option<String>,
@@ -19258,6 +20508,19 @@ async fn wait_runner_idle(
         tokio::time::sleep(RUNNER_IDLE_POLL).await;
     }
 }
+
+fn native_source_deadline(error: &anyhow::Error) -> bool {
+    crate::runner::runner_http_error(error).is_some_and(|error|
+        error.code.as_deref() == Some("unknown error") && error.message.as_deref().is_some_and(|message|
+            message.starts_with("source_ax_timeout;") || message.starts_with("source_work_budget_exhausted;")))
+}
+
+#[derive(Debug)]
+struct NativeSourceDeadline { elapsed_ms: u64 }
+impl std::fmt::Display for NativeSourceDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "native source deadline") }
+}
+impl std::error::Error for NativeSourceDeadline {}
 
 const RUNNER_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -21227,6 +22490,9 @@ async fn resolve_launch_app_action(
     }
     let Some(name) = action.get("app").and_then(serde_json::Value::as_str).map(str::to_string)
     else {
+        if let Some(bundle) = action.get("bundle").and_then(serde_json::Value::as_str) {
+            validate_installed_launch_bundle(state, bundle).await?;
+        }
         return Ok(None);
     };
     let found = resolve_launch_app_name(state, &name).await?;
@@ -21238,6 +22504,33 @@ async fn resolve_launch_app_action(
         );
     }
     Ok(Some(launch_resolution_json(&name, &found)))
+}
+
+/// Validate explicit bundles against this target, never a different locally
+/// attached phone. Inventory is a preflight read, not a launch attempt.
+async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Result<(), Response> {
+    let unavailable = || json_response(StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({
+        "ok": false, "error": "app_inventory_unavailable", "bundle": bundle,
+        "outcome": "not_sent", "retry_safe": true, "installation_checked": false,
+        "hint": "No launch was sent. Configure this daemon's target, then refresh its installed-app list with GET /agent/apps?refresh=1 before retrying."
+    }));
+    if state.device_udid.is_none() && state.simulator.is_none() {
+        return Err(unavailable());
+    }
+    let inventory = match tokio::time::timeout(std::time::Duration::from_secs(3),
+        installed_inventory(state, false, APP_LOOKUP_INVENTORY_MAX_AGE)).await {
+        Ok(Ok(body)) => body,
+        _ => return Err(unavailable()),
+    };
+    let installed = crate::app_lookup::installed_from_inventory(&inventory);
+    if installed.iter().any(|app| app.bundle_id == bundle) { return Ok(()); }
+    let suggestions = crate::app_lookup::bundle_suggestions(bundle, &installed);
+    Err(json_response(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({
+        "ok": false, "error": "app_not_installed", "bundle": bundle,
+        "outcome": "not_sent", "retry_safe": true, "installation_checked": true,
+        "candidates": suggestions.iter().map(crate::app_lookup::Ranked::to_json).collect::<Vec<_>>(),
+        "hint": "The target's installed-app list does not contain this bundle. Nothing was launched; choose an installed candidate or install the app and refresh with GET /agent/apps?refresh=1."
+    })))
 }
 
 fn launch_resolution_json(app: &str, found: &crate::app_lookup::Ranked) -> serde_json::Value {
@@ -23357,7 +24650,7 @@ mod tests {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let state = fixture_app_state(None);
             let lapsed = Instant::now() - std::time::Duration::from_secs(state.owner_lease_secs + 60);
-            *state.owner.lock().unwrap() = Some(PhoneOwner { name: "reader-session".into(), last_seen: lapsed });
+            *state.owner.lock().unwrap() = Some(PhoneOwner::new("reader-session".into(), lapsed));
             assert!(owner_status(&state).0.is_none(), "no live lease: it lapsed during a long think");
             // A different session releasing does not end this one's task.
             *recover(TASK_ENDED_AT.lock()) = None;
@@ -23368,7 +24661,7 @@ mod tests {
                     .body(Body::from(r#"{"release":true}"#)).unwrap()).await.unwrap();
             assert_eq!(other.status(), StatusCode::OK);
             assert!(recover(TASK_ENDED_AT.lock()).is_none(), "not that session's task");
-            *state.owner.lock().unwrap() = Some(PhoneOwner { name: "reader-session".into(), last_seen: lapsed });
+            *state.owner.lock().unwrap() = Some(PhoneOwner::new("reader-session".into(), lapsed));
             let before = Instant::now();
             let response = router(state.clone()).oneshot(
                 axum::http::Request::builder().method("POST").uri("/agent/owner")
@@ -23453,7 +24746,7 @@ mod tests {
         use tower::ServiceExt;
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let state=fixture_app_state(None);
-            *state.owner.lock().unwrap()=Some(PhoneOwner{name:"activity-owner".into(),last_seen:Instant::now()});
+            *state.owner.lock().unwrap()=Some(PhoneOwner::new("activity-owner".into(), Instant::now()));
             let response=router(state.clone()).oneshot(axum::http::Request::builder().uri("/agent/activity?live=true").body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(response.headers().get(header::CACHE_CONTROL).unwrap(),"no-store");
             state.owner_epoch.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
@@ -23470,7 +24763,7 @@ mod tests {
         for mode in [0,1,2] {
             let expired=mode>0;
             let owner=match mode {0=>"released-owner",1=>"expired-owner",_=>"expired-anonymous-owner"};
-            *state.owner.lock().unwrap()=Some(PhoneOwner{name:owner.into(),last_seen:if expired {Instant::now()-std::time::Duration::from_secs(state.owner_lease_secs+1)} else {Instant::now()}});
+            *state.owner.lock().unwrap()=Some(PhoneOwner::new(owner.into(), if expired {Instant::now()-std::time::Duration::from_secs(state.owner_lease_secs+1)} else {Instant::now()}));
             assert!(state.action_traces.lock().unwrap().start(owner,"run"));
             let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
             if expired {
@@ -23489,7 +24782,7 @@ mod tests {
         let mut headers=HeaderMap::new();headers.insert("x-phone-owner","install-owner".parse().unwrap());
         state.action_traces.lock().unwrap().start("install-owner","run");
         let handle=state.action_traces.lock().unwrap().active_handle("install-owner").unwrap();
-        *state.owner.lock().unwrap()=Some(PhoneOwner{name:"other-owner".into(),last_seen:Instant::now()});
+        *state.owner.lock().unwrap()=Some(PhoneOwner::new("other-owner".into(), Instant::now()));
         for mut result in [
             serde_json::json!({"ok":true,"installed":true}),
             serde_json::json!({"ok":false,"error":"outcome_unknown","outcome":"unknown"}),
@@ -23504,13 +24797,38 @@ mod tests {
     }
 
     #[test]
+    fn target_diagnostics_explain_unknown_predicates_without_field_contents_or_wrong_candidates() {
+        use crate::runner::ElementRow;
+        let locator: super::AgentElementLocator=serde_json::from_value(serde_json::json!({"label":"Done","value":"PRIVATE_REQUESTED","focused":true,"enabled":false,"visible":true})).unwrap();
+        let unknown=ElementRow {kind:"Button".into(),label:"Done".into(),value:Some("PRIVATE_PREVIEW".into()),
+            value_truncated:Some(true),rect:[10.0,20.0,80.0,40.0],..Default::default()};
+        let mut wrong=unknown.clone();wrong.label="Other".into();
+        let Err(super::UniqueLabelTapError::StateUnproven(detail))=super::unique_locator_index(&[wrong,unknown.clone()],&locator) else {panic!("unknown row must refuse")};
+        assert_eq!(detail["candidate_count"],1);
+        assert_eq!(detail["candidates"][0]["index"],1);
+        assert_eq!(detail["candidates"][0]["rect"],serde_json::json!([10.0,20.0,80.0,40.0]));
+        assert_eq!(detail["candidates"][0]["unproven"].as_array().unwrap().len(),4);
+        assert_eq!(detail["candidates"][0]["unproven"][0]["reason"],"value_truncated");
+        assert!(!detail.to_string().contains("PRIVATE"));
+        for (kind,unavailable,truncated,expected) in [("SecureTextField",false,false,"secure_value"),("Button",true,false,"value_unavailable")] {
+            let mut row=unknown.clone();row.kind=kind.into();row.value_unavailable=unavailable;row.value_truncated=Some(truncated);
+            let detail=super::target_state_diagnostics(&[row],&locator);
+            assert_eq!(detail["candidates"][0]["unproven"][0]["reason"],expected);
+        }
+        let detail=super::target_state_diagnostics(&vec![unknown;20],&locator);
+        assert_eq!(detail["candidates"].as_array().unwrap().len(),12);
+        assert_eq!(detail["candidate_count"],20);assert_eq!(detail["omitted"],8);
+        assert_eq!(detail["action_refs"],false);
+    }
+
+    #[test]
     fn unknown_candidate_state_cannot_prove_a_locator_unique() {
         use crate::runner::ElementRow;
         let locator: super::AgentElementLocator = serde_json::from_value(serde_json::json!({"label":"Done","value":"saved"})).unwrap();
         let known = ElementRow { label: "Done".into(), value: Some("saved".into()), ..Default::default() };
         let unknown = ElementRow { label: "Done".into(), value: Some("prefix".into()), value_truncated: Some(true), ..Default::default() };
-        assert!(matches!(super::unique_locator_index(&[known.clone(), unknown.clone()], &locator), Err(super::UniqueLabelTapError::Refused("target_state_unproven", _))));
-        assert!(matches!(super::unique_locator_index(&[unknown], &locator), Err(super::UniqueLabelTapError::Refused("target_state_unproven", _))));
+        assert!(matches!(super::unique_locator_index(&[known.clone(), unknown.clone()], &locator), Err(super::UniqueLabelTapError::StateUnproven(_))));
+        assert!(matches!(super::unique_locator_index(&[unknown], &locator), Err(super::UniqueLabelTapError::StateUnproven(_))));
         assert!(matches!(super::unique_locator_index(&[known.clone(), known.clone()], &locator), Err(super::UniqueLabelTapError::Ambiguous(_))));
         assert!(matches!(super::unique_locator_index(&[known], &locator), Ok(0)));
     }
@@ -23561,14 +24879,11 @@ mod tests {
             (Some("a"), false, Some("b"), true),
         ] {
             let state = readiness_test_state();
-            *recover(state.owner.lock()) = previous.map(|name| PhoneOwner {
-                name: name.into(),
-                last_seen: if expired {
+            *recover(state.owner.lock()) = previous.map(|name| PhoneOwner::new(name.into(), if expired {
                     Instant::now() - std::time::Duration::from_secs(state.owner_lease_secs + 1)
                 } else {
                     Instant::now()
-                },
-            });
+                }));
             let mut headers = HeaderMap::new();
             if let Some(name) = requested {
                 headers.insert("x-phone-owner", name.parse().unwrap());
@@ -23600,13 +24915,13 @@ mod tests {
             .next()
             .unwrap();
         assert!(shared.contains("scroll_snapshot_element(w, v, guard_alert, detail)"));
-        // Page, coordinate, two-point and path gestures each have a gate; element has its own.
+        // Page, coordinate, two-point, path and pinch gestures each have a gate; element has its own.
         assert_eq!(
             shared
                 .split("refuse_scroll_alert(w, guard_alert, detail).await")
                 .count()
                 - 1,
-            4
+            5
         );
         for typ in ["scroll", "swipe", "drag"] {
             let block =
@@ -25088,21 +26403,21 @@ mod tests {
     #[test]
     fn hold_update_bumps_owner_incarnation_only_on_revival() {
         let state=readiness_test_state();let now=Instant::now();
-        *recover(state.owner.lock())=Some(PhoneOwner{name:"holder".into(),last_seen:now});
+        *recover(state.owner.lock())=Some(PhoneOwner::new("holder".into(), now));
         let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
-        extend_hold_owner(&state,"holder",now,0);
+        extend_hold_owner(&state,&mut *recover(state.owner.lock()),"holder",now,0);
         assert_eq!(epoch,state.owner_epoch.load(std::sync::atomic::Ordering::Acquire));
         let later=now+std::time::Duration::from_secs(state.owner_lease_secs+1);
-        extend_hold_owner(&state,"holder",later,0);
+        extend_hold_owner(&state,&mut *recover(state.owner.lock()),"holder",later,0);
         assert_eq!(epoch+1,state.owner_epoch.load(std::sync::atomic::Ordering::Acquire));
-        extend_hold_owner(&state,"holder",later,0);
+        extend_hold_owner(&state,&mut *recover(state.owner.lock()),"holder",later,0);
         assert_eq!(epoch+1,state.owner_epoch.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]
     fn delayed_hold_reports_an_expired_lease_revival() {
         let now=Instant::now();let lease=std::time::Duration::from_secs(5);
-        let mut owner=Some(PhoneOwner{name:"holder".into(),last_seen:now});
+        let mut owner=Some(PhoneOwner::new("holder".into(), now));
         assert!(!hold_owner_lease(&mut owner,"holder",now,10,lease));
         assert!(hold_owner_lease(&mut owner,"holder",now+std::time::Duration::from_secs(11),0,lease));
         assert!(!hold_owner_lease(&mut owner,"holder",now+std::time::Duration::from_secs(11),0,lease));
@@ -26354,6 +27669,36 @@ mod tests {
                 None,
                 "{unprobed}"
             );
+        }
+    }
+
+    #[test]
+    fn native_edit_menu_items_are_above_the_edited_fields_not_above_everything() {
+        let row=|kind:&str,label:&str,rect:[f64;4],depth:u32|crate::runner::ElementRow {
+            kind:kind.into(),label:label.into(),rect,depth,..Default::default()
+        };
+        for editor in ["TextField","SecureTextField","SearchField","TextView"] {
+            for label in ["Cut","Copy","Paste","复制","ペースト"] {
+                let mut rows=vec![
+                    row("Application","Editor",[0.0,0.0,390.0,844.0],0),
+                    row(editor,"Body",[50.0,200.0,300.0,100.0],1),
+                    row("Menu","Edit menu",[20.0,220.0,240.0,40.0],1),
+                    row("MenuItem",label,[20.0,220.0,80.0,40.0],2)];
+                // The menu is a sibling overlay, not an editor descendant.
+                assert_eq!(clear_tap_point(&rows,3),Some((60.0,240.0)),"{editor}, {label}");
+                assert_eq!(tap_target_refusal(&rows,3,&serde_json::json!({})),None);
+                assert!(!center_covered(&rows,3));
+                // A separate foreground control still blocks the menu item.
+                rows.push(row("Button","Overlay",[40.0,215.0,60.0,50.0],1));
+                assert_eq!(tap_target_refusal(&rows,3,&serde_json::json!({})).map(|(code,_)|code),Some("element_occluded"));
+                rows.pop();
+                rows.push(row("Keyboard","",[40.0,215.0,60.0,50.0],1));
+                assert_eq!(tap_target_refusal(&rows,3,&serde_json::json!({})).map(|(code,_)|code),Some("element_occluded"));
+                rows.pop();rows[3].visible=Some(false);
+                assert_eq!(tap_target_refusal(&rows,3,&serde_json::json!({})).map(|(code,_)|code),Some("element_not_visible"));
+                rows[3].visible=None;rows[3].enabled=Some(false);
+                assert_eq!(tap_target_refusal(&rows,3,&serde_json::json!({})).map(|(code,_)|code),Some("element_disabled"));
+            }
         }
     }
 
@@ -28374,7 +29719,7 @@ mod tests {
                     }
                     healthy_runner_responder(request)
                 });
-                let state = readiness_state_with_runner(runner.base());
+                let state = fixture_with_installed_apps(readiness_state_with_runner(runner.base()), &["test.fixture"]);
                 state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
                 *state_slot.lock().unwrap() = Some(Arc::downgrade(&state));
                 let action = serde_json::json!({"type":"launch_app","bundle":"test.fixture","fresh":true});
@@ -28530,6 +29875,9 @@ mod tests {
             let keys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let seen = keys.clone();
             let runner = MockRunner::start(move |request| {
+                if request.contains("/wda/keepawake") {
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":false}}"#.into();
+                }
                 if request.contains("/wda/unlock") {
                     slot.lock().unwrap().as_ref().unwrap().upgrade().unwrap()
                         .released.store(true, std::sync::atomic::Ordering::Release);
@@ -28636,6 +29984,9 @@ mod tests {
             let touches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let seen = touches.clone();
             let runner = MockRunner::start(move |request| {
+                if request.contains("/wda/keepawake") {
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":false}}"#.into();
+                }
                 if request.contains("/window/size") {
                     state_slot.lock().unwrap().as_ref().unwrap().upgrade().unwrap()
                         .released.store(true,std::sync::atomic::Ordering::Release);
@@ -28992,6 +30343,1146 @@ mod tests {
         });
     }
 
+    #[test]
+    fn lock_shortcut_locks_screen_and_skips_unlock_when_already_locked() {
+        block(async {
+            use tower::ServiceExt;
+            let lock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let session_while_locked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let locks = lock_calls.clone();
+            let unlocks = unlock_calls.clone();
+            let sessions_locked = session_while_locked.clone();
+            let locked_flag = locked.clone();
+            let mut runner = MockRunner::start(move |request| {
+                let first_line = request.lines().next().unwrap_or_default();
+                if first_line.starts_with("POST /session ")
+                    && locked_flag.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    sessions_locked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return r#"{"value":{"error":"session_blocked_while_locked","message":"locked"}}"#
+                        .to_string();
+                }
+                if first_line.contains("/wda/lock") && first_line.starts_with("POST ") {
+                    locks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    locked_flag.store(true, std::sync::atomic::Ordering::Release);
+                    return r#"{"value":null}"#.to_string();
+                }
+                if first_line.contains("/wda/locked") {
+                    let is_locked = locked_flag.load(std::sync::atomic::Ordering::Acquire);
+                    return format!(r#"{{"value":{is_locked}}}"#);
+                }
+                if first_line.contains("/wda/unlock") {
+                    unlocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return r#"{"value":null}"#.to_string();
+                }
+                healthy_runner_responder(request)
+            });
+            let mut state = readiness_state_with_runner(runner.base());
+            Arc::get_mut(&mut state).unwrap().managed_runner = false;
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                up: true,
+                actionable: true,
+                locked: Some(false),
+            };
+            state
+                .runner_actionable
+                .store(true, std::sync::atomic::Ordering::Release);
+
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/agent/input")
+                        .header("x-phone-control", "1")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"type":"shortcut","name":"lock"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(lock_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            let cached = *recover(state.runner_health.lock());
+            assert_eq!((cached.up, cached.actionable, cached.locked), (true, false, Some(true)));
+            assert!(!state
+                .runner_actionable
+                .load(std::sync::atomic::Ordering::Acquire));
+
+            let status_body: serde_json::Value =
+                serde_json::from_str(&status_json(&state).await).unwrap();
+            assert_eq!(status_body["runner_locked"], true);
+            assert_eq!(status_body["drivable"], false);
+
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/agent/input")
+                        .header("x-phone-control", "1")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"type":"shortcut","name":"lock"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(lock_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(
+                session_while_locked.load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn agent_actions_accepts_lock_shortcut_and_marks_locked() {
+        block(async {
+            use tower::ServiceExt;
+            let lock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let post_lock_obs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let locks = lock_calls.clone();
+            let obs = post_lock_obs.clone();
+            let locked_flag = locked.clone();
+            let mut runner = MockRunner::start(move |request| {
+                let first_line = request.lines().next().unwrap_or_default();
+                if first_line.contains("/wda/lock") && first_line.starts_with("POST ") {
+                    locks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    locked_flag.store(true, std::sync::atomic::Ordering::Release);
+                    return r#"{"value":null}"#.to_string();
+                }
+                if first_line.contains("/wda/locked") {
+                    let is_locked = locked_flag.load(std::sync::atomic::Ordering::Acquire);
+                    return format!(r#"{{"value":{is_locked}}}"#);
+                }
+                if locked_flag.load(std::sync::atomic::Ordering::Acquire)
+                    && (first_line.starts_with("POST /session ")
+                        || first_line.contains("/source")
+                        || first_line.contains("/wda/settle")
+                        || first_line.contains("/alert/text"))
+                {
+                    obs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                healthy_runner_responder(request)
+            });
+            let mut state = readiness_state_with_runner(runner.base());
+            Arc::get_mut(&mut state).unwrap().managed_runner = false;
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                up: true,
+                actionable: true,
+                locked: Some(false),
+            };
+            state
+                .runner_actionable
+                .store(true, std::sync::atomic::Ordering::Release);
+
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/agent/actions")
+                        .header("x-phone-control", "1")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"observe":true,"steps":[{"kind":"action","action":{"type":"shortcut","name":"lock"}},{"kind":"pause","ms":10}]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(lock_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(post_lock_obs.load(std::sync::atomic::Ordering::Relaxed), 0);
+            let cached = *recover(state.runner_health.lock());
+            assert_eq!((cached.up, cached.actionable, cached.locked), (true, false, Some(true)));
+            assert!(!state
+                .runner_actionable
+                .load(std::sync::atomic::Ordering::Acquire));
+            let status_body: serde_json::Value =
+                serde_json::from_str(&status_json(&state).await).unwrap();
+            assert_eq!(status_body["runner_locked"], true);
+            assert_eq!(status_body["drivable"], false);
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn direct_control_lock_shortcut_publishes_confirmed_lock_health() {
+        block(async {
+            use tower::ServiceExt;
+            let locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let locked_flag = locked.clone();
+            let mut runner = MockRunner::start(move |request| {
+                let first_line = request.lines().next().unwrap_or_default();
+                if first_line.contains("/window/size") {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    return "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string();
+                }
+                if first_line.contains("/wda/homescreen") || first_line.contains("/wda/pressButton") {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    return r#"{"value":null}"#.to_string();
+                }
+                if first_line.contains("/wda/lock") && first_line.starts_with("POST ") {
+                    locked_flag.store(true, std::sync::atomic::Ordering::Release);
+                    return r#"{"value":null}"#.to_string();
+                }
+                if first_line.contains("/wda/locked") {
+                    let is_locked = locked_flag.load(std::sync::atomic::Ordering::Acquire);
+                    return format!(r#"{{"value":{is_locked}}}"#);
+                }
+                healthy_runner_responder(request)
+            });
+            let mut state = readiness_state_with_runner(runner.base());
+            Arc::get_mut(&mut state).unwrap().managed_runner = false;
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                up: true,
+                actionable: true,
+                locked: Some(false),
+            };
+            state
+                .runner_actionable
+                .store(true, std::sync::atomic::Ordering::Release);
+
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/control")
+                        .header("x-phone-control", "1")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"type":"shortcut","name":"lock","ttl_ms":2000}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            let cached = *recover(state.runner_health.lock());
+            assert_eq!((cached.up, cached.actionable, cached.locked), (true, false, Some(true)));
+            assert!(!state
+                .runner_actionable
+                .load(std::sync::atomic::Ordering::Acquire));
+            let status_body: serde_json::Value =
+                serde_json::from_str(&status_json(&state).await).unwrap();
+            assert_eq!(status_body["runner_locked"], true);
+            assert_eq!(status_body["drivable"], false);
+
+            // Overlapping viewer requests (`home` then `lock`) serialize health
+            // publication under the runner mutex so `home` cannot overwrite `lock`.
+            locked.store(false, std::sync::atomic::Ordering::Release);
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                up: true,
+                actionable: true,
+                locked: Some(false),
+            };
+            let s1 = state.clone();
+            let s2 = state.clone();
+            let first = tokio::spawn(async move {
+                router(s1)
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/control")
+                            .header("x-phone-control", "1")
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"type":"shortcut","name":"home","ttl_ms":2000}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let second = tokio::spawn(async move {
+                router(s2)
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/control")
+                            .header("x-phone-control", "1")
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"type":"shortcut","name":"lock","ttl_ms":2000}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            });
+            assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+            assert_eq!(second.await.unwrap().status(), StatusCode::OK);
+            let cached = *recover(state.runner_health.lock());
+            assert_eq!((cached.up, cached.actionable, cached.locked), (true, false, Some(true)));
+
+            // Overlapping viewer requests where the first fails before dispatch
+            // (`NotSent`) and the second succeeds (`home`) also serialize health
+            // writes under the runner mutex so the earlier `NotSent` cannot mark
+            // the later successful action unactionable.
+            locked.store(false, std::sync::atomic::Ordering::Release);
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                up: true,
+                actionable: true,
+                locked: Some(false),
+            };
+            state
+                .runner_actionable
+                .store(true, std::sync::atomic::Ordering::Release);
+            let s3 = state.clone();
+            let s4 = state.clone();
+            let not_sent = tokio::spawn(async move {
+                router(s3)
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/control")
+                            .header("x-phone-control", "1")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                r#"{"type":"pinch","x":0.5,"y":0.5,"scale":0.7,"ttl_ms":2000}"#,
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let later_ok = tokio::spawn(async move {
+                router(s4)
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/control")
+                            .header("x-phone-control", "1")
+                            .header("content-type", "application/json")
+                            .body(Body::from(r#"{"type":"shortcut","name":"home","ttl_ms":2000}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            });
+            assert_eq!(not_sent.await.unwrap().status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(later_ok.await.unwrap().status(), StatusCode::OK);
+            let cached = *recover(state.runner_health.lock());
+            assert!(cached.up && cached.actionable);
+            assert!(state
+                .runner_actionable
+                .load(std::sync::atomic::Ordering::Acquire));
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn lock_shortcut_unconfirmed_returns_uncertain_without_marking_locked() {
+        block(async {
+            use tower::ServiceExt;
+            let mut runner = MockRunner::start(move |request| {
+                let first_line = request.lines().next().unwrap_or_default();
+                if first_line.contains("/wda/lock") && first_line.starts_with("POST ") {
+                    return r#"{"value":null}"#.to_string();
+                }
+                if first_line.contains("/wda/locked") {
+                    return r#"{"value":false}"#.to_string();
+                }
+                healthy_runner_responder(request)
+            });
+            let mut state = readiness_state_with_runner(runner.base());
+            Arc::get_mut(&mut state).unwrap().managed_runner = false;
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                up: true,
+                actionable: true,
+                locked: Some(false),
+            };
+            state
+                .runner_actionable
+                .store(true, std::sync::atomic::Ordering::Release);
+
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/agent/input")
+                        .header("x-phone-control", "1")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"type":"shortcut","name":"lock"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            let (response, body) = read_json_response(response).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let body = body.unwrap();
+            assert_eq!(body["error"], "outcome_unknown");
+            assert_eq!(body["outcome"], "unknown");
+            assert_eq!(body["retry_safe"], false);
+            assert_ne!(recover(state.runner_health.lock()).locked, Some(true));
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn readiness_loop_unlocks_a_locked_phone_without_a_passcode() {
+        block(async {
+            let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let unlocked_flag = unlocked.clone();
+            let calls_counter = unlock_calls.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("POST /wda/unlock") {
+                    calls_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    unlocked_flag.store(true, std::sync::atomic::Ordering::Release);
+                    return r#"{"value":null}"#.to_string();
+                }
+                let is_locked = !unlocked_flag.load(std::sync::atomic::Ordering::Acquire);
+                if request.contains("/wda/keepawake") {
+                    return format!(
+                        r#"{{"value":{{"active":false,"locked":{is_locked},"passcodeEnabled":false}}}}"#
+                    );
+                }
+                if request.contains("/wda/locked") {
+                    return format!(r#"{{"value":{is_locked}}}"#);
+                }
+                healthy_runner_responder(request)
+            });
+            let status = SetupStatusFixture::absent();
+            let state = readiness_state_with_runner(runner.base());
+            state
+                .released
+                .store(true, std::sync::atomic::Ordering::Release);
+            let token = state.runner_lifecycle.try_begin_reconnecting().unwrap();
+
+            let outcome =
+                run_runner_readiness_wait(&state, token, short_budget(), status.path(), 0).await;
+
+            assert_eq!(outcome, RunnerReadinessOutcome::Ready);
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(recover(state.runner_health.lock()).locked, Some(false));
+            assert!(state
+                .runner_actionable
+                .load(std::sync::atomic::Ordering::Acquire));
+            assert!(!state.released.load(std::sync::atomic::Ordering::Acquire));
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn readiness_loop_does_not_unlock_a_passcode_phone() {
+        block(async {
+            let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls_counter = unlock_calls.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("POST /wda/unlock") {
+                    calls_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return r#"{"value":null}"#.to_string();
+                }
+                if request.contains("/wda/keepawake") {
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":true}}"#
+                        .to_string();
+                }
+                if request.contains("/wda/locked") {
+                    return r#"{"value":true}"#.to_string();
+                }
+                healthy_runner_responder(request)
+            });
+            let status = SetupStatusFixture::absent();
+            let state = readiness_state_with_runner(runner.base());
+            let token = state.runner_lifecycle.try_begin_reconnecting().unwrap();
+
+            let budget = short_budget();
+            let started = std::time::Instant::now();
+            let outcome = run_runner_readiness_wait(&state, token, budget, status.path(), 0).await;
+
+            assert_eq!(outcome, RunnerReadinessOutcome::Locked);
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert!(started.elapsed() < budget.total);
+            assert_eq!(recover(state.runner_health.lock()).locked, Some(true));
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn readiness_loop_falls_back_to_locked_when_unlock_fails() {
+        block(async {
+            let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls_counter = unlock_calls.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("POST /wda/unlock") {
+                    calls_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return r#"{"value":{"error":"unknown error","message":"pressed Home three times but the phone is still locked"}}"#.to_string();
+                }
+                if request.contains("/wda/keepawake") {
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":false}}"#
+                        .to_string();
+                }
+                if request.contains("/wda/locked") {
+                    return r#"{"value":true}"#.to_string();
+                }
+                healthy_runner_responder(request)
+            });
+            let status = SetupStatusFixture::absent();
+            let state = readiness_state_with_runner(runner.base());
+            let token = state.runner_lifecycle.try_begin_reconnecting().unwrap();
+
+            let budget = short_budget();
+            let started = std::time::Instant::now();
+            let outcome = run_runner_readiness_wait(&state, token, budget, status.path(), 0).await;
+
+            assert_eq!(outcome, RunnerReadinessOutcome::Locked);
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert!(started.elapsed() < budget.total);
+            assert_eq!(recover(state.runner_health.lock()).locked, Some(true));
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn agent_actions_unlocks_locked_phone_once_before_dispatching_steps() {
+        block(async {
+            use tower::ServiceExt;
+            let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let log = events.clone();
+            let mut runner = MockRunner::start(move |request| {
+                let first_line = request.lines().next().unwrap_or_default();
+                if first_line.contains("/wda/keepawake") {
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":false}}"#.to_string();
+                }
+                if first_line.contains("POST /wda/unlock") {
+                    log.lock().unwrap().push("unlock".to_string());
+                    return r#"{"value":null}"#.to_string();
+                }
+                if first_line.contains("/home") || first_line.contains("/wda/homescreen") || first_line.contains("/wda/pressButton") {
+                    log.lock().unwrap().push("home".to_string());
+                    return r#"{"value":null}"#.to_string();
+                }
+                healthy_runner_responder(request)
+            });
+            let mut state = readiness_state_with_runner(runner.base());
+            Arc::get_mut(&mut state).unwrap().managed_runner = false;
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                up: true,
+                actionable: true,
+                locked: Some(true),
+            };
+            state
+                .runner_actionable
+                .store(true, std::sync::atomic::Ordering::Release);
+
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/agent/actions")
+                        .header("x-phone-control", "1")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"steps":[{"kind":"action","action":{"type":"shortcut","name":"home"}},{"kind":"action","action":{"type":"shortcut","name":"home"}}]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(recover(state.runner_health.lock()).locked, Some(false));
+            let recorded = events.lock().unwrap().clone();
+            assert_eq!(recorded, vec!["unlock", "home", "home"]);
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn agent_actions_unlock_scope_revocation_prevents_dispatch() {
+        block(async {
+            use tower::ServiceExt;
+            let state_slot = Arc::new(std::sync::Mutex::new(None::<std::sync::Weak<AppState>>));
+            let slot = state_slot.clone();
+            let home_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = home_calls.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("/wda/keepawake") {
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":false}}"#.to_string();
+                }
+                if request.contains("POST /wda/unlock") {
+                    slot.lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .upgrade()
+                        .unwrap()
+                        .released
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return r#"{"value":null}"#.to_string();
+                }
+                if request.contains("/home") || request.contains("/wda/homescreen") || request.contains("/wda/pressButton") {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                healthy_runner_responder(request)
+            });
+            let mut state = readiness_state_with_runner(runner.base());
+            Arc::get_mut(&mut state).unwrap().managed_runner = false;
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                up: true,
+                actionable: true,
+                locked: Some(true),
+            };
+            state
+                .runner_actionable
+                .store(true, std::sync::atomic::Ordering::Release);
+            *state_slot.lock().unwrap() = Some(Arc::downgrade(&state));
+
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/agent/actions")
+                        .header("x-phone-control", "1")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"steps":[{"kind":"action","action":{"type":"shortcut","name":"home"}}]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert!(state.released.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(home_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(recover(state.runner_health.lock()).locked, Some(true));
+            let (response, body) = read_json_response(response).await;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body = body.unwrap();
+            assert_eq!(body["error"], "control_scope_changed");
+            assert_eq!(body["outcome"], "unknown");
+            assert_eq!(body["retry_safe"], false);
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn runner_handoff_unlocks_a_locked_phone_without_a_passcode() {
+        block(async {
+            use tower::ServiceExt;
+            let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let unlocked_flag = unlocked.clone();
+            let calls_counter = unlock_calls.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("POST /wda/unlock") {
+                    calls_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    unlocked_flag.store(true, std::sync::atomic::Ordering::Release);
+                    return r#"{"value":null}"#.to_string();
+                }
+                let is_locked = !unlocked_flag.load(std::sync::atomic::Ordering::Acquire);
+                if request.contains("/wda/keepawake") {
+                    return format!(
+                        r#"{{"value":{{"active":false,"locked":{is_locked},"passcodeEnabled":false}}}}"#
+                    );
+                }
+                if request.contains("/wda/locked") {
+                    return format!(r#"{{"value":{is_locked}}}"#);
+                }
+                healthy_runner_responder(request)
+            });
+            let state = readiness_state_with_runner(runner.base());
+            state
+                .released
+                .store(true, std::sync::atomic::Ordering::Release);
+
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/agent/runner-handoff")
+                        .header("x-phone-control", "1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            let (response, body) = read_json_response(response).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body.unwrap();
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["actionable"], true);
+            assert_eq!(body["locked"], false);
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(recover(state.runner_health.lock()).locked, Some(false));
+            assert!(state
+                .runner_actionable
+                .load(std::sync::atomic::Ordering::Acquire));
+            assert!(!state.released.load(std::sync::atomic::Ordering::Acquire));
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn runner_handoff_does_not_unlock_a_passcode_phone() {
+        block(async {
+            use tower::ServiceExt;
+            let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls_counter = unlock_calls.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("POST /wda/unlock") {
+                    calls_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return r#"{"value":null}"#.to_string();
+                }
+                if request.contains("/wda/keepawake") {
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":true}}"#
+                        .to_string();
+                }
+                if request.contains("/wda/locked") {
+                    return r#"{"value":true}"#.to_string();
+                }
+                healthy_runner_responder(request)
+            });
+            let state = readiness_state_with_runner(runner.base());
+
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/agent/runner-handoff")
+                        .header("x-phone-control", "1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            let (response, body) = read_json_response(response).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body.unwrap();
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["locked"], true);
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(recover(state.runner_health.lock()).locked, Some(true));
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn cached_health_unlocks_on_bringup_without_passcode_but_keeps_manual_lock() {
+        block(async {
+            let locked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let locked_flag = locked.clone();
+            let calls_counter = unlock_calls.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("POST /wda/unlock") {
+                    calls_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    locked_flag.store(false, std::sync::atomic::Ordering::Release);
+                    return r#"{"value":null}"#.to_string();
+                }
+                let is_locked = locked_flag.load(std::sync::atomic::Ordering::Acquire);
+                if request.contains("/wda/keepawake") {
+                    return format!(
+                        r#"{{"value":{{"active":false,"locked":{is_locked},"passcodeEnabled":false}}}}"#
+                    );
+                }
+                if request.contains("/wda/locked") {
+                    return format!(r#"{{"value":{is_locked}}}"#);
+                }
+                healthy_runner_responder(request)
+            });
+            let state = readiness_state_with_runner(runner.base());
+            state
+                .released
+                .store(true, std::sync::atomic::Ordering::Release);
+            let reconnect_token = state.runner_lifecycle.try_begin_reconnecting().unwrap();
+            assert!(state.runner_lifecycle.finish_reconnecting(reconnect_token));
+
+            let _ = cached_runner_health(&state).await;
+            let probe = recover(state.runner_health_probe.lock()).take().unwrap();
+            probe.await.unwrap();
+
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(recover(state.runner_health.lock()).locked, Some(false));
+            assert!(state
+                .runner_actionable
+                .load(std::sync::atomic::Ordering::Acquire));
+            assert!(!state.released.load(std::sync::atomic::Ordering::Acquire));
+
+            locked.store(true, std::sync::atomic::Ordering::Release);
+            let _ = cached_runner_health(&state).await;
+            let probe = recover(state.runner_health_probe.lock()).take().unwrap();
+            probe.await.unwrap();
+
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(recover(state.runner_health.lock()).locked, Some(true));
+            assert!(!state
+                .runner_actionable
+                .load(std::sync::atomic::Ordering::Acquire));
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn runner_handoff_skips_unlock_on_active_runner_and_conflicting_owner() {
+        block(async {
+            use tower::ServiceExt;
+            let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls_counter = unlock_calls.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("POST /wda/unlock") {
+                    calls_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return r#"{"value":null}"#.to_string();
+                }
+                if request.contains("/wda/keepawake") {
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":false}}"#
+                        .to_string();
+                }
+                if request.contains("/wda/locked") {
+                    return r#"{"value":true}"#.to_string();
+                }
+                healthy_runner_responder(request)
+            });
+            let state = readiness_state_with_runner(runner.base());
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                up: true,
+                actionable: false,
+                locked: Some(true),
+            };
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/agent/runner-handoff")
+                        .header("x-phone-control", "1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+            state
+                .released
+                .store(true, std::sync::atomic::Ordering::Release);
+            let mut owner_headers = HeaderMap::new();
+            owner_headers.insert("x-phone-owner", "owner-a".parse().unwrap());
+            claim_phone_owner(&state, &owner_headers).unwrap();
+
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/agent/runner-handoff")
+                        .header("x-phone-control", "1")
+                        .header("x-phone-owner", "owner-b")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn agent_actions_skips_unlock_when_passcode_is_set_or_unknown() {
+        block(async {
+            use tower::ServiceExt;
+            for keepawake_body in [
+                r#"{"value":{"active":false,"locked":true,"passcodeEnabled":true}}"#,
+                r#"{"value":{"active":false,"locked":true}}"#,
+            ] {
+                let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let calls_counter = unlock_calls.clone();
+                let body_str = keepawake_body.to_string();
+                let mut runner = MockRunner::start(move |request| {
+                    if request.contains("/wda/keepawake") {
+                        return body_str.clone();
+                    }
+                    if request.contains("POST /wda/unlock") {
+                        calls_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return r#"{"value":null}"#.to_string();
+                    }
+                    healthy_runner_responder(request)
+                });
+                let mut state = readiness_state_with_runner(runner.base());
+                Arc::get_mut(&mut state).unwrap().managed_runner = false;
+                *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                    up: true,
+                    actionable: true,
+                    locked: Some(true),
+                };
+                state
+                    .runner_actionable
+                    .store(true, std::sync::atomic::Ordering::Release);
+
+                let response = router(state.clone())
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/agent/actions")
+                            .header("x-phone-control", "1")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                r#"{"steps":[{"kind":"action","action":{"type":"shortcut","name":"home"}}]}"#,
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    unlock_calls.load(std::sync::atomic::Ordering::Relaxed),
+                    0,
+                    "unexpected unlock for {keepawake_body}"
+                );
+                runner.shutdown();
+            }
+        });
+    }
+
+    #[test]
+    fn cached_health_does_not_unlock_or_clear_release_after_mid_probe_release() {
+        block(async {
+            let state_slot = Arc::new(std::sync::Mutex::new(None::<std::sync::Weak<AppState>>));
+            let slot = state_slot.clone();
+            let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls_counter = unlock_calls.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("POST /wda/unlock") {
+                    calls_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return r#"{"value":null}"#.to_string();
+                }
+                if request.contains("/wda/keepawake") {
+                    if let Some(state) = slot.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) {
+                        let token = state.runner_lifecycle.try_begin_releasing().unwrap();
+                        state.released.store(true, std::sync::atomic::Ordering::Release);
+                        assert!(state.runner_lifecycle.finish_releasing(token));
+                    }
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":false}}"#
+                        .to_string();
+                }
+                if request.contains("/wda/locked") {
+                    return r#"{"value":true}"#.to_string();
+                }
+                healthy_runner_responder(request)
+            });
+            let state = readiness_state_with_runner(runner.base());
+            *state_slot.lock().unwrap() = Some(Arc::downgrade(&state));
+            let reconnect_token = state.runner_lifecycle.try_begin_reconnecting().unwrap();
+            assert!(state.runner_lifecycle.finish_reconnecting(reconnect_token));
+
+            let _ = cached_runner_health(&state).await;
+            let probe = recover(state.runner_health_probe.lock()).take().unwrap();
+            probe.await.unwrap();
+
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert!(state.released.load(std::sync::atomic::Ordering::Acquire));
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn cached_health_keeps_manual_lock_across_transient_probe_failure() {
+        block(async {
+            let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let locked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let down_flag = down.clone();
+            let locked_flag = locked.clone();
+            let calls_counter = unlock_calls.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if down_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    return "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+                }
+                if request.contains("POST /wda/unlock") {
+                    calls_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    locked_flag.store(false, std::sync::atomic::Ordering::Release);
+                    return r#"{"value":null}"#.to_string();
+                }
+                if request.contains("/wda/keepawake") {
+                    let is_locked = locked_flag.load(std::sync::atomic::Ordering::Acquire);
+                    return format!(
+                        r#"{{"value":{{"active":false,"locked":{is_locked},"passcodeEnabled":false}}}}"#
+                    );
+                }
+                if request.contains("/wda/locked") {
+                    let is_locked = locked_flag.load(std::sync::atomic::Ordering::Acquire);
+                    return format!(r#"{{"value":{is_locked}}}"#);
+                }
+                healthy_runner_responder(request)
+            });
+            let state = readiness_state_with_runner(runner.base());
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {
+                up: true,
+                actionable: false,
+                locked: Some(true),
+            };
+
+            down.store(true, std::sync::atomic::Ordering::Release);
+            let _ = cached_runner_health(&state).await;
+            let probe = recover(state.runner_health_probe.lock()).take().unwrap();
+            probe.await.unwrap();
+            assert!(!recover(state.runner_health.lock()).up);
+
+            down.store(false, std::sync::atomic::Ordering::Release);
+            let _ = cached_runner_health(&state).await;
+            let probe = recover(state.runner_health_probe.lock()).take().unwrap();
+            probe.await.unwrap();
+
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(recover(state.runner_health.lock()).locked, Some(true));
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn readiness_loop_continues_probing_after_unlock_ack_and_failed_reprobe() {
+        block(async {
+            let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fail_next_status = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let unlocked_flag = unlocked.clone();
+            let fail_flag = fail_next_status.clone();
+            let calls_counter = unlock_calls.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("POST /wda/unlock") {
+                    calls_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    unlocked_flag.store(true, std::sync::atomic::Ordering::Release);
+                    fail_flag.store(true, std::sync::atomic::Ordering::Release);
+                    return r#"{"value":null}"#.to_string();
+                }
+                if request.starts_with("GET /status ")
+                    && fail_flag.swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    return "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+                }
+                let is_locked = !unlocked_flag.load(std::sync::atomic::Ordering::Acquire);
+                if request.contains("/wda/keepawake") {
+                    return format!(
+                        r#"{{"value":{{"active":false,"locked":{is_locked},"passcodeEnabled":false}}}}"#
+                    );
+                }
+                if request.contains("/wda/locked") {
+                    return format!(r#"{{"value":{is_locked}}}"#);
+                }
+                healthy_runner_responder(request)
+            });
+            let status = SetupStatusFixture::absent();
+            let state = readiness_state_with_runner(runner.base());
+            let token = state.runner_lifecycle.try_begin_reconnecting().unwrap();
+
+            let outcome =
+                run_runner_readiness_wait(&state, token, short_budget(), status.path(), 0).await;
+
+            assert_eq!(outcome, RunnerReadinessOutcome::Ready);
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(recover(state.runner_health.lock()).locked, Some(false));
+            runner.shutdown();
+        });
+    }
+
+    #[test]
+    fn runner_handoff_skips_unlock_after_transient_probe_failure_and_does_not_publish_after_release() {
+        block(async {
+            use tower::ServiceExt;
+            let unlock_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls_counter = unlock_calls.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("POST /wda/unlock") {
+                    calls_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return r#"{"value":null}"#.to_string();
+                }
+                if request.contains("/wda/keepawake") {
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":false}}"#
+                        .to_string();
+                }
+                if request.contains("/wda/locked") {
+                    return r#"{"value":true}"#.to_string();
+                }
+                healthy_runner_responder(request)
+            });
+            // Active runner experienced a transient probe failure (`up: false`),
+            // but was NOT released or reconnecting: handoff must not unlock it.
+            let state = readiness_state_with_runner(runner.base());
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth::down();
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/agent/runner-handoff")
+                        .header("x-phone-control", "1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(unlock_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(recover(state.runner_health.lock()).locked, Some(true));
+            runner.shutdown();
+
+            // Handoff starting during Reconnecting must not publish stale `up: true`
+            // and clear `released = true` if a release completes before handoff finishes.
+            let state_slot = Arc::new(std::sync::Mutex::new(None::<std::sync::Weak<AppState>>));
+            let reconnect_slot = Arc::new(std::sync::Mutex::new(None::<RunnerTransitionToken>));
+            let slot = state_slot.clone();
+            let recon = reconnect_slot.clone();
+            let unlock_calls2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls2 = unlock_calls2.clone();
+            let mut runner2 = MockRunner::start(move |request| {
+                if request.contains("POST /wda/unlock") {
+                    calls2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return r#"{"value":null}"#.to_string();
+                }
+                if request.contains("/wda/keepawake") {
+                    if let Some(state) = slot.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) {
+                        if let Some(token) = recon.lock().unwrap().take() {
+                            assert!(state.runner_lifecycle.finish_reconnecting(token));
+                            let rel = state.runner_lifecycle.try_begin_releasing().unwrap();
+                            state.released.store(true, std::sync::atomic::Ordering::Release);
+                            assert!(state.runner_lifecycle.finish_releasing(rel));
+                        }
+                    }
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":false}}"#
+                        .to_string();
+                }
+                if request.contains("/wda/locked") {
+                    return r#"{"value":true}"#.to_string();
+                }
+                healthy_runner_responder(request)
+            });
+            let state2 = readiness_state_with_runner(runner2.base());
+            *state_slot.lock().unwrap() = Some(Arc::downgrade(&state2));
+            *reconnect_slot.lock().unwrap() =
+                Some(state2.runner_lifecycle.try_begin_reconnecting().unwrap());
+            let response = router(state2.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/agent/runner-handoff")
+                        .header("x-phone-control", "1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(unlock_calls2.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert!(
+                state2.released.load(std::sync::atomic::Ordering::Acquire),
+                "stale handoff from an earlier reconnect generation must not clear released"
+            );
+            runner2.shutdown();
+        });
+    }
+
     /// A blocker the replaced helper left before this round's bootstrap (a
     /// cable since plugged back in) does not end the new round: it reaches
     /// Ready on the healthy runner. The same file read with no bootstrap
@@ -29298,7 +31789,7 @@ mod tests {
             use http_body_util::BodyExt as _;
             use tower::ServiceExt as _;
             let state = readiness_test_state();
-            *recover(state.owner.lock())=Some(PhoneOwner{name:"wire-owner".into(),last_seen:Instant::now()});
+            *recover(state.owner.lock())=Some(PhoneOwner::new("wire-owner".into(), Instant::now()));
             state.owner_epoch.store(7,std::sync::atomic::Ordering::Release);
             let response=router(state).oneshot(axum::http::Request::builder()
                 .uri("/agent/status").body(Body::empty()).unwrap()).await.unwrap();
@@ -29358,7 +31849,7 @@ mod tests {
     fn a_task_start_yields_only_the_viewer_lease() {
         let state = readiness_test_state();
         for (holder, kept) in [(HUMAN_VIEWER_OWNER, false), ("iphone-local-startup", false), ("claude-1", true)] {
-            *recover(state.owner.lock()) = Some(PhoneOwner { name: holder.into(), last_seen: Instant::now() });
+            *recover(state.owner.lock()) = Some(PhoneOwner::new(holder.into(), Instant::now()));
             yield_viewer_lease(&state);
             assert_eq!(owner_status(&state).0.is_some(), kept, "{holder}");
         }
@@ -29458,6 +31949,216 @@ mod tests {
 
     /// The four lease states, decided read-only. An expired record blocks
     /// nobody, and the holder must be told about its own phone.
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct TestMcpProcess {
+        child: std::process::Child,
+        _dir: tempfile::TempDir,
+        identity: core::owner_process::Identity,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl TestMcpProcess {
+        fn start() -> Self {
+            let domain = core::owner_process::domain().expect("test host process domain").to_string();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("iphone-use-mcp");
+            std::fs::copy("/bin/sleep", &path).unwrap();
+            let mut child = std::process::Command::new(&path).arg("60")
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()).spawn().unwrap();
+            let probe = core::owner_process::probe(child.id());
+            let started = match probe {
+                core::owner_process::Probe::Alive { started, is_mcp:true } => started,
+                _ => { let _=child.kill();let _=child.wait();panic!("named child was not inspectable: {probe:?}"); }
+            };
+            let identity = core::owner_process::Identity { domain, pid:child.id(), started };
+            Self { child, _dir:dir, identity }
+        }
+        fn owner(&self) -> String { format!("mcp-{}", self.identity.pid) }
+        fn headers(&self) -> HeaderMap {
+            let mut headers=HeaderMap::new();
+            headers.insert("x-phone-owner",self.owner().parse().unwrap());
+            headers.insert(core::owner_process::HEADER,self.identity.header().parse().unwrap());
+            headers
+        }
+        fn stop(&mut self) {
+            if self.child.try_wait().ok().flatten().is_none() { let _=self.child.kill(); }
+            let _=self.child.wait();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl Drop for TestMcpProcess { fn drop(&mut self) { self.stop(); } }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_exit_reclaims_only_after_private_handoff_ends() {
+        block(async {
+            let mut process=TestMcpProcess::start();
+            let state=readiness_test_state();
+            assert!(claim_phone_owner(&state,&process.headers()).unwrap());
+            assert_eq!(recover(state.owner.lock()).as_ref().unwrap().process,Some(process.identity.clone()));
+            let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
+            let hold=Instant::now()+std::time::Duration::from_secs(60);
+            *recover(state.hold_until.lock())=Some(hold);
+            *recover(state.private_until.lock())=Some(hold);
+            recover(state.owner_snapshots.lock()).insert(process.owner(),"old-snapshot".into());
+            process.stop();
+            assert_eq!(core::owner_process::probe(process.identity.pid),core::owner_process::Probe::Gone);
+            assert_eq!(owner_status(&state).0,Some(process.owner()),"private handoff survives process death");
+            let mut other=HeaderMap::new();other.insert("x-phone-owner","next-session".parse().unwrap());
+            let response=claim_phone_owner(&state,&other).unwrap_err();
+            let (_,body)=read_json_response(response).await;let body=body.unwrap();
+            assert!(body["screen_private_secs"].as_u64().unwrap()>0);
+            assert_eq!(body["owner_pid_alive_locally"],false);
+            assert_eq!(state.owner_epoch.load(std::sync::atomic::Ordering::Acquire),epoch);
+            *recover(state.private_until.lock())=Some(Instant::now()-std::time::Duration::from_secs(1));
+            assert!(owner_status(&state).0.is_none(),"expired private handoff no longer retains dead owner");
+            assert!(state.owner_epoch.load(std::sync::atomic::Ordering::Acquire)>epoch);
+            assert_eq!(*recover(state.hold_until.lock()),Some(hold),"keep-awake hold is not cleared");
+            assert!(!recover(state.owner_snapshots.lock()).contains_key(&process.owner()));
+            assert!(claim_phone_owner(&state,&other).unwrap());
+        });
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_live_conflict_reports_idle_pid_and_rejects_foreign_name_collision() {
+        block(async {
+            use tower::ServiceExt;
+            let process=TestMcpProcess::start();let state=readiness_test_state();
+            assert!(claim_phone_owner(&state,&process.headers()).unwrap());
+            {
+                let mut slot=recover(state.owner.lock());let owner=slot.as_mut().unwrap();
+                owner.last_active=Instant::now()-std::time::Duration::from_secs(10);
+                owner.last_seen=Instant::now()+std::time::Duration::from_secs(30);
+            }
+            let before=recover(state.owner.lock()).clone();
+            let mut other=HeaderMap::new();other.insert("x-phone-owner","next-session".parse().unwrap());
+            let response=claim_phone_owner(&state,&other).unwrap_err();
+            let (_,body)=read_json_response(response).await;let body=body.unwrap();
+            assert_eq!(body["owner_pid"],process.identity.pid);
+            assert_eq!(body["owner_pid_alive_locally"],true);
+            assert_eq!(body["owner_process_verified_local"],true);
+            assert!(body["owner_idle_secs"].as_u64().unwrap()>=10);
+            assert!(body["owner_lease_remaining_secs"].as_u64().unwrap()>state.owner_lease_secs);
+            assert_eq!(body["retry_safe"],true);
+            let mut foreign=process.identity.clone();foreign.domain="other-machine/boot".into();
+            let mut headers=process.headers();headers.insert(core::owner_process::HEADER,foreign.header().parse().unwrap());
+            assert_eq!(claim_phone_owner(&state,&headers).unwrap_err().status(),StatusCode::CONFLICT);
+            let response=router(state.clone()).oneshot(axum::http::Request::builder().method("POST").uri("/agent/owner")
+                .header("x-phone-control","1").header("x-phone-owner",process.owner())
+                .header(core::owner_process::HEADER,foreign.header()).body(Body::from(r#"{"release":true}"#)).unwrap()).await.unwrap();
+            assert_eq!(response.status(),StatusCode::CONFLICT,"same PID on another host cannot release this lease");
+            assert_eq!(*recover(state.owner.lock()),before);
+            let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
+            headers.insert("x-phone-owner-takeover","1".parse().unwrap());
+            assert!(claim_phone_owner(&state,&headers).unwrap());
+            assert!(state.owner_epoch.load(std::sync::atomic::Ordering::Acquire)>epoch,"identity takeover revokes the old scope");
+            assert_eq!(recover(state.owner.lock()).as_ref().unwrap().process,Some(foreign));
+        });
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_dead_pid_does_not_identify_remote_or_legacy_owners() {
+        block(async {
+            let mut process=TestMcpProcess::start();process.stop();
+            for remote in [false,true] {
+                let state=readiness_test_state();
+                let mut owner=PhoneOwner::new(process.owner(),Instant::now());
+                if remote {
+                    let mut identity=process.identity.clone();identity.domain="remote/boot".into();owner.process=Some(identity);
+                }
+                *recover(state.owner.lock())=Some(owner);
+                let before=recover(state.owner.lock()).clone();
+                let mut other=HeaderMap::new();other.insert("x-phone-owner","other".parse().unwrap());
+                let response=claim_phone_owner(&state,&other).unwrap_err();
+                let (_,body)=read_json_response(response).await;let body=body.unwrap();
+                assert_eq!(body["owner_pid_alive_locally"],false);
+                assert_eq!(body["owner_process_verified_local"],false);
+                assert_eq!(*recover(state.owner.lock()),before);
+                assert_eq!(owner_status(&state).0,Some(process.owner()));
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_pid_reuse_revokes_old_epoch_even_when_name_is_unchanged() {
+        let process=TestMcpProcess::start();let state=readiness_test_state();
+        let mut owner=PhoneOwner::new(process.owner(),Instant::now());
+        let mut prior=process.identity.clone();prior.started=prior.started.saturating_add(1);owner.process=Some(prior);
+        *recover(state.owner.lock())=Some(owner);
+        recover(state.owner_snapshots.lock()).insert(process.owner(),"prior-process-snapshot".into());
+        let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
+        assert!(claim_phone_owner(&state,&process.headers()).unwrap(),"new process is a new lease");
+        assert!(state.owner_epoch.load(std::sync::atomic::Ordering::Acquire)>epoch);
+        assert_eq!(recover(state.owner.lock()).as_ref().unwrap().process,Some(process.identity.clone()));
+        assert!(!recover(state.owner_snapshots.lock()).contains_key(&process.owner()));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_metadata_does_not_upgrade_an_unidentified_live_lease() {
+        let process=TestMcpProcess::start();let state=readiness_test_state();
+        *recover(state.owner.lock())=Some(PhoneOwner::new(process.owner(),Instant::now()));
+        assert!(!claim_phone_owner(&state,&process.headers()).unwrap());
+        assert!(recover(state.owner.lock()).as_ref().unwrap().process.is_none());
+        {
+            let mut slot=recover(state.owner.lock());let owner=slot.as_mut().unwrap();
+            owner.last_seen=Instant::now()-std::time::Duration::from_secs(state.owner_lease_secs+1);
+            let mut foreign=process.identity.clone();foreign.domain="remote/boot".into();owner.process=Some(foreign);
+        }
+        assert!(claim_phone_owner(&state,&process.headers()).unwrap(),"expired foreign identity is not a collision");
+        assert_eq!(recover(state.owner.lock()).as_ref().unwrap().process,Some(process.identity.clone()));
+    }
+
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_already_exited_cannot_create_a_new_ghost_lease() {
+        block(async {
+            let mut process=TestMcpProcess::start();let headers=process.headers();process.stop();
+            let state=readiness_test_state();
+            let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
+            let response=claim_phone_owner(&state,&headers).unwrap_err();
+            let (_,body)=read_json_response(response).await;
+            assert_eq!(body.unwrap()["error"],"owner_process_exited");
+            assert!(recover(state.owner.lock()).is_none());
+            assert_eq!(state.owner_epoch.load(std::sync::atomic::Ordering::Acquire),epoch);
+        });
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn local_mcp_metadata_cannot_register_a_different_executable() {
+        let pid=std::process::id();
+        let core::owner_process::Probe::Alive { started, is_mcp:false }=core::owner_process::probe(pid)
+            else { panic!("test executable must not be an MCP"); };
+        let identity=core::owner_process::Identity { domain:core::owner_process::domain().unwrap().into(),pid,started };
+        let mut headers=HeaderMap::new();
+        headers.insert("x-phone-owner",format!("mcp-{pid}").parse().unwrap());
+        headers.insert(core::owner_process::HEADER,identity.header().parse().unwrap());
+        let state=readiness_test_state();
+        assert!(claim_phone_owner(&state,&headers).unwrap());
+        assert!(recover(state.owner.lock()).as_ref().unwrap().process.is_none());
+    }
+
+    #[test]
+    fn local_mcp_release_epoch_cannot_clear_a_successor() {
+        let state=readiness_test_state();
+        let mut headers=HeaderMap::new();headers.insert("x-phone-owner","first".parse().unwrap());
+        assert!(claim_phone_owner(&state,&headers).unwrap());
+        let epoch=state.owner_epoch.load(std::sync::atomic::Ordering::Acquire);
+        state.release_owner_lease();
+        headers.insert("x-phone-owner","successor".parse().unwrap());
+        assert!(claim_phone_owner(&state,&headers).unwrap());
+        assert!(!state.release_owner_lease_epoch(Some(epoch)));
+        assert_eq!(owner_status(&state).0.as_deref(),Some("successor"));
+    }
+
     #[test]
     fn lease_states_are_classified_without_touching_the_lease() {
         block(async {
@@ -29467,10 +32168,7 @@ mod tests {
             let json = capabilities_json(&state, None).await;
             assert_eq!(json["available"]["detail"]["ownership"], "free");
 
-            *recover(state.owner.lock()) = Some(PhoneOwner {
-                name: "agent-a".to_string(),
-                last_seen: Instant::now(),
-            });
+            *recover(state.owner.lock()) = Some(PhoneOwner::new("agent-a".to_string(), Instant::now()));
             let before = recover(state.owner.lock()).clone().unwrap();
 
             // The holder itself.
@@ -29514,11 +32212,8 @@ mod tests {
             assert_eq!(json["available"]["detail"]["ownership"], "self");
 
             // An expired record blocks nobody.
-            *recover(state.owner.lock()) = Some(PhoneOwner {
-                name: "agent-a".to_string(),
-                last_seen: Instant::now()
-                    - std::time::Duration::from_secs(state.owner_lease_secs + 1),
-            });
+            *recover(state.owner.lock()) = Some(PhoneOwner::new("agent-a".to_string(), Instant::now()
+                    - std::time::Duration::from_secs(state.owner_lease_secs + 1)));
             let json = capabilities_json(&state, Some("agent-b")).await;
             assert_eq!(json["available"]["detail"]["ownership"], "expired");
             assert_ne!(json["available"]["blocked_by"], "owned_by_other");
@@ -30248,6 +32943,62 @@ mod tests {
     }
 
     #[test]
+    fn typed_value_verification_requires_proof_from_every_bound_chunk() {
+        block(async {
+            use tower::ServiceExt;
+            for (batch, proof) in [false, true].into_iter().flat_map(|batch| (0..4).map(move |proof| (batch, proof))) {
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let seen = calls.clone();
+                let runner = MockRunner::start(move |request| {
+                    if request.starts_with("POST /session ") {
+                        return r#"{"value":{"sessionId":"SESSION","capabilities":{"ipu:guardedInput":true,"ipu:inputContinuation":true,"ipu:valueRead":true}}}"#.into();
+                    }
+                    if request.contains("/wda/input-target") { return r#"{"value":{"token":"original-field"}}"#.into(); }
+                    if request.contains("/element/original-field/value") {
+                        let text = "1".repeat(if proof == 3 { 50 } else { 450 });
+                        return serde_json::json!({"value":{"value":text,"source":"ax_value_attribute",
+                            "utf16_length":text.len(),"returned_utf16_length":text.len(),"limit_utf16":65536,
+                            "complete":true,"truncated":false}}).to_string();
+                    }
+                    if request.contains("/wda/keys") {
+                        assert!(request.contains("original-field"));
+                        let index = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return if proof == 0 || proof == 3 || (proof == 2 && index == 0) {
+                            r#"{"value":{"verified":true}}"#.into()
+                        } else { r#"{"value":null}"#.into() };
+                    }
+                    healthy_runner_responder(request)
+                });
+                let state = readiness_state_with_runner(runner.base());
+                state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
+                let action = serde_json::json!({"type":"text","text":"1".repeat(450)});
+                let (path, body) = if batch {
+                    ("/agent/actions", serde_json::json!({"steps":[{"kind":"action","action":action}]}))
+                } else { ("/agent/input", action) };
+                let response = router(state).oneshot(axum::http::Request::builder().method("POST").uri(path)
+                    .header("x-phone-control", "1").header("x-phone-owner", "text-proof-test")
+                    .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), if proof == 3 { StatusCode::BAD_GATEWAY } else { StatusCode::OK });
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if proof == 3 {
+                    assert_eq!(value["outcome"], "unknown", "{value}");
+                    assert_ne!(value["retry_safe"], true);
+                    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+                    continue;
+                }
+                let receipt = if batch { &value["steps"][0] } else { &value };
+                let verified = proof == 0;
+                assert_eq!(receipt["verification"]["verified"], verified, "{value}");
+                assert_eq!(receipt["verification"]["status"], if verified { "verified" } else { "unverified" });
+                assert_eq!(receipt["action_evidence"]["postcondition"]["status"], if verified { "verified" } else { "unverified" }, "{value}");
+                assert!(!receipt["verification"].to_string().contains(&"1".repeat(450)));
+                assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3, "every chunk sent once");
+            }
+        });
+    }
+
+    #[test]
     fn bounded_text_rejects_a_cluster_that_cannot_fit_before_any_write() {
         let text = format!("prefix b{}", "\u{0301}".repeat(500));
         assert!(validate_text_request(
@@ -30844,6 +33595,44 @@ mod tests {
     }
 
     #[test]
+    fn batches_during_reconnect_report_transition_without_finishing_it() {
+        block(async {
+            use tower::ServiceExt;
+            for read_only in [false, true] {
+                let state = readiness_test_state();
+                let token = state.runner_lifecycle.try_begin_reconnecting().unwrap();
+                let body = if read_only {
+                    serde_json::json!({"steps":[{"kind":"wait_for","timeout_ms":0,"expect":{"application":"Settings"}}]})
+                } else {
+                    serde_json::json!({"steps":[{"kind":"pause","ms":1}]})
+                };
+                let response = router(state.clone()).oneshot(axum::http::Request::builder()
+                    .method("POST").uri("/agent/actions").header("x-phone-control", "1")
+                    .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let (_, value) = read_json_response(response).await;
+                let value = value.unwrap();
+                assert_eq!(value["error"], if read_only { "device_transition_in_progress" } else { "reconnect_in_progress" }, "{value}");
+                assert_eq!(value["outcome"], "not_sent");
+                assert!(state.runner_lifecycle.is_reconnecting());
+                assert!(state.runner_lifecycle.finish_reconnecting(token));
+            }
+        });
+    }
+
+    #[test]
+    fn explicit_bundles_use_only_the_selected_targets_installed_inventory() {
+        block(async {
+            let selected = fixture_with_installed_apps(readiness_test_state(), &["com.example.notes"]);
+            let _other = fixture_with_installed_apps(readiness_test_state(), &["com.exmaple.notes"]);
+            assert!(validate_installed_launch_bundle(&selected, "com.example.notes").await.is_ok());
+            let refusal = validate_installed_launch_bundle(&selected, "com.exmaple.notes").await.unwrap_err();
+            let (_, value) = read_json_response(refusal).await;
+            assert_eq!(value.unwrap()["error"], "app_not_installed");
+        });
+    }
+
+    #[test]
     fn a_system_app_name_resolves_without_reading_the_phone() {
         block(async {
             let state = readiness_test_state();
@@ -30943,10 +33732,60 @@ mod tests {
             input_target_refusal(&runner("newline_requires_multiline_field; nothing was sent")),
             Some(RunnerControlOutcome::Refused("newline_requires_multiline_field", _))
         ));
+        assert!(matches!(
+            input_target_refusal(&runner("input_target_secure_field_requires_human; nothing was sent")),
+            Some(RunnerControlOutcome::Refused("secure_field_use_set_value", hint)) if hint.contains("HTTP-only") && hint.contains("phone_hold") && hint.contains("signup") && hint.contains("phone_login")
+        ));
         // Other refusals keep the generic path; a refusal that may have sent is never renamed.
         assert!(input_target_refusal(&runner("input_target_tree_incomplete; nothing was sent")).is_none());
         assert!(input_target_refusal(&runner("input_target_ambiguous_or_missing")).is_none());
         assert!(input_target_refusal(&anyhow::anyhow!("connection reset")).is_none());
+    }
+
+    #[test]
+    fn a_keyboard_that_never_settled_is_a_not_sent_set_value() {
+        let runner = |status: reqwest::StatusCode, code: &str, message: &str| {
+            anyhow::Error::new(crate::runner::RunnerHttpError::from_body(
+                "POST /element/:id/value",
+                status,
+                &serde_json::json!({"value":{"error":code,"message":message}}).to_string(),
+            ))
+        };
+        assert!(matches!(
+            set_value_dispatch_error(runner(
+                reqwest::StatusCode::BAD_REQUEST,
+                "invalid element state",
+                "keyboard_not_ready: the keyboard was still coming up after 2.5 s; nothing was sent",
+            )),
+            SnapshotElementTapError::BeforeDispatch(_)
+        ));
+        // A short write after keys went out stays an unknown outcome.
+        assert!(matches!(
+            set_value_dispatch_error(runner(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "unknown error",
+                "text_short: typed 7 characters but the field gained 2; text outcome unknown; read the field before typing again",
+            )),
+            SnapshotElementTapError::AfterDispatch(_)
+        ));
+    }
+
+    #[test]
+    fn a_password_field_readback_only_proves_empty_or_filled() {
+        use SecureReadback::*;
+        // Web view, empty: the placeholder is reported as the value.
+        assert_eq!(secure_readback(Some("Password"), Some("Password")), Empty);
+        assert_eq!(secure_readback(Some(""), None), Empty);
+        assert_eq!(secure_readback(Some("  "), Some("パスワード")), Empty);
+        // Filled: dots, whatever their count.
+        assert_eq!(secure_readback(Some("••••••••"), Some("Password")), Filled);
+        assert_eq!(secure_readback(Some("•••"), None), Filled);
+        // Nothing to go on.
+        assert_eq!(secure_readback(None, Some("Password")), Unknown);
+        assert_eq!(secure_readback(Some("something"), Some("Password")), Unknown);
+        // A placeholder drawn as dots makes dots meaningless.
+        assert_eq!(secure_readback(Some("••••"), Some("••••")), Unknown);
+        assert_eq!(secure_readback(Some(""), Some("••••")), Empty);
     }
 
     #[test]
@@ -31899,17 +34738,30 @@ mod read_path_gate_tests {
 
 #[cfg(test)]
 mod unlock_before_action_tests {
-    use super::should_unlock_before_action;
+    use super::{can_auto_unlock, should_probe_unlock_before_action};
     use crate::keep_awake::LockReport;
+    use crate::runner::KeepAwakeReport;
 
     #[test]
     fn unlocks_only_a_phone_seen_locked_without_a_passcode() {
-        assert!(should_unlock_before_action(Some(true), LockReport::Unknown));
-        assert!(should_unlock_before_action(None, LockReport::LockedNoPasscode));
-        assert!(should_unlock_before_action(Some(false), LockReport::LockedNoPasscode));
-        assert!(!should_unlock_before_action(Some(true), LockReport::LockedPasscode));
-        assert!(!should_unlock_before_action(Some(false), LockReport::Unknown));
-        assert!(!should_unlock_before_action(None, LockReport::Unlocked));
+        assert!(should_probe_unlock_before_action(Some(true), LockReport::Unknown));
+        assert!(should_probe_unlock_before_action(None, LockReport::LockedNoPasscode));
+        assert!(should_probe_unlock_before_action(Some(false), LockReport::LockedNoPasscode));
+        assert!(!should_probe_unlock_before_action(Some(true), LockReport::LockedPasscode));
+        assert!(!should_probe_unlock_before_action(Some(false), LockReport::Unknown));
+        assert!(!should_probe_unlock_before_action(None, LockReport::Unlocked));
+
+        let report = |locked, passcode| KeepAwakeReport {
+            active: false,
+            locked,
+            passcode,
+            auto_lock: None,
+        };
+        assert!(can_auto_unlock(&report(Some(true), Some(false))));
+        assert!(!can_auto_unlock(&report(Some(true), Some(true))));
+        assert!(!can_auto_unlock(&report(Some(true), None)));
+        assert!(!can_auto_unlock(&report(Some(false), Some(false))));
+        assert!(!can_auto_unlock(&report(None, Some(false))));
     }
 }
 

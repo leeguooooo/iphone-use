@@ -8,6 +8,7 @@ pub mod app_lookup;
 pub mod boot;
 pub mod apps;
 pub mod collect;
+pub mod checkout_guard;
 pub mod config;
 pub mod crash;
 pub mod device_identity;
@@ -68,3 +69,9 @@ pub mod runner;
 /// through this alias avoids that footgun.
 pub use ::core as core_crate;
 pub mod observation;
+
+pub mod image_assertion;
+
+mod login_code;
+
+mod login_web;

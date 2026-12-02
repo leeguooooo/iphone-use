@@ -155,7 +155,7 @@ In Claude Code:
 The same daemon that serves agents lets you drive the phone yourself:
 
 - **From a browser.** The live screen arrives as H.264 encoded on the phone: native resolution at about 50 fps on the LAN, and a lighter mode for slow links. Click to tap, drag to swipe, hold to long-press, scroll with the wheel or trackpad. Type straight into the phone with your input method, and ⌘V pastes. The Controls panel lists the screen's elements so you can tap by label, and the Flow panel records what you do as a replayable flow. The page follows your browser's language (English or Chinese), with a switch in the sidebar.
-- **From another iPhone.** The native iOS app (minimum deployment target iOS 15) pairs by scanning a QR code on the Mac's page, with no address or password to type. It plays the screen with the hardware decoder and switches between your phones. Install it with `iphone-use setup-app`, which signs it with your own team; with a paid team the app also controls its own phone with no Mac ([details](docs/guide.md#install-the-app)).
+- **From another iPhone.** Download [Phone Use Remote from the App Store](https://apps.apple.com/app/id6818495822) and scan the QR code on your Mac’s iphone-use page. You can watch the live screen, tap, swipe, and type on the connected iPhone, or try the built-in demo before pairing. For the self-signed build, use `iphone-use setup-app`. With a paid developer team, that build can also control its own phone without a Mac ([setup guide](docs/guide.md#install-the-app)).
 - **Screens hidden from capture.** Banking and payment apps black out screen capture; there you see a live wireframe of the screen's elements instead of a blank picture, and you can still tap through it.
 - **From any network.** `iphone-use remote tailscale on` puts the phone on your tailnet as its own device (no Tailscale app needed on the Mac), and `iphone-use remote cloudflare on` opens a Cloudflare Tunnel; then browse to the address it prints, scan `iphone-use remote pair` with the app, or point agents at it, over cellular or any Wi-Fi ([details](docs/guide.md#control-from-anywhere-tailscale--cloudflare-tunnel)).
 - **No collisions.** A phone has one owner at a time. While you are in control, an agent waits or is told who holds the phone, and the reverse is true too.
@@ -239,12 +239,15 @@ For app developers and testers the same tools also read the phone's logs and cra
 
 No phone at hand? While you develop, drive an iOS Simulator the same way (preview, needs Xcode): `iphone-use simulator start "iPhone 16 Pro"` builds and starts everything, then point the agent at it with `claude mcp add iphone-sim -e IPHONE_USE_INSTANCE=sim -- iphone-use-mcp`. See [Simulators](docs/guide.md#simulators-preview).
 
+For duplicate accessible target labels, `phone_elements` includes `normalized_bounds` in full structured results and `bounds=[x,y,w,h]` in compact text. These are calculated from the returned row rect and screen dimensions. Keep using the original element index and snapshot; bounds distinguish targets without guessing pixels.
+
 See the [MCP tools](crates/mcp/README.md) and the [Agent API reference](docs/agent-api.html).
 
 ## Safety and privacy
 
 - **Secrets stay with you.** For logins, passcodes and Face ID the agent stops and asks you to finish on the phone. It never asks for the password or the code.
 - **Limits the agent cannot talk its way past.** The daemon refuses apps you block (`IPHONE_USE_BLOCKED_APPS`, for example `Wallet, Passwords`) and caps the actions per task (`IPHONE_USE_MAX_ACTIONS`), whatever the agent's prompt says ([details](docs/agent-reference.md#owner-limits-and-the-activity-feed)).
+- **Optional checkout tap protection.** Start the daemon with `IPHONE_USE_CHECKOUT_TAP_GUARD=1` to check a fresh accessibility tree before every raw agent coordinate tap. Visible purchase controls or currency plus subscription-period cues block the tap; an incomplete or failed read also blocks it. Use a snapshot-bound element for Close. Only after the user explicitly authorizes the actual coordinate action, pass `confirm_checkout:true` to `phone_tap`, a tap in `phone_run_steps`, or the Agent API. This label-based safeguard cannot recognize every payment screen and does not cover manual viewer controls or other gesture types. Restart the daemon after changing the setting.
 - **You see what it does.** The web page shows each action over the live screen in plain words, for example `Tapped “Wi-Fi”`. Typed text is never kept, only its length.
 - **Local by default.** The daemon listens on `127.0.0.1:44321` behind a password, and the runner on the phone accepts only requests signed with a per-launch token. The iOS 15/16 LAN path is unencrypted ([security](docs/guide.md#security)).
 - **No telemetry.** This build sends no usage data ([telemetry](docs/telemetry.md) · [privacy policy](docs/privacy.md)).

@@ -123,6 +123,50 @@ final class UINode {
   }
 }
 
+/// Whether the on-screen keyboard has finished arriving, judged from its frame sampled over time.
+/// Keys sent while it is still coming up can reach the field as key presses that insert nothing:
+/// simulator, iOS 27.2, a loaded host — a web password field took "ab" of "ab.c12x", the page saw
+/// keydown events for the rest and no input, and the write still reported success. Settled means
+/// the same frame for `stableFor`; absent means no keyboard showed up within `absentAfter` (a
+/// hardware keyboard, or a field that takes none), and the caller types as before.
+struct KeyboardSettle {
+  enum Verdict: String { case wait, settled, absent }
+
+  /// The frame a keyboard reports can be its final one while it is still sliding in, so a frame
+  /// seen once proves nothing: it must hold for `stableFor`, on every call.
+  var stableFor: TimeInterval = 0.3
+  var absentAfter: TimeInterval = 0.6
+  private var since: (frame: CGRect, at: TimeInterval)?
+  private var sawKeyboard = false
+
+  init(stableFor: TimeInterval = 0.3, absentAfter: TimeInterval = 0.6) {
+    self.stableFor = stableFor
+    self.absentAfter = absentAfter
+  }
+
+  mutating func observe(_ frame: CGRect?, elapsed: TimeInterval) -> Verdict {
+    guard let frame, frame.width > 0, frame.height > 0 else {
+      since = nil
+      return !sawKeyboard && elapsed >= absentAfter ? .absent : .wait
+    }
+    sawKeyboard = true
+    guard let since, ElementFrameStability.close(since.frame, frame) else {
+      self.since = (frame, elapsed)
+      return .wait
+    }
+    return elapsed - since.at >= stableFor ? .settled : .wait
+  }
+}
+
+/// A complete value equal to or ending with the requested text proves the
+/// field postcondition, including selection replacement with zero length gain.
+/// Length growth alone cannot prove content (autocorrection can change it).
+enum TypedTextCheck {
+  static func landed(typed: String, before _: String, after: String) -> Bool {
+    typed.isEmpty || after.hasSuffix(typed)
+  }
+}
+
 /// Read-only polling of a retained element, never a screen snapshot or an input retry.
 /// A sample budget bounds AX calls; a slow synchronous AX call cannot be interrupted.
 enum ElementFrameStability {
@@ -435,20 +479,26 @@ enum InputTargetCheck {
 /// whole tree (parents, AX elements), so entries are bounded by count and dropped by age when the
 /// screen may have changed.
 final class ElementRegistry {
-  private var entries: [String: (node: UINode, at: Date)] = [:]
+  private var entries: [String: (node: UINode, at: Date, owner: Int32?)] = [:]
   private var order: [String] = []
   let capacity: Int
+  /// The process that serves an AX element, read once when it is registered.
+  private let processOf: (AnyObject) -> Int32
   /// Ids older than this are dropped at the next screen-changing request. Callers use an id
   /// right after finding it; an old one points at a screen that is likely gone.
   static let maxAgeSeconds = 60.0
 
-  init(capacity: Int = 1000) { self.capacity = capacity }
+  init(capacity: Int = 1000, processOf: @escaping (AnyObject) -> Int32 = { _ in 0 }) {
+    self.capacity = capacity
+    self.processOf = processOf
+  }
 
   var count: Int { entries.count }
 
   func register(_ node: UINode, now: Date = Date()) -> String {
     let id = UUID().uuidString
-    entries[id] = (node, now)
+    let owner = node.axElement.map(processOf).flatMap { $0 > 0 ? $0 : nil }
+    entries[id] = (node, now, owner)
     order.append(id)
     if order.count > capacity {
       let drop = max(1, capacity / 4)
@@ -460,10 +510,15 @@ final class ElementRegistry {
 
   func node(_ id: String) -> UINode? { entries[id]?.node }
 
+  /// The process that served this element when it was registered. Web content and remote views
+  /// (the document picker, SafariViewService) are served by a process other than the app whose
+  /// tree holds them.
+  func owner(_ id: String) -> Int32? { entries[id]?.owner }
+
   /// Only acknowledged activity on a still-live handle can extend its lifetime.
   func renew(_ id: String, node: UINode, now: Date = Date()) {
     guard let entry = entries[id], now.timeIntervalSince(entry.at) <= Self.maxAgeSeconds else { return }
-    entries[id] = (node, now)
+    entries[id] = (node, now, entry.owner)
     order.removeAll { $0 == id }
     order.append(id)
   }
@@ -478,6 +533,15 @@ final class ElementRegistry {
       cut += 1
     }
     if cut > 0 { order.removeFirst(cut) }
+  }
+}
+
+/// Whether a retained AX element is still served by the process it came from. Its process is the
+/// app whose tree held it, or, for web content and remote views, the process that served it when it
+/// was registered. A pid of 0 is never live.
+enum ElementOwnership {
+  static func live(current: Int32, app: Int32, registered: Int32?) -> Bool {
+    current > 0 && app > 0 && (current == app || current == registered)
   }
 }
 

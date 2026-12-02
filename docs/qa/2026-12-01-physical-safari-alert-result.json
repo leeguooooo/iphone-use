@@ -1,0 +1,247 @@
+{
+  "script_sha256": "ce4949408fdbc2b3556a0086da648a940b268452e6c0d081f7ceeb0347f9e79d",
+  "device_id_sha256": "2c3ea8100603f91b8571d80e9147f62968b1b9212ee5ffe202883a906a978a95",
+  "scope": "physical Safari SFDialog through source-built MCP/daemon/Runner; independent webpage callbacks",
+  "cases": [
+    {
+      "mode": "alert",
+      "action": "dismiss",
+      "default_observe": false,
+      "ok": true,
+      "after_status": 404,
+      "receipt": [
+        {
+          "case": [
+            "0"
+          ],
+          "answer": [
+            "closed"
+          ]
+        }
+      ],
+      "passed": true
+    },
+    {
+      "mode": "confirm",
+      "action": "dismiss",
+      "default_observe": false,
+      "ok": true,
+      "after_status": 404,
+      "receipt": [
+        {
+          "case": [
+            "1"
+          ],
+          "answer": [
+            "false"
+          ]
+        }
+      ],
+      "passed": true
+    },
+    {
+      "mode": "confirm",
+      "action": "accept",
+      "default_observe": false,
+      "ok": true,
+      "after_status": 404,
+      "receipt": [
+        {
+          "case": [
+            "2"
+          ],
+          "answer": [
+            "true"
+          ]
+        }
+      ],
+      "passed": true
+    },
+    {
+      "mode": "prompt",
+      "action": "dismiss",
+      "default_observe": false,
+      "ok": true,
+      "after_status": 404,
+      "receipt": [
+        {
+          "case": [
+            "3"
+          ],
+          "answer": [
+            "null"
+          ]
+        }
+      ],
+      "passed": true
+    },
+    {
+      "mode": "prompt",
+      "action": "accept",
+      "default_observe": false,
+      "ok": true,
+      "after_status": 404,
+      "receipt": [
+        {
+          "case": [
+            "4"
+          ],
+          "answer": [
+            "seed"
+          ]
+        }
+      ],
+      "passed": true
+    },
+    {
+      "mode": "confirm",
+      "action": "named",
+      "default_observe": false,
+      "ok": true,
+      "after_status": 404,
+      "receipt": [
+        {
+          "case": [
+            "5"
+          ],
+          "answer": [
+            "true"
+          ]
+        }
+      ],
+      "passed": true
+    },
+    {
+      "mode": "alert",
+      "action": "dismiss",
+      "default_observe": true,
+      "ok": true,
+      "after_status": 404,
+      "receipt": [
+        {
+          "case": [
+            "6"
+          ],
+          "answer": [
+            "closed"
+          ]
+        }
+      ],
+      "passed": true
+    },
+    {
+      "mode": "confirm",
+      "action": "dismiss",
+      "default_observe": true,
+      "ok": true,
+      "after_status": 404,
+      "receipt": [
+        {
+          "case": [
+            "7"
+          ],
+          "answer": [
+            "false"
+          ]
+        }
+      ],
+      "passed": true
+    },
+    {
+      "mode": "confirm",
+      "action": "accept",
+      "default_observe": true,
+      "ok": true,
+      "after_status": 404,
+      "receipt": [
+        {
+          "case": [
+            "8"
+          ],
+          "answer": [
+            "true"
+          ]
+        }
+      ],
+      "passed": true
+    },
+    {
+      "mode": "prompt",
+      "action": "dismiss",
+      "default_observe": true,
+      "ok": true,
+      "after_status": 404,
+      "receipt": [
+        {
+          "case": [
+            "9"
+          ],
+          "answer": [
+            "null"
+          ]
+        }
+      ],
+      "passed": true
+    },
+    {
+      "mode": "prompt",
+      "action": "accept",
+      "default_observe": true,
+      "ok": true,
+      "after_status": 404,
+      "receipt": [
+        {
+          "case": [
+            "10"
+          ],
+          "answer": [
+            "seed"
+          ]
+        }
+      ],
+      "passed": true
+    },
+    {
+      "mode": "confirm",
+      "action": "named",
+      "default_observe": true,
+      "ok": true,
+      "after_status": 404,
+      "receipt": [
+        {
+          "case": [
+            "11"
+          ],
+          "answer": [
+            "true"
+          ]
+        }
+      ],
+      "passed": true
+    }
+  ],
+  "passed": true,
+  "device": {
+    "ios": "27.0",
+    "model": "iPhone 13",
+    "product_type": "iPhone14,5"
+  },
+  "native_source_before": {
+    "status": 200,
+    "types": [
+      "XCUIElementTypeApplication",
+      "XCUIElementTypeButton",
+      "XCUIElementTypeOther",
+      "XCUIElementTypeScrollView",
+      "XCUIElementTypeStaticText",
+      "XCUIElementTypeTextField",
+      "XCUIElementTypeTextView",
+      "XCUIElementTypeWebView",
+      "XCUIElementTypeWindow"
+    ]
+  },
+  "cleanup": {
+    "home_acknowledged": true,
+    "owner_release_acknowledged": true
+  }
+}

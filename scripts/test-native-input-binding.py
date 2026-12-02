@@ -19,12 +19,30 @@ def block(source, marker):
     return source[start:end]
 
 
+def statement(source, marker):
+    """A declaration that ends where its parentheses balance, such as `static let x = T(...)`."""
+    start = source.index(marker)
+    end = source.index('(', start) + 1
+    depth = 1
+    while depth:
+        if source[end] == '(': depth += 1
+        elif source[end] == ')': depth -= 1
+        end += 1
+    return source[start:end]
+
+
 routes = (SOURCE / 'RunnerRoutes.swift').read_text()
 methods = '\n'.join(block(routes, '  private func ' + name + '(').replace('private func', 'func', 1)
                     for name in ['inputTarget', 'checkInputTarget', 'checkedInputTarget',
                                  'boundKeys', 'boundClearState', 'clearBoundInput',
                                  'selectedInputTarget', 'checkedReplacementTarget', 'focusReplacementTarget'])
-helpers = block((SOURCE / 'RunnerElements.swift').read_text(), 'enum InputTargetCheck')
+# boundKeys waits for the keyboard and reads the field around typing with these production members.
+methods += '\n' + statement(routes, '  static let keyboardNotReady = RunnerError(')
+methods += '\n' + block(routes, '  static func completeText(')
+elements_source = (SOURCE / 'RunnerElements.swift').read_text()
+helpers = '\n'.join(block(elements_source, marker) for marker in [
+    'enum InputTargetCheck', 'enum ElementOwnership {', 'struct KeyboardSettle {',
+    'enum TypedTextCheck {', 'enum ElementFrameStability {'])
 error = block((SOURCE / 'RunnerHTTP.swift').read_text(), 'struct RunnerError: Error')
 program = r'''
 import Foundation
@@ -65,6 +83,7 @@ final class Registry {
   func register(_ node: UINode) -> String { let id = UUID().uuidString; entries[id] = node; return id }
   func prune() {}
   func renew(_ id:String, node:UINode) { if entries[id] != nil { entries[id] = node } }
+  func owner(_ id:String) -> Int32? { nil }
 }
 var shortKeys: String? = "delete"
 var canSelect = true
@@ -105,6 +124,11 @@ final class RunnerTests {
   var lastMapKeys: Bool?
   var afterSend: (() -> Void)?
   var focusBlocked = false
+  // Synthetic keyboard verdict. KeyboardSettle's frame logic has its own Runner unit checks.
+  var keyboard = KeyboardSettle.Verdict.absent
+  var keyboardWaits = 0
+  // Characters the synthetic field drops, like keys sent while the keyboard is still arriving.
+  var droppedKeys = 0
   init() { root.nodes = [node] }
   func foregroundTree() throws -> UINode { root }
   func foreground() -> (pid:Int32, unused:Bool) { (foregroundPID,true) }
@@ -120,10 +144,20 @@ final class RunnerTests {
   // Polling and optional AX state transport have dedicated element-evidence tests.
   func actionNode(_ id:String, editing:Bool) throws -> UINode { try freshNode(id) }
   func editableEvidence(_ node:UINode) -> Bool? { node.editableState }
-  func fullElementValue(_ id:String, limit:Int) throws -> [String:Any] { fullValue }
+  var readbackValues: [[String:Any]] = []
+  var valueReadIDs: [String] = []
+  func fullElementValue(_ id:String, limit:Int) throws -> [String:Any] {
+    valueReadIDs.append(id)
+    if sends > 0 && !readbackValues.isEmpty { return readbackValues.removeFirst() }
+    return fullValue
+  }
+  func waitForKeyboard(timeout: TimeInterval = 2.5) -> KeyboardSettle.Verdict { keyboardWaits += 1; return keyboard }
   func typeIntoFocus(_ text:String, frequency:UInt, mapKeys:Bool = true, targetPID:Int32?) throws -> String {
     precondition(targetPID == 42); sends += 1; lastMapKeys = mapKeys
     if text.contains("delete") { fullValue = ["value":"", "complete":true] }
+    else if let value = fullValue["value"] as? String {
+      fullValue["value"] = value + String(text.dropFirst(min(droppedKeys, text.count)))
+    }
     afterSend?(); return "synthetic"
   }
 }
@@ -179,13 +213,58 @@ for reason in 0..<3 {
 }
 do {
   let r = RunnerTests();let t = try token(r);r.afterSend = {r.node.isFocused = false}
-  refused({_ = try r.boundKeys("once",token:t,frequency:60)},status:500,"postflight outcome unknown")
-  check(r.sends == 1 && r.inputBinding == nil,"postflight never replays or retains binding")
+  let response = try r.boundKeys("once",token:t,frequency:60)
+  check((response.value as? [String:Bool])?["verified"] == true,"focus may advance after the original field accepted input")
+  refused({_ = try r.boundKeys("twice",token:t,frequency:60)},status:400,"advanced focus blocks further typing")
+  check(r.sends == 1,"focus advance never retypes or sends to the next field")
 }
 do {
   let r = RunnerTests();let t = try token(r)
   _ = try r.clearBoundInput(t)
   check(r.sends == 1,"clear dispatches once and verifies full empty value")
+}
+do {
+  let r = RunnerTests();let t = try token(r)
+  let response = try r.boundKeys("ab.c12x",token:t,frequency:60)
+  check(r.keyboardWaits == 1 && r.sends == 1,"bound text waits for the keyboard once, then types once")
+  check(response.headers["X-IPU-Keyboard"] == "absent","bound text reports the keyboard verdict")
+  check(r.fullValue["value"] as? String == "oldab.c12x","synthetic field received every key")
+}
+do {
+  let r = RunnerTests();let t = try token(r)
+  r.fullValue = ["value":"999999", "complete":true]
+  r.afterSend = {r.fullValue = ["value":"123456", "complete":true]}
+  let response = try r.boundKeys("123456",token:t,frequency:60)
+  check((response.value as? [String:Bool])?["verified"] == true,"same-length replacement is verified")
+  check(r.sends == 1,"replacement was typed exactly once")
+}
+do {
+  let r = RunnerTests();let t = try token(r)
+  r.readbackValues = [["value":"old", "complete":true],["value":"old", "complete":true]]
+  let response = try r.boundKeys("123456",token:t,frequency:60)
+  check((response.value as? [String:Bool])?["verified"] == true,"delayed AX updates are reread")
+  check(r.sends == 1 && r.valueReadIDs.count == 4,"one write and bounded reads only")
+  check(r.valueReadIDs.allSatisfy {$0 == t},"every read stays on the bound field")
+}
+do {
+  let r = RunnerTests();let t = try token(r);r.afterSend = {r.foregroundPID = 99}
+  refused({_ = try r.boundKeys("123456",token:t,frequency:60)},status:500,"another app invalidates readback")
+  check(r.sends == 1 && r.inputBinding == nil,"app change never retypes or keeps the binding")
+}
+do {
+  let r = RunnerTests();let t = try token(r);r.keyboard = .wait
+  refused({_ = try r.boundKeys("ab.c12x",token:t,frequency:60)},status:400,"unsettled keyboard refuses before any key")
+  check(r.sends == 0,"keyboard_not_ready sends nothing")
+}
+do {
+  let r = RunnerTests();let t = try token(r);r.droppedKeys = 5
+  refused({_ = try r.boundKeys("ab.c12x",token:t,frequency:60)},status:500,"short plain-field text is an unknown outcome")
+  check(r.sends == 1,"text_short never retypes")
+}
+do {
+  let r = RunnerTests();let t = try token(r);r.droppedKeys = 5;r.fullValue = ["value":"old", "complete":false]
+  refused({_ = try r.boundKeys("ab.c12x",token:t,frequency:60)},status:500,"incomplete readback cannot verify input")
+  check(r.sends == 1,"an incomplete value read never resends the text")
 }
 for full in [[String:Any](),["value":"", "complete":false],["complete":true]] {
   let r = RunnerTests();let t = try token(r);r.fullValue = full

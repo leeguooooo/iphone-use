@@ -468,6 +468,9 @@ Full reference: **[`docs/agent-api.html`](agent-api.html)**. The bundled skill
 - **`set_value` is read back.** A field that kept its old contents (web views often
   ignore direct writes) answers `409 value_not_applied`, `outcome:"no_effect"`; tap the
   field and send `text` instead. Formatting the field adds itself still counts as applied.
+  A password field cannot be read, only seen to be empty: when it stays empty
+  `set_value` taps it and types the value in itself, and answers `409 value_not_applied`
+  only when it is still empty after that.
 - **Screens hidden from capture** (PayPay, banks, wallets) come back from
   `/agent/screenshot` as a wireframe with `X-Capture-Redacted: 1`. Drive them by
   elements; never run vision on a blank capture.
@@ -646,6 +649,22 @@ The duration defaults to 1000 ms (1–10000 ms). Every point is checked before a
 sent, and a failure never degrades to one finger; a plain `longpress` with `fingers:3` is
 refused. The protocol and batching are covered by automated tests; whether a given app
 recognises the gesture still needs a check on hardware.
+
+### Pinch to zoom
+
+Photo croppers and maps that only zoom with two fingers take `kind:"pinch"`
+(HTTP `type:"pinch"`):
+
+```json
+{"kind":"pinch","x":0.5,"y":0.5,"scale":0.7}
+```
+
+`scale` below 1 pinches in (zoom out), above 1 spreads out (zoom in); 0.2–5, not
+within 0.05 of 1. `x`/`y` is the centre (default the screen centre), `angle` the
+finger line in degrees (0 = horizontal), `spread` the wider finger gap as a fraction
+of the shorter screen side (default 0.6), `duration_ms` 100–2000 (default 500). The
+fingers keep out of the screen-edge bands; a pinch that cannot fit is refused before
+anything is sent. Repeat the step for a stronger zoom.
 
 When Jev gets HTTP 504 `runner_source_timeout`, it waits the response's `retry_after_secs`
 (1–60 s) and retries the read once, so the server can answer with a bounded tree; it never

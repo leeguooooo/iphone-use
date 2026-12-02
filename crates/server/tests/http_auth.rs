@@ -3010,11 +3010,9 @@ fn agent_bearer_failures_trigger_lockout() {
 }
 
 #[test]
-fn login_failures_lock_out_agent_endpoints_via_shared_counter() {
+fn valid_agent_bearer_survives_login_lockout() {
     block(async {
-        // The limiter is one shared counter across the cookie login AND the agent
-        // bearer paths — 5 wrong /login attempts must 429 a subsequent agent call
-        // even though the agent itself never failed.
+        // Login guesses share the limiter, but a valid bearer must still work.
         let state = build_state(Some("hunter2"));
         let app = http::router(state);
 
@@ -3034,7 +3032,7 @@ fn login_failures_lock_out_agent_endpoints_via_shared_counter() {
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         }
 
-        // Agent request with the CORRECT bearer is still rejected while locked.
+        // A valid bearer resets the lockout even when login guesses filled it.
         let resp = app
             .oneshot(
                 Request::builder()
@@ -3047,8 +3045,8 @@ fn login_failures_lock_out_agent_endpoints_via_shared_counter() {
             .unwrap();
         assert_eq!(
             resp.status(),
-            StatusCode::TOO_MANY_REQUESTS,
-            "shared lockout must cover the agent path too"
+            StatusCode::OK,
+            "valid credentials must survive another client's failed guesses"
         );
     });
 }
@@ -3174,6 +3172,41 @@ fn wrong_agent_token_counts_toward_rate_limit_lockout() {
     });
 }
 
+#[test]
+fn valid_dedicated_bearer_clears_lockout_and_preserves_owner() {
+    block(async {
+        let state = build_state_with_agent_token(Some("human-pass"), Some("agent-secret"));
+        let app = http::router(state.clone());
+        for _ in 0..5 {
+            let resp = app.clone().oneshot(Request::builder()
+                .uri("/agent/status")
+                .header(header::AUTHORIZATION, "Bearer wrong")
+                .body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert!(state.auth_limiter.lock().unwrap().is_locked());
+        // An authenticated mutation must retain its named owner during lockout.
+        let resp = app.clone().oneshot(Request::builder()
+            .method("POST").uri("/agent/hold")
+            .header(header::AUTHORIZATION, "Bearer agent-secret")
+            .header("x-phone-control", "1")
+            .header("x-phone-owner", "legitimate-client")
+            .body(Body::from(r#"{"secs":30}"#)).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = app.clone().oneshot(Request::builder().uri("/agent/status")
+            .header(header::AUTHORIZATION, "Bearer agent-secret")
+            .body(Body::empty()).unwrap()).await.unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["owner"], "legitimate-client", "{json}");
+        assert!(!state.auth_limiter.lock().unwrap().is_locked());
+        let resp = app.oneshot(Request::builder().uri("/agent/status")
+            .header(header::AUTHORIZATION, "Bearer wrong")
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "the failure streak resets");
+    });
+}
+
 // ── Shortcuts RPC inbox (/agent/inbox) ───────────────────────────────────────
 
 #[test]
@@ -3234,13 +3267,13 @@ fn a_minted_session_survives_a_bearer_lockout() {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         }
-        // Locked: even the right bearer waits (credential guessing is slowed).
+        // Wrong bearer guesses remain locked while existing cookie sessions work.
         let resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/agent/status")
-                    .header(header::AUTHORIZATION, "Bearer hunter2")
+                    .header(header::AUTHORIZATION, "Bearer nope")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4459,9 +4492,18 @@ fn control_against_clear(
     block(async move {
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = seen.clone();
+        // "before|after": the field reads `before` until keys were typed.
+        let (value_before_keys, value_after_keys) =
+            value_now.split_once('|').unwrap_or((value_now, value_now));
         let (base, _server) = mock_runner_at_most(64, move |request, _| {
             let line = request.lines().next().unwrap_or("").to_string();
             log.lock().unwrap().push(line.clone());
+            let keys_typed = log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("POST") && line.contains("/wda/keys "));
+            let value_now = if keys_typed { value_after_keys } else { value_before_keys };
             let ok = |body: String| Some((std::time::Duration::ZERO, body));
             if request.starts_with("POST /session ") {
                 ok(r#"{"value":{"sessionId":"SESSION"}}"#.to_string())
@@ -4624,6 +4666,76 @@ fn set_value_that_reads_back_formatted_is_applied() {
         serde_json::json!({"type":"set_value","element":1,"value":"09012345678","ttl_ms":2000}),
     );
     assert_eq!(status, StatusCode::OK, "{json}; requests={lines:?}");
+}
+
+const ONE_WEB_PASSWORD_FIELD: &str = r#"{"value":{"type":"XCUIElementTypeApplication","label":"Shop","rect":{"x":0,"y":0,"width":390,"height":844},"children":[{"type":"XCUIElementTypeWebView","label":"WebView","rect":{"x":0,"y":0,"width":390,"height":844},"children":[{"type":"XCUIElementTypeSecureTextField","label":"Password","placeholderValue":"Password","value":"Password","rect":{"x":8,"y":215,"width":240,"height":34}}]}]}}"#;
+
+#[test]
+fn set_value_on_a_password_field_that_stays_empty_is_not_applied() {
+    // Issue #449: a web view's password field acknowledged the write and
+    // still showed its placeholder; ok:true came back. Now the keyboard
+    // fallback runs, and a field that is still empty answers 409.
+    for empty in ["Password", ""] {
+        let (status, json, lines) = control_against(
+            ONE_WEB_PASSWORD_FIELD,
+            empty,
+            true,
+            serde_json::json!({"type":"set_value","element":2,"value":"s3cr.t","ttl_ms":2000}),
+        );
+        assert_eq!(status, StatusCode::CONFLICT, "{json}; requests={lines:?}");
+        assert_eq!(json["error"], "value_not_applied");
+        assert_eq!(json["outcome"], "no_effect");
+        assert!(
+            json["hint"].as_str().is_some_and(|hint| hint.contains("still empty")),
+            "{json}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("POST") && line.contains("/wda/keys ")),
+            "the keyboard fallback ran: {lines:?}"
+        );
+        assert!(!json.to_string().contains("s3cr.t"), "{json}");
+    }
+}
+
+#[test]
+fn set_value_on_a_password_field_falls_back_to_typing_after_a_tap() {
+    // The direct write leaves the web field empty; typing into it after a
+    // tap fills it, and that is a success.
+    let (status, json, lines) = control_against(
+        ONE_WEB_PASSWORD_FIELD,
+        "Password|••••••••",
+        true,
+        serde_json::json!({"type":"set_value","element":2,"value":"s3cr.t","ttl_ms":2000}),
+    );
+    assert_eq!(status, StatusCode::OK, "{json}; requests={lines:?}");
+    let keys = lines.iter().position(|line| line.starts_with("POST") && line.contains("/wda/keys "));
+    let tap = lines.iter().position(|line| line.starts_with("POST") && line.contains("/actions "));
+    assert!(tap.is_some() && keys.is_some() && tap < keys, "tap, then type: {lines:?}");
+    assert!(
+        !lines[keys.unwrap()..].iter().any(|line| line.contains("/clear ")),
+        "a filled field is not cleared again: {lines:?}"
+    );
+}
+
+#[test]
+fn set_value_on_a_password_field_that_shows_dots_is_applied() {
+    // A web view shows a fixed eight dots for any length (simulator, iOS
+    // 27.2), so the dots prove the field is filled, not its length.
+    let (status, json, lines) = control_against(
+        ONE_WEB_PASSWORD_FIELD,
+        "••••••••",
+        true,
+        serde_json::json!({"type":"set_value","element":2,"value":"s3cr.t","ttl_ms":2000}),
+    );
+    assert_eq!(status, StatusCode::OK, "{json}; requests={lines:?}");
+    assert!(
+        lines.iter().any(|line| line.starts_with("GET") && line.contains("/attribute/value")),
+        "the field was read back: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("/wda/keys ")),
+        "no fallback once the field is filled: {lines:?}"
+    );
 }
 
 #[test]
@@ -5123,5 +5235,98 @@ fn pairing_pages_speak_the_scanning_phones_language() {
         assert!(stray_chinese(&html).is_empty(), "{:?}", stray_chinese(&html));
         let (_, html) = page(&app, get_with(&uri, &[(header::ACCEPT_LANGUAGE, "zh-Hans-CN"), host])).await;
         assert!(html.contains("<h1>连接这台 Mac 上的 iPhone</h1>") && html.contains(">English</a>"));
+    });
+}
+
+#[test]
+fn a_released_phone_distinguishes_expired_and_active_private_holds() {
+    block(async {
+        for private in [false, true] {
+            let state = build_state(None);
+            state.released.store(true, Ordering::Release);
+            let now = std::time::Instant::now();
+            *state.private_until.lock().unwrap() = Some(if private {
+                now + std::time::Duration::from_secs(30)
+            } else {
+                now - std::time::Duration::from_secs(1)
+            });
+            assert_eq!(state.screen_private_secs() > 0, private);
+            let resp = http::router(state).oneshot(Request::builder()
+                .method("POST").uri("/agent/actions")
+                .header("x-phone-control", "1")
+                .header("x-phone-owner", "client")
+                .body(Body::from(r#"{"observe":true,"steps":[{"kind":"pause","ms":1}]}"#))
+                .unwrap()).await.unwrap();
+            assert_eq!(resp.status(), if private { StatusCode::LOCKED } else { StatusCode::SERVICE_UNAVAILABLE });
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["error"], if private { "screen_private" } else { "runner_is_externally_managed" }, "{value}");
+            assert_eq!(value["outcome"], "not_sent", "{value}");
+        }
+    });
+}
+
+#[test]
+fn invalid_launch_bundles_are_refused_before_any_batch_action_or_runner_call() {
+    block(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let state = fixture_with_installed_apps(build_state_with_runner(
+            &format!("http://{}", listener.local_addr().unwrap())), &["com.example.notes", "com.example.other"]);
+        let app = http::router(state);
+        for (uri, body) in [
+            ("/agent/input", r#"{"type":"launch_app","bundle":"com.exmaple.notes","fresh":true}"#),
+            ("/agent/actions", r#"{"steps":[{"kind":"action","action":{"type":"home"}},{"kind":"action","action":{"type":"launch_app","bundle":"com.exmaple.notes","fresh":true}}]}"#),
+        ] {
+            let response = app.clone().oneshot(Request::builder().method("POST").uri(uri)
+                .header("x-phone-control", "1").body(Body::from(body)).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["error"], "app_not_installed", "{value}");
+            assert_eq!(value["retry_safe"], true);
+            assert_eq!(value["outcome"], "not_sent");
+            assert_eq!(value["candidates"][0]["bundle_id"], "com.example.notes", "{value}");
+            assert_eq!(value["candidates"][0]["installed_verified"], true);
+        }
+        assert_no_runner_connection(&listener);
+    });
+}
+
+#[test]
+fn an_unselected_external_runner_does_not_validate_against_a_different_local_phone() {
+    block(async {
+        let state = build_state(None);
+        let response = http::router(state).oneshot(Request::builder().method("POST").uri("/agent/input")
+            .header("x-phone-control", "1")
+            .body(Body::from(r#"{"type":"launch_app","bundle":"com.example.notes"}"#)).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"], "app_inventory_unavailable", "{value}");
+        assert_eq!(value["retry_safe"], true);
+        assert_eq!(value["outcome"], "not_sent");
+    });
+}
+
+#[test]
+fn a_read_only_batch_on_a_released_managed_phone_never_bootstraps_automation() {
+    block(async {
+        let mut state = Arc::try_unwrap(build_state(None)).ok().unwrap();
+        state.managed_runner = true;
+        state.released.store(true, Ordering::Release);
+        state.runner_bootstrap = |_, _, _| panic!("read-only wait must not restart the runner");
+        let state = Arc::new(state);
+        let response = http::router(state.clone()).oneshot(Request::builder().method("POST").uri("/agent/actions")
+            .header("x-phone-control", "1")
+            .body(Body::from(r#"{"steps":[{"kind":"wait_for","timeout_ms":0,"expect":{"application":"Settings"}}]}"#)).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"], "device_transition_in_progress", "{value}");
+        assert_eq!(value["outcome"], "not_sent");
+        assert_eq!(value["retry_safe"], true);
+        assert!(!state.runner_lifecycle.is_reconnecting());
+        assert!(state.released.load(Ordering::Acquire));
     });
 }

@@ -424,6 +424,10 @@ impl DaemonClient {
         // the lease, reads and polls for attribution (task metrics, the
         // owner's last screen).
         let req = req.header("x-phone-owner", &self.owner);
+        let req = match iu_core::owner_process::current_header(&self.owner) {
+            Some(identity) => req.header(iu_core::owner_process::HEADER, identity),
+            None => req,
+        };
         let req = match self.call_kind {
             Some(kind) => req.header("x-agent-call", kind),
             None => req,
@@ -591,8 +595,14 @@ impl DaemonClient {
         country: Option<&str>,
         limit: Option<usize>,
     ) -> anyhow::Result<DaemonResponse> {
-        let mut params: Vec<(&str, String)> = vec![("query", query.to_string())];
-        if let Some(source) = source {
+        let list_installed = query.trim().is_empty();
+        if list_installed {
+            anyhow::ensure!(matches!(source, None | Some("auto" | "installed")) && country.is_none() && limit.is_none(),
+                "without query, phone_apps lists the installed inventory; omit country/limit and use source=installed or omit source");
+        }
+        let mut params: Vec<(&str, String)> = if list_installed { Vec::new() }
+            else { vec![("query", query.to_string())] };
+        if let Some(source) = source.filter(|_| !list_installed) {
             params.push(("source", source.to_string()));
         }
         if let Some(country) = country {
@@ -931,11 +941,35 @@ impl DaemonClient {
         &self, query: Option<&str>, limit: Option<usize>, ocr: Option<&str>,
         selector: Option<&iu_core::element_selector::ElementSelector>,
     ) -> anyhow::Result<String> {
+        self.elements_with_options(query,limit,ocr,selector,&iu_core::element_read::Options::default()).await
+    }
+
+    pub async fn elements_with_options(
+        &self, query:Option<&str>, limit:Option<usize>, ocr:Option<&str>,
+        selector:Option<&iu_core::element_selector::ElementSelector>, options:&iu_core::element_read::Options,
+    )->anyhow::Result<String> {
+        options.validate().map_err(anyhow::Error::msg)?;
         let mut path = elements_path(query, limit, ocr);
         if let Some(selector) = selector {
             let mut url = reqwest::Url::parse(&format!("http://daemon{path}"))?;
             url.query_pairs_mut().append_pair("selector", &serde_json::to_string(selector)?);
             path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        }
+        if options.scope.is_some()||options.since.is_some()||options.read_mode.is_some()||options.max_depth.is_some()||options.max_nodes.is_some() {
+            let mut url=reqwest::Url::parse(&format!("http://daemon{path}"))?;
+            for (key,value) in [("scope",options.scope.as_deref()),("since",options.since.as_deref()),("read_mode",options.read_mode.as_deref())] {
+                if let Some(value)=value {url.query_pairs_mut().append_pair(key,value);}
+            }
+            for (key,value) in [("max_depth",options.max_depth),("max_nodes",options.max_nodes)] {
+                if let Some(value)=value {url.query_pairs_mut().append_pair(key,&value.to_string());}
+            }
+            path=format!("{}?{}",url.path(),url.query().unwrap_or_default());
+        }
+        if options.read_mode.as_deref()==Some("bounded") {
+            let mut url=reqwest::Url::parse(&format!("http://daemon{path}"))?;
+            let pairs:Vec<_>=url.query_pairs().filter(|(key,_)|key!="image").map(|(key,value)|(key.into_owned(),value.into_owned())).collect();
+            url.set_query(None);url.query_pairs_mut().extend_pairs(pairs);
+            path=format!("{}?{}",url.path(),url.query().unwrap_or_default());
         }
         self.elements_at(&path, selector).await
     }
@@ -1214,7 +1248,13 @@ impl DaemonResponse {
             Some(false) => "retry_safe=false".to_string(),
             None => "retry_safe=unknown (do not resend automatically)".to_string(),
         });
-        format!("{}: {}", parts.join(" "), self.preview())
+        let mut summary = format!("{}: {}", parts.join(" "), self.preview());
+        if self.error_code() == Some("target_state_unproven") {
+            if let Some(diagnostics) = self.json.as_ref().and_then(crate::compact::target_state_diagnostics) {
+                summary.push('\n'); summary.push_str(&diagnostics);
+            }
+        }
+        summary
     }
 }
 
@@ -1226,6 +1266,8 @@ impl DaemonResponse {
 /// element tree keeps its structure.
 pub async fn read_response(resp: reqwest::Response) -> anyhow::Result<DaemonResponse> {
     let status = resp.status();
+    let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
     let mut resp = resp;
     let mut buffer: Vec<u8> = Vec::new();
     let mut too_large = false;
@@ -1242,6 +1284,12 @@ pub async fn read_response(resp: reqwest::Response) -> anyhow::Result<DaemonResp
     // must never be able to answer `ok:true` or `retry_safe:true`.
     let json = if too_large {
         None
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS && buffer == b"too many attempts" {
+        // Historical daemon auth gates send this exact plain-text response
+        // before entering a runner route. Do not infer this from status alone:
+        // an arbitrary proxy/runner 429 may follow a dispatched mutation.
+        Some(serde_json::json!({"ok":false,"error":"auth_rate_limited",
+            "outcome":"not_sent","retry_safe":true,"retry_after_secs":retry_after.unwrap_or(30)}))
     } else {
         serde_json::from_slice(&buffer).ok()
     };
@@ -1464,6 +1512,26 @@ pub(crate) mod tests {
             }
         }
         String::from_utf8_lossy(&request).to_string()
+    }
+
+    #[test]
+    #[cfg(any(target_os="macos",target_os="linux"))]
+    fn process_headers_bind_only_this_mcp_pid_and_preserve_session_suffixes() {
+        let pid=std::process::id();
+        let own=DaemonClient::new("http://127.0.0.1:1",None).with_owner(format!("mcp-{pid}"));
+        for client in [own.clone(),own.for_session(7)] {
+            let request=client.auth(reqwest::Client::new().get("http://127.0.0.1:1/agent/status")).build().unwrap();
+            let proof=request.headers().get(iu_core::owner_process::HEADER).unwrap().to_str().unwrap();
+            let identity=iu_core::owner_process::Identity::parse(client.owner(),proof).unwrap();
+            assert_eq!(identity.pid,pid);
+            assert_eq!(Some(identity.domain.as_str()),iu_core::owner_process::domain());
+            assert!(identity.started>0);
+        }
+        for owner in ["custom-owner".to_string(),format!("mcp-{}",if pid>1 {pid-1} else {pid+1})] {
+            let client=own.clone().with_owner(owner);
+            let request=client.auth(reqwest::Client::new().get("http://127.0.0.1:1/agent/status")).build().unwrap();
+            assert!(request.headers().get(iu_core::owner_process::HEADER).is_none());
+        }
     }
 
     fn mock_daemon(status: &str, body: &str) -> (String, JoinHandle<()>) {

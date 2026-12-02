@@ -220,6 +220,35 @@ pub fn starting_app(goal: &str) -> Option<String> {
         .map(|(app, _)| app.bundle_id.clone())
 }
 
+/// Nearby installed bundle identifiers for a typo refusal. Suggestions never
+/// authorize a launch: the caller must explicitly choose the corrected bundle.
+pub fn bundle_suggestions(bundle: &str, installed: &[Candidate]) -> Vec<Ranked> {
+    let wanted = bundle.to_ascii_lowercase();
+    let mut matches: Vec<_> = installed.iter().filter_map(|app| {
+        let candidate = app.bundle_id.to_ascii_lowercase();
+        if wanted.len().abs_diff(candidate.len()) > 3 { return None; }
+        // At most three edits, with a narrow band and early exit. Bundle IDs
+        // are ASCII; the work is bounded even for a large installed inventory.
+        let mut previous: Vec<usize> = (0..=candidate.len()).collect();
+        for (i, a) in wanted.bytes().enumerate() {
+            let mut current = vec![4; candidate.len() + 1];
+            current[0] = i + 1;
+            for j in i.saturating_sub(3)..candidate.len().min(i + 4) {
+                current[j + 1] = (previous[j] + usize::from(a != candidate.as_bytes()[j]))
+                    .min(previous[j + 1] + 1).min(current[j] + 1);
+            }
+            if current.iter().copied().min().unwrap_or(4) > 3 { return None; }
+            previous = current;
+        }
+        let distance = previous[candidate.len()];
+        (distance <= 3).then_some((distance, app))
+    }).collect();
+    matches.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.bundle_id.cmp(&y.bundle_id)));
+    matches.into_iter().take(5).map(|(_, app)| Ranked {
+        candidate: app.clone(), exact: false, installed_verified: true,
+    }).collect()
+}
+
 /// The bundled catalog plus Apple's built-in apps. Parsed once.
 pub fn catalog() -> &'static [Candidate] {
     static CATALOG: OnceLock<Vec<Candidate>> = OnceLock::new();

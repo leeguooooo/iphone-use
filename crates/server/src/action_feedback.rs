@@ -88,7 +88,7 @@ fn element_value_marker(body: &Value) -> Option<(&'static str, &'static str, &'s
         return None;
     }
     match (marker["status"].as_str(), marker["reason"].as_str()) {
-        (Some("verified"), Some("element_value")) => {
+        (Some("verified"), Some("element_value" | "typed_value")) => {
             Some(("verified", "element_value", "verification"))
         }
         (Some("unverified"), Some("secure_field")) => {

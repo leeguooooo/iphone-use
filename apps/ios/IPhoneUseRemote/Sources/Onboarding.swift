@@ -21,7 +21,7 @@ struct WelcomeView: View {
                         Text("Phone Use Remote")
                             .font(.largeTitle.weight(.bold))
                             .multilineTextAlignment(.center)
-                        Text(LocalizedStringKey(standalone ? "连接你要操作的 iPhone，在这里看屏、点按、滑动和打字。" : "在这里看到并操作连在你 Mac 上的 iPhone：点按、滑动、打字，就像拿在手里。"))
+                        Text(LocalizedStringKey(standalone ? "连接你要操作的 iPhone，在这里看屏、点按、滑动和打字。" : "连接已设置好的 iphone-use 服务，在这里操作它控制的 iPhone。两台手机仅安装 App Store 版，不能直接互相控制。"))
                             .font(.body)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)

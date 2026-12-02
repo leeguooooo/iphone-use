@@ -176,10 +176,14 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--type-text', action='store_true')
     parser.add_argument('--mcp-input', action='store_true')
+    parser.add_argument('--multiline', action='store_true')
+    parser.add_argument('--edit-menu', action='store_true')
     parser.add_argument('--selected-replacement', action='store_true')
     args = parser.parse_args()
     assert not args.mcp_input or args.type_text
+    assert not args.multiline or (args.type_text and args.mcp_input)
     assert not args.selected_replacement or not args.type_text
+    assert not args.edit_menu or not (args.type_text or args.selected_replacement)
     uuid.UUID(args.udid)
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     base = urllib.parse.urlparse(args.base)
@@ -311,9 +315,9 @@ def main():
             time.sleep(0.1)
         state(after_tick=ready['tick'])
         active = native('/wda/activeAppInfo')
+        save('active-before.json', active)
         assert active['body']['value']['bundleId'] == BUNDLE and active['body']['value']['pid'] == expected_pid
         assert set(ready['controls']) == {'state.enabled','state.disabled','state.selected','state.unselected','state.field','state.other'}
-        save('active-before.json', active)
         handles = {}
         for identifier in ready['controls']:
             query = native('/elements', {'using': 'accessibility id', 'value': identifier})
@@ -337,6 +341,8 @@ def main():
             focus(True)
             untouched = hashlib.sha256(b'untouched').hexdigest()
             last_tick = state()['tick']
+            multiline_active = False
+            singleline_seed = None
 
             def inspect_text(expected):
                 nonlocal last_tick
@@ -347,7 +353,17 @@ def main():
                     save('input-last-state.json', value)
                     assert type(value.get('return_events')) is int and value['return_events'] == 0, 'text was interpreted as Return'
                     assert value['controls']['state.other']['sha256'] == untouched, 'input changed another field'
-                    if text_state_matches(value, expected):
+                    if multiline_active:
+                        field = value.get('multiline', {})
+                        assert value['controls']['state.field']['sha256'] == singleline_seed, 'multiline input changed the single-line field'
+                        matches = (field.get('focused') is True and field.get('hidden') is False
+                            and field.get('characters') == len(expected)
+                            and field.get('utf16_length') == len(expected.encode('utf-16-le'))//2
+                            and field.get('newlines') == expected.count('\n')
+                            and field.get('sha256') == hashlib.sha256(expected.encode()).hexdigest())
+                    else:
+                        matches = text_state_matches(value, expected)
+                    if matches:
                         return value
                     assert time.monotonic() < deadline, 'UIKit value did not match the full expected text'
                     time.sleep(0.05)
@@ -416,6 +432,87 @@ def main():
             save('input-literal-state.json', after)
             result['cases'].append({'name': 'literal-private-unicode', 'passed': True,
                 'characters': len(literal), 'sha256': hashlib.sha256(literal.encode()).hexdigest(), 'return_events': 0, 'continuation_calls': literal_continuations, 'replacement_from_middle': True})
+            if args.multiline:
+                # The valid literal is a nonempty seed: a preflight failure
+                # must not clear it or turn a newline into a form submission.
+                before = inspect_text(literal)
+                for name, text in [('singleline-newline', 'must not submit\nsecond line'),
+                                   ('oversized-before-clear', '界' * 20001)]:
+                    response = call_text({'type':'text','text':text,'clear':True}, name)
+                    assert response.get('ok') is False and response.get('outcome') == 'not_sent' and response.get('retry_safe') is True, 'input was not cleanly refused before dispatch'
+                    after = inspect_text(literal)
+                    result['cases'].append({'name':name,'passed':True,'error':response.get('error'),
+                        'seed_preserved':True,'return_events':after['return_events']})
+                sequence_id = 1
+                command = {'run_id':nonce,'pid':expected_pid,'sequence':sequence_id,'focused':True}
+                temporary = data_dir / 'multiline-command.tmp';temporary.write_text(json.dumps(command))
+                temporary.replace(data_dir / 'multiline-command.json')
+                until = time.monotonic()+5
+                while True:
+                    sample = state(after_tick=last_tick)
+                    receipt = sample.get('multiline_focus_command', {})
+                    if receipt.get('sequence') == sequence_id:
+                        assert receipt.get('acknowledged') is True and receipt.get('after') is True and sample.get('multiline',{}).get('focused') is True, 'fixture refused multiline focus; no replay'
+                        break
+                    assert time.monotonic()<until, 'one multiline focus command not confirmed; no replay'
+                    time.sleep(.05)
+                singleline_seed = hashlib.sha256(literal.encode()).hexdigest()
+                multiline_active = True
+                payload = ('段落👋🏻\n' + '中文abc'*10 + '\n')*6
+                inspect_text('')
+                after, multi_continuations, _ = complete_text(payload,
+                    {'type':'text','text':payload,'budget_ms':6000}, 'multiline')
+                result['cases'].append({'name':'multiline-textview','passed':True,'characters':len(payload),
+                    'utf16_length':len(payload.encode('utf-16-le'))//2,'newlines':payload.count('\n'),
+                    'sha256':hashlib.sha256(payload.encode()).hexdigest(),'continuation_calls':multi_continuations,
+                    'singleline_unchanged':True,'other_field_unchanged':True})
+        if args.edit_menu:
+            clean = {key:value for key,value in os.environ.items() if not key.startswith(('IPHONE_USE_','PHONE_REMOTE_','IPU_','TEST_RUNNER_')) and key not in ('GH_TOKEN','GITHUB_TOKEN')}
+            clean.update(IPHONE_USE_URL=args.base,IPHONE_USE_OWNER=args.owner,IPHONE_USE_MCP_PREWARM='0',IPHONE_USE_FLOWS_NO_AUTO_UPDATE='1',IPHONE_USE_MCP_STRUCTURED='full')
+            mcp_peer = Peer([str(args.mcp)],clean,args.out/'edit-menu-mcp.log')
+            def tool(name,arguments):
+                try: reply=mcp_peer.request('tools/call',{'name':name,'arguments':arguments},timeout=60)
+                except TimeoutError: reply=mcp_peer.wait(60)
+                result_tool,_,body=mcp_payload(reply)
+                assert 'error' not in reply and result_tool.get('isError') is not True and body.get('ok') is True, 'MCP operation failed; no replay'
+                return body
+            tool('phone_hold',{'secs':120})
+            result['scope']='owned Simulator real UIKit edit-menu dispatch; selectors intercepted by fixture, no system clipboard semantics or physical acceptance'
+            expected_actions={}
+            for number,(action,aliases) in enumerate([('cut',{'Cut','剪切','カット'}),('copy',{'Copy','拷贝','复制','コピー'}),('paste',{'Paste','粘贴','ペースト'})],1):
+                command={'run_id':nonce,'pid':expected_pid,'sequence':number}
+                temporary=data_dir/'menu-command.tmp';temporary.write_text(json.dumps(command));temporary.replace(data_dir/'menu-command.json')
+                until=time.monotonic()+5
+                while True:
+                    before=state();receipt=before.get('menu_command',{})
+                    if receipt.get('sequence')==number:
+                        assert receipt.get('acknowledged') is True and receipt.get('focused') is True,'fixture menu preparation refused; no replay'
+                        break
+                    assert time.monotonic()<until,'one menu preparation not acknowledged; no replay'
+                    time.sleep(.05)
+                allowed_touches={before['touches'],before['touches']+1}
+                until=time.monotonic()+5
+                while True:
+                    menu=daemon.call('/agent/elements?ocr=off');save('menu/'+action+'-visible.json',menu)
+                    items=[(row.get('index',index),row) for index,row in enumerate(menu['elements']) if row.get('kind')=='MenuItem' and row.get('label') in aliases]
+                    if len(items)==1:break
+                    assert time.monotonic()<until,'real UIKit MenuItem missing; no alternate input sent'
+                    time.sleep(.1)
+                index,row=items[0]
+                fields=[field for field in menu['elements'] if field.get('identifier')=='state.field']
+                assert len(fields)==1
+                x,y,w,h=row['rect'];fx,fy,fw,fh=fields[0]['rect']
+                assert w>0 and h>0 and fx<x+w/2<fx+fw and fy<y+h/2<fy+fh, 'menu item must overlap the actual edited field to exercise occlusion regression'
+                clicked=tool('phone_tap_element',{'element':index,'snapshot':menu['snapshot'],'observe':False});save('menu/'+action+'-tap.json',clicked)
+                expected_actions[action]=expected_actions.get(action,0)+1
+                until=time.monotonic()+5
+                while True:
+                    after=state();save('menu/'+action+'-state.json',after)
+                    if after.get('menu_actions')==expected_actions:break
+                    assert time.monotonic()<until,'menu selector did not reach fixture exactly once; no replay'
+                    time.sleep(.05)
+                assert after['controls']['state.field']['sha256']==before['controls']['state.field']['sha256'] and after['controls']['state.other']['sha256']==before['controls']['state.other']['sha256'],'intercepted menu dispatch changed text'
+                result['cases'].append({'name':'native-menu-'+action,'passed':True,'label':row['label'],'kind':row['kind'],'selector_calls':dict(expected_actions),'clipboard_intercepted':True,'overlapped_field':True})
         if args.selected_replacement:
             result['scope'] = 'owned Simulator selected snapshot replacement through host HTTP/Native, with independent UIKit values and touch count; not physical/MCP/published proof'
             before = state()
@@ -451,7 +548,7 @@ def main():
                 'characters': len(payload), 'sha256': hashlib.sha256(payload.encode()).hexdigest(),
                 'target': 'state.other', 'untouched': 'state.field', 'touches': 1,
                 'native_binding_exercised': True, 'legacy_element_value_used': False})
-        for name, identifier, field, expected in ([] if args.type_text or args.selected_replacement else CASES):
+        for name, identifier, field, expected in ([] if args.type_text or args.selected_replacement or args.edit_menu else CASES):
             if name in ('focus-on', 'focus-off'):
                 focus(expected)
             before = state()

@@ -3,6 +3,7 @@
 //!   iphone-use-legacy-launch launch --udid U [--host IP] [--pair-record F]
 //!       [--bundle-id B] [--env K=V]... [--probe-port 8100] [--dry-run]
 //!   iphone-use-legacy-launch enable-wifi --udid U
+//!   iphone-use-legacy-launch probe-mounter --udid U [--host IP]
 //!   iphone-use-legacy-launch mount --udid U [--host IP] --image DMG --signature SIG [--remount]
 //!       (exit 3: the image is mounted but developer services are InvalidService)
 //!   iphone-use-legacy-launch install --udid U [--host IP] --app DIR
@@ -33,7 +34,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut it = argv.into_iter();
     let cmd = it
         .next()
-        .ok_or("missing command: launch | enable-wifi | info")?;
+        .ok_or("missing command: launch | enable-wifi | info | probe-mounter | mount | install")?;
     let mut a = Args {
         cmd,
         target: Target::default(),
@@ -91,6 +92,7 @@ async fn main() {
     let r = match a.cmd.as_str() {
         "launch" => legacy_launch::launch(&a.target, &a.opts).await,
         "info" => legacy_launch::info(&a.target).await,
+        "probe-mounter" => legacy_launch::probe_mounter(&a.target).await,
         "enable-wifi" => legacy_launch::enable_wifi(&a.target).await.map(|changed| {
             println!(
                 "EnableWifiConnections {}",

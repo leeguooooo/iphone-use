@@ -198,6 +198,23 @@ has one fixed session id per launch.
 | POST | `/shutdown` | | ends `testServe` |
 | POST | `/daemon/pair-code` | | `{code, port}`: a one-time pairing code from the on-phone daemon, answered off-main; 503 when the daemon is not linked or not serving |
 
+### Foreground process proof
+
+The AX active-app list may include a PiP keep-alive or status-strip process
+instead of the visible app. Selection uses distributed screen hit tests,
+not list order: three agreeing points take the fast path; otherwise a
+candidate must own at least five of nine points. SpringBoard is eligible when
+the hits prove Home. Unknown PIDs, missed probes, errors and ties never become
+evidence for the first candidate. The proven root is cached only within the
+current command and is forgotten on mutation/invalidation.
+
+Source and live element-tree reads require a positive proven PID. An AX root
+or public-XCTest fallback belonging to another PID is refused with
+409 foreground_unproven; no SpringBoard tree is substituted. The daemon
+preserves that named refusal and leaves the healthy Runner alone, without
+source retries, alert probes or session rebuilding. Bring the intended app
+fully forward or close the floating overlay before reading again.
+
 ### `/source` node shape
 
 ```json

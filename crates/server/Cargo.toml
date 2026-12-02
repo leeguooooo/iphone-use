@@ -1,6 +1,6 @@
 [package]
 name = "server"
-version = "0.28.1"
+version = "0.29.4"
 edition = "2021"
 
 # The daemon binary. Lib stays for unit-testable glue (http/signaling/webrtc
@@ -32,7 +32,7 @@ clap = { version = "4", features = ["derive"] }
 
 # async runtime + HTTP server.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal", "process", "fs"] }
-axum = "0.7"
+axum = "0.8"
 
 # HTTP client for runner and the release check. rustls-tls: no native-tls/openssl.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
@@ -56,7 +56,7 @@ futures-util = "0.3"
 tempfile = "3"
 
 # runner (L2 element-tree control): screenshots arrive base64-encoded.
-base64 = "0.22"
+base64 = "0.23"
 sha2 = "0.11"
 hex = "0.4"
 # ES256 tokens for the App Store Connect API (legacy iOS signing) and the
@@ -69,17 +69,20 @@ ring = "0.17"
 zune-jpeg = "0.5"
 
 # Scan-to-connect: the pairing page shows the one-time link as a QR code.
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 
 # Screens an app hides from capture (PayPay): a blank screenshot is detected
 # (png decode) and the accessibility tree is drawn over it (ab_glyph text).
-png = "0.17"
+png = "0.18"
 ab_glyph = "0.2"
 
 # App install reads the bundle id from the app's Info.plist (binary or XML);
 # already in the tree through legacy-launch.
 plist = "1.7"
 unicode-segmentation = "1.13.3"
+
+# Local public/private suffix boundaries for browser credential matching.
+psl = "2.1.267"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 browser-session = { path = "../browser-session", features = ["desktop"] }

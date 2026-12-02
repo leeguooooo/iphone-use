@@ -334,7 +334,7 @@ pub(crate) struct Models {
     pub(crate) http: reqwest::Client,
     pub(crate) typesafe_key: String,
     pub(crate) typesafe_model: String,
-    /// TypeSafe's API base (`https://api.typesafe.ai/v1`).
+    /// TypeSafe-compatible versioned base; `/systemone` is appended.
     pub(crate) typesafe_base: String,
     pub(crate) text_key: Option<String>,
     pub(crate) text_base: String,
@@ -361,7 +361,11 @@ impl Models {
                 .build()?,
             typesafe_key,
             typesafe_model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "jev-latest".into()),
-            typesafe_base: "https://api.typesafe.ai/v1".into(),
+            typesafe_base: std::env::var("TYPESAFE_BASE_URL")
+                .ok()
+                .map(|value| value.trim().trim_end_matches('/').to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "https://api.typesafe.ai/v1".into()),
             text_key: std::env::var("TEXT_MODEL_API_KEY")
                 .ok()
                 .filter(|k| !k.trim().is_empty())
@@ -987,6 +991,31 @@ pub async fn run(daemon: &DaemonClient, opts: Options) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typesafe_base_environment_preserves_prefixes_and_defaults_without_network() {
+        let _lock=crate::TEST_ENV.lock().unwrap();
+        struct Restore(Vec<(&'static str,Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {for (name,value) in &self.0 {match value {Some(value)=>std::env::set_var(name,value),None=>std::env::remove_var(name)}}}
+        }
+        let _restore=Restore(["TYPESAFE_API_KEY","TEXT_MODEL_API_KEY","TYPESAFE_BASE_URL","TYPESAFE_MODEL","TEXT_MODEL_BASE_URL"]
+            .into_iter().map(|name|(name,std::env::var_os(name))).collect());
+        std::env::set_var("TYPESAFE_API_KEY","fixture-typesafe");
+        std::env::set_var("TEXT_MODEL_API_KEY","fixture-text");
+        std::env::set_var("TYPESAFE_MODEL","@makers/jev");
+        std::env::set_var("TEXT_MODEL_BASE_URL","http://127.0.0.1:9/text/v1/");
+        for (supplied,expected) in [(None,"https://api.typesafe.ai/v1"),(Some(""),"https://api.typesafe.ai/v1"),
+            (Some(" \t "),"https://api.typesafe.ai/v1"),(Some("///"),"https://api.typesafe.ai/v1"),
+            (Some("  https://gateway.example/team/v1/// \t"),"https://gateway.example/team/v1"),
+            (Some("http://127.0.0.1:8080"),"http://127.0.0.1:8080")] {
+            if let Some(value)=supplied {std::env::set_var("TYPESAFE_BASE_URL",value);} else {std::env::remove_var("TYPESAFE_BASE_URL");}
+            let models=super::Models::from_env().unwrap();
+            assert_eq!(models.typesafe_base,expected);
+            assert_eq!(models.typesafe_model,"@makers/jev");
+            assert_eq!(models.text_base,"http://127.0.0.1:9/text/v1");
+        }
+    }
+
     #[test]
     fn keyboard_occlusion_recovers_once_without_forcing_unknown_or_hidden_targets() {
         let screen = super::observe_screen(

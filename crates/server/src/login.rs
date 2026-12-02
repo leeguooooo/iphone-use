@@ -216,6 +216,57 @@ fn safe_id(id: &str) -> bool {
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+/// How long a login waits for a person to unlock the vault before it answers
+/// `vault_locked` (`IPHONE_USE_VAULT_UNLOCK_WAIT_SECS`, for tests).
+fn unlock_wait() -> Duration {
+    let secs = std::env::var("IPHONE_USE_VAULT_UNLOCK_WAIT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(15)
+        .min(120);
+    Duration::from_secs(secs)
+}
+
+/// `bwu config show` output with an account in it.
+pub fn vault_configured(config: &[u8]) -> bool {
+    match serde_json::from_slice::<Value>(config) {
+        Ok(config) => config
+            .get("email")
+            .and_then(Value::as_str)
+            .is_some_and(|email| !email.trim().is_empty()),
+        // Unreadable: do not claim it is missing.
+        Err(_) => true,
+    }
+}
+
+/// The one `bwu unlock` prompt in flight: started at most once at a time and
+/// left running past the request that started it.
+static UNLOCK_PROMPT: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+fn start_unlock_prompt(bwu: &Path) {
+    let mut prompt = UNLOCK_PROMPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(child) = prompt.as_mut() {
+        if matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+    }
+    *prompt = std::process::Command::new(bwu)
+        .arg("unlock")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok();
+}
+
+#[doc(hidden)]
+pub fn stop_unlock_prompt_for_tests() {
+    if let Some(mut child) = UNLOCK_PROMPT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 /// The password vault, through bitwarden-use.
 pub struct Vault {
     bwu: PathBuf,
@@ -236,24 +287,57 @@ impl Vault {
             })
     }
 
-    /// Unlock without a prompt when the keychain holds the master password;
-    /// bitwarden-use falls back to its own dialog on the Mac otherwise.
-    async fn ensure_unlocked(&self) -> Result<(), LoginError> {
-        let unlocked = |output: Option<std::process::Output>| {
-            output.is_some_and(|output| output.status.success())
-        };
-        if unlocked(run_tool(&self.bwu, &["unlocked"], Duration::from_secs(10)).await) {
+    /// Whether the vault can be used now, answered within about
+    /// [`unlock_wait`]: never for a vault that was never set up, and for a
+    /// locked one only as long as a person may be typing the master password
+    /// into the prompt on the Mac. `bwu unlock` used to be awaited for up to
+    /// 90 s with the runner held, so `POST /agent/login` sat without an answer
+    /// on a Mac nobody was at (robot, 2026-11-24).
+    pub async fn ensure_unlocked(&self) -> Result<(), LoginError> {
+        if self.unlocked().await {
             return Ok(());
         }
-        let _ = run_tool(&self.bwu, &["unlock"], Duration::from_secs(90)).await;
-        if unlocked(run_tool(&self.bwu, &["unlocked"], Duration::from_secs(10)).await) {
-            return Ok(());
+        if !self.configured().await {
+            return Err(LoginError::new(
+                503,
+                "vault_not_configured",
+                "no password vault is set up on the Mac (bitwarden-use has no account): ask the user to run `bwu login` there, or sign in by hand",
+            ));
+        }
+        // The prompt keeps running after this answer, so a person at the Mac
+        // can still unlock and the next call goes through.
+        start_unlock_prompt(&self.bwu);
+        let deadline = Instant::now() + unlock_wait();
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if self.unlocked().await {
+                return Ok(());
+            }
         }
         Err(LoginError::new(
             503,
             "vault_locked",
-            "the password vault on the Mac is locked: ask the user to unlock it (`bwu unlock`), then try again",
+            "the password vault on the Mac is locked and an unlock prompt is open there: ask the user to enter the master password in it (or run `bwu unlock`), then try again",
         ))
+    }
+
+    async fn unlocked(&self) -> bool {
+        run_tool(&self.bwu, &["unlocked"], Duration::from_secs(5))
+            .await
+            .is_some_and(|output| output.status.success())
+    }
+
+    /// False only when bitwarden-use says it has no account; an answer it
+    /// cannot give (an older bwu without `config show`) counts as set up.
+    async fn configured(&self) -> bool {
+        let Some(output) = run_tool(&self.bwu, &["config", "show"], Duration::from_secs(5)).await
+        else {
+            return true;
+        };
+        if !output.status.success() {
+            return true;
+        }
+        vault_configured(&output.stdout)
     }
 
     pub async fn entries(&self) -> Result<Vec<VaultEntry>, LoginError> {
@@ -412,7 +496,8 @@ fn host_matches(entry_host: &str, app_host: &str) -> bool {
 
 /// Vault entries for the app in front, best evidence first: an `iosapp://`
 /// URI naming the bundle, then a web host the bundle implies, then the app's
-/// display name in the entry name. Only the strongest non-empty tier counts.
+/// display name in the entry name. Keep every matching entry: ranking is
+/// presentation order, never permission to choose an account for the user.
 pub fn candidates<'a>(
     entries: &'a [VaultEntry],
     bundle: Option<&str>,
@@ -444,10 +529,7 @@ pub fn candidates<'a>(
             }
         }
     }
-    tiers
-        .into_iter()
-        .find(|tier| !tier.is_empty())
-        .unwrap_or_default()
+    tiers.into_iter().flatten().collect()
 }
 
 /// The entry an explicit `item` (id or name) and optional `user` name.
@@ -495,7 +577,7 @@ pub fn mask_account(user: &str) -> String {
 // Reading the login form
 // ---------------------------------------------------------------------------
 
-const ACCOUNT_HINTS: &[&str] = &[
+pub(crate) const ACCOUNT_HINTS: &[&str] = &[
     "user",
     "email",
     "e-mail",
@@ -516,17 +598,6 @@ const ACCOUNT_HINTS: &[&str] = &[
     "アカウント",
     "電話",
     "携帯",
-];
-const CODE_HINTS: &[&str] = &[
-    "code",
-    "otp",
-    "verification",
-    "one-time",
-    "验证码",
-    "校验码",
-    "动态码",
-    "認証",
-    "コード",
 ];
 /// Buttons that sign in or move a two-step form on. Exact matches win.
 const LOGIN_VERBS: &[&str] = &[
@@ -628,8 +699,19 @@ pub struct Form {
     pub account: Option<usize>,
     pub password: Option<usize>,
     pub code: Option<usize>,
-    /// More than one password field means sign-up or a password change.
+    /// Multiple password fields make automatic credential placement ambiguous.
+    /// Counted over the whole page, off-screen fields included.
     pub secure_fields: usize,
+    /// A password field labelled as a new or repeated password: a reset page
+    /// or a password change even when it is the only one in the tree.
+    pub sets_password: bool,
+}
+
+impl Form {
+    /// Ambiguous password fields or a new-password page: never autofilled.
+    pub fn not_a_login(&self) -> bool {
+        self.secure_fields >= 2 || self.sets_password
+    }
 }
 
 const TOKEN_HINTS: &[&str] = &[
@@ -649,20 +731,49 @@ fn token_field(row: &ElementRow) -> bool {
     TOKEN_HINTS.iter().any(|hint| text.contains(hint))
 }
 
+/// Labels of a password field that sets a new password: filling the vault's
+/// password there would change the account's password (issue #448). A
+/// confirm or re-enter field alone is left to the field count — on its own it
+/// is usually a re-auth prompt, like a lone current-password field.
+const NEW_PASSWORD_HINTS: &[&str] = &[
+    "new password",
+    "新密码",
+    "新密碼",
+    "新しいパスワード",
+    "新規パスワード",
+];
+
+fn sets_a_password(row: &ElementRow) -> bool {
+    let text = describe(row);
+    NEW_PASSWORD_HINTS.iter().any(|hint| text.contains(hint))
+}
+
 pub fn read_form(rows: &[ElementRow]) -> Form {
-    let secure: Vec<usize> = (0..rows.len())
+    // Every password field on the page counts, on screen or not: a web form
+    // scrolled so that only its new-password field shows still has its
+    // current-password field in the tree (`visible:false`), and counting only
+    // the visible one filled the new password (issue #448, a WKWebView
+    // profile page). A field with no frame at all is a hidden input and does
+    // not count.
+    let all_secure: Vec<usize> = (0..rows.len())
         .filter(|&i| {
-            rows[i].kind == "SecureTextField" && usable(&rows[i]) && !token_field(&rows[i])
+            rows[i].kind == "SecureTextField"
+                && rows[i].rect[2] > 0.0
+                && rows[i].rect[3] > 0.0
+                && !token_field(&rows[i])
         })
+        .collect();
+    let secure: Vec<usize> = all_secure
+        .iter()
+        .copied()
+        .filter(|&i| usable(&rows[i]))
         .collect();
     let text: Vec<usize> = (0..rows.len())
         .filter(|&i| rows[i].kind == "TextField" && usable(&rows[i]))
         .collect();
-    let code = text
-        .iter()
-        .copied()
-        .find(|&i| mentions(&describe(&rows[i]), CODE_HINTS));
-    let others: Vec<usize> = text.iter().copied().filter(|&i| Some(i) != code).collect();
+    let code_fields=crate::login_code::fields(rows);
+    let code=code_fields.first().copied();
+    let others:Vec<usize>=text.iter().copied().filter(|index|!code_fields.contains(index)&&crate::login_code::account_eligible(&rows[*index])).collect();
     let account = others
         .iter()
         .copied()
@@ -674,14 +785,17 @@ pub fn read_form(rows: &[ElementRow]) -> Form {
                 .copied()
                 .filter(|&i| rows[i].rect[1] < rows[password].rect[1])
                 .max_by(|&a, &b| rows[a].rect[1].total_cmp(&rows[b].rect[1])),
-            None if code.is_none() && others.len() == 1 => Some(others[0]),
+            None if code.is_none() && others.len() == 1 && !crate::login_code::context(rows) => Some(others[0]),
             None => None,
         });
+    let sets_password = all_secure.iter().any(|&i| sets_a_password(&rows[i]));
     Form {
         account,
-        password: (secure.len() == 1).then(|| secure[0]),
+        password: (all_secure.len() == 1 && secure.len() == 1 && !sets_password)
+            .then(|| secure[0]),
         code,
-        secure_fields: secure.len(),
+        secure_fields: all_secure.len(),
+        sets_password,
     }
 }
 
@@ -930,6 +1044,22 @@ async fn fill(
     if w.type_into(&id, secret.expose()).await.is_ok() && holds(w, &id, row, secret).await {
         return Ok(());
     }
+    type_like_a_person(w, row, &id, secret, what).await
+}
+
+/// The keyboard half of [`fill`]: focus the field with a tap where it is now
+/// and type into the focus, then make sure the text landed there and nowhere
+/// else. Also the fallback of `set_value` on a password field a web view
+/// would not take a direct write into (issue #449), so the caller never has
+/// to spell a password out key by key.
+pub(crate) async fn type_like_a_person(
+    w: &mut RunnerClient,
+    row: &ElementRow,
+    id: &str,
+    secret: &Secret,
+    what: &'static str,
+) -> Result<(), LoginError> {
+    let id = id.to_string();
     let _ = w.clear_element(&id).await;
     // Tap the element where it is now, not where the tree read saw it: a page
     // that shifted in between turned a frame tap into a tap on another field.
@@ -1141,6 +1271,47 @@ async fn next_screen(
     last.unwrap_or_default()
 }
 
+/// A spinner or layout settling is not the next credential step. Wait for
+/// the password/code role itself, within one bounded read budget.
+async fn credential_step(w: &mut RunnerClient, budget: Duration) -> Result<Vec<ElementRow>,LoginError> {
+    let deadline=tokio::time::Instant::now()+budget;
+    loop {
+        let read=tokio::time::timeout_at(deadline,w.elements()).await;
+        if let Ok(Ok(rows))=read {
+            let form=read_form(&rows);
+            if !autofill_sheet_up(&rows) && (form.password.is_some()||form.code.is_some()||form.not_a_login()) {return Ok(rows);}
+        }
+        if tokio::time::Instant::now()>=deadline {break;}
+        tokio::time::sleep(std::cmp::min(Duration::from_millis(250),deadline.saturating_duration_since(tokio::time::Instant::now()))).await;
+    }
+    Err(LoginError::new(409,"credential_step_not_ready",
+        "the account was submitted but no usable password or verification-code field appeared; no password was typed. Inspect the current screen before another login attempt")
+        .with("account_submitted",true.into()).with("password_submitted",false.into()).with("retry_safe",false.into()))
+}
+
+/// Keep the originally selected entry through a transition, and apply the
+/// same current app/page binding again before a password can leave the vault.
+async fn current_entry_context(w:&mut RunnerClient,rows:&[ElementRow],entry:&VaultEntry)->Result<Value,LoginError> {
+    let active=w.active_bundles().await.map_err(|_|phone_error("current login context"))?;
+    let (bundle,web_sheet)=presenting_app(&active);
+    let request=LoginRequest {item:Some(entry.id.clone()),..Default::default()};
+    if web_sheet {
+        let snapshot=tokio::time::timeout(Duration::from_secs(5),w.browser_snapshot()).await.map_err(|_|missing_web_origin())?.map_err(|_|missing_web_origin())?;
+        if !snapshot.coverage.is_complete()||autofill_sheet_up(&snapshot.rows) {return Err(missing_web_origin());}
+        let expected=read_form(rows);let actual=read_form(&snapshot.rows);
+        if actual.not_a_login() {return Err(not_a_login_form(&snapshot.rows));}
+        if (expected.password.is_some()&&actual.password.is_none())||(expected.code.is_some()&&expected.password.is_none()&&actual.code.is_none()) {
+            return Err(LoginError::new(409,"login_context_changed","the credential form changed during browser address verification; no further credential input was sent"));
+        }
+        let page=crate::login_web::location(&snapshot.rows).ok_or_else(missing_web_origin)?;
+        pick_web_entry(std::slice::from_ref(entry),&request,&page)?;
+        return Ok(matched_app(bundle.as_deref(),true,Some(page.host())));
+    }
+    let app=rows.iter().find(|row|row.kind=="Application").map(|row|row.label.as_str()).unwrap_or("");
+    pick_entry(std::slice::from_ref(entry),&request,bundle.as_deref(),app,&[])?;
+    Ok(matched_app(bundle.as_deref(),false,None))
+}
+
 // ---------------------------------------------------------------------------
 // The login, and its second factor
 // ---------------------------------------------------------------------------
@@ -1173,10 +1344,30 @@ pub struct CodeRequest {
     pub wait_secs: Option<u64>,
 }
 
+/// A keyboard Done key may submit. Hide only, then prove that the code form
+/// and exact submit button are still current; never click Continue on a page
+/// reached by an automatic code submission.
+async fn submit_code(w:&mut RunnerClient,entry:&VaultEntry,verified:usize)->Result<(Vec<ElementRow>,bool),LoginError> {
+    let _=w.dismiss_keyboard_only().await;
+    let rows=code_snapshot(w).await.map_err(|_|code_fill_error(verified))?;
+    if crate::login_code::fields(&rows).is_empty() {
+        return if unreadable(&rows) {Err(code_fill_error(verified))} else {Ok((rows,false))};
+    }
+    current_entry_context(w,&rows,entry).await?;
+    let Some(index)=submit_button(&rows,VERIFY_VERBS) else {return Ok((rows,false));};
+    let id=element_for(w,&rows[index]).await?;
+    let outcome=w.checked_element_tap(&id,rows[index].rect,None,&json!({"kind":"Button","label":rows[index].label})).await;
+    if !matches!(outcome,Ok(crate::runner::CheckedTapOutcome::Applied)) {
+        return Err(LoginError::new(409,"code_submit_unproven","the code was entered but the current submit target could not be proven; no alternate submit was attempted")
+            .with("verified_digits",json!(verified)).with("retry_safe",false.into()));
+    }
+    Ok((next_screen(w,&rows,Duration::from_secs(8)).await,true))
+}
+
 /// The login a code call belongs to.
 struct Session {
     started: Instant,
-    entry_id: String,
+    entry: VaultEntry,
     code_requests: u8,
 }
 
@@ -1186,8 +1377,11 @@ const MAX_CODE_REQUESTS: u8 = 2;
 
 /// System view services that present web pages over an app (the in-app
 /// Safari and web sign-in sheets). While one is in front, the vault entry
-/// belongs to the app presenting it, not to the service.
+/// uses the current website URI, not the service or presenter identity.
 const VIEW_SERVICES: &[&str] = &["com.apple.SafariViewService"];
+const BROWSERS: &[&str] = &["com.apple.mobilesafari","com.google.chrome.ios","org.mozilla.ios.Firefox","com.microsoft.msedge"];
+fn view_service(bundle:&str)->bool {VIEW_SERVICES.contains(&bundle)||bundle.starts_with("com.apple.AuthenticationServices")}
+
 
 /// The app to match vault entries for, from the active apps in order (the
 /// one in front first), and whether a web sheet is presenting over it.
@@ -1195,104 +1389,33 @@ const VIEW_SERVICES: &[&str] = &["com.apple.SafariViewService"];
 /// `com.apple.SafariViewService` first and GitHub second.
 fn presenting_app(active: &[String]) -> (Option<String>, bool) {
     match active.first() {
-        Some(first) if VIEW_SERVICES.contains(&first.as_str()) => (
+        Some(first) if view_service(first) => (
             active
                 .iter()
                 .skip(1)
-                .find(|b| !VIEW_SERVICES.contains(&b.as_str()))
+                .find(|b| !view_service(b)&&b.as_str()!="com.apple.springboard"&&!BROWSERS.contains(&b.as_str()))
                 .cloned(),
             true,
         ),
+        Some(first) if BROWSERS.contains(&first.as_str())=>(Some(first.clone()),true),
         first => (first.cloned(), false),
     }
 }
 
-/// The page host a web sheet shows in its address bar (top quarter of the
-/// screen), e.g. `github.com`: the strongest hint for a web sign-in.
-fn sheet_host(rows: &[ElementRow]) -> Option<String> {
-    let height = rows
-        .iter()
-        .find(|r| r.kind == "Application")
-        .map(|r| r.rect[3])
-        .filter(|h| *h > 0.0)?;
-    rows.iter()
-        .filter(|r| r.rect[1] < height * 0.25)
-        .flat_map(|r| [Some(r.label.as_str()), r.value.as_deref()])
-        .flatten()
-        .find_map(|text| {
-            // Safari's address bar reads "\u{200e}github.com": a bidi mark
-            // that trim() keeps (found on hardware), so strip format marks.
-            let text: String = text.chars().filter(|c| !is_format_mark(*c)).collect();
-            let lower = text.trim().to_ascii_lowercase();
-            let looks_like_host = !lower.contains(' ')
-                && lower.contains('.')
-                && lower
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || ".-/:".contains(c))
-                && lower
-                    .trim_start_matches("https://")
-                    .trim_start_matches("http://")
-                    .split('/')
-                    .next()
-                    .and_then(|host| host.rsplit('.').next())
-                    .is_some_and(|tld| {
-                        tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
-                    });
-            looks_like_host.then(|| uri_host(&lower)).flatten()
-        })
-}
+/// Compatibility helper for browser-origin unit fixtures.
+#[cfg(test)]
+fn sheet_host(rows:&[ElementRow])->Option<String> {crate::login_web::location(rows).map(|location|location.host().to_string())}
 
-/// Invisible bidi and format marks (LRM/RLM, embeddings, isolates, BOM).
-fn is_format_mark(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-    )
-}
-
-/// Among equally good matches, the entries named after the page host itself
-/// (`github.com` beats an entry that merely lists github.com among its URIs,
-/// e.g. a token entry for another tool). Unchanged when none or all are.
-fn prefer_named_after_host<'a>(
-    found: Vec<&'a VaultEntry>,
-    hosts: &[String],
-) -> Vec<&'a VaultEntry> {
-    if found.len() < 2 || hosts.is_empty() {
-        return found;
-    }
-    let named: Vec<&VaultEntry> = found
-        .iter()
-        .copied()
-        .filter(|e| {
-            let name = e.name.trim().to_ascii_lowercase();
-            let name = name.trim_start_matches("www.");
-            hosts.iter().any(|h| h.trim_start_matches("www.") == name)
-        })
-        .collect();
-    if named.is_empty() {
-        found
-    } else {
-        named
-    }
-}
-
-/// Among equally good matches, entries that hold a username: a site's
-/// second entry often keeps only its one-time code (GitHub: one entry with
-/// the account and TOTP, one with the TOTP alone).
-fn prefer_with_username(found: Vec<&VaultEntry>) -> Vec<&VaultEntry> {
-    if found.len() < 2 {
-        return found;
-    }
-    let with_user: Vec<&VaultEntry> = found
-        .iter()
-        .copied()
-        .filter(|e| e.user.as_deref().is_some_and(|u| !u.trim().is_empty()))
-        .collect();
-    if with_user.is_empty() {
-        found
-    } else {
-        with_user
-    }
+/// Rank display order only. Never discard a matching account based on its
+/// name or whether its public metadata happens to expose a username.
+fn order_candidates<'a>(mut found: Vec<&'a VaultEntry>, hosts: &[String]) -> Vec<&'a VaultEntry> {
+    found.sort_by_key(|entry| {
+        let name = entry.name.trim().to_ascii_lowercase();
+        let named = hosts.iter().any(|host| host.trim_start_matches("www.") == name.trim_start_matches("www."));
+        let has_user = entry.user.as_deref().is_some_and(|user| !user.trim().is_empty());
+        (!named, !has_user)
+    });
+    found
 }
 
 fn pick_entry<'a>(
@@ -1336,10 +1459,7 @@ fn pick_entry<'a>(
             }
         }
         None => {
-            let found = prefer_with_username(prefer_named_after_host(
-                candidates(entries, bundle, app_name, extra_hosts),
-                extra_hosts,
-            ));
+            let found = order_candidates(candidates(entries, bundle, app_name, extra_hosts), extra_hosts);
             match &request.user {
                 Some(user) => found
                     .into_iter()
@@ -1378,6 +1498,29 @@ fn pick_entry<'a>(
     }
 }
 
+fn account_matches(row:&ElementRow,username:&Secret)->bool {
+    !row.value_unavailable && row.value_truncated!=Some(true) && row.value.as_deref()==Some(username.expose())
+}
+
+fn pick_web_entry<'a>(entries:&'a [VaultEntry],request:&LoginRequest,page:&crate::login_web::Location)->Result<&'a VaultEntry,LoginError> {
+    let bound:Vec<_>=entries.iter().filter(|entry|entry.uris.iter().any(|uri|crate::login_web::uri_matches(uri,page))).collect();
+    let matches:Vec<_>=if let Some(item)=&request.item {
+        let named=by_item(entries,item,request.user.as_deref());
+        if !named.is_empty()&&!named.iter().any(|entry|bound.iter().any(|candidate|candidate.id==entry.id)) {
+            return Err(LoginError::new(403,"item_not_for_this_app","the selected entry has no permitted website URI matching the current browser address")
+                .with("candidates",json!(bound.iter().take(10).map(|entry|entry.public()).collect::<Vec<_>>())));
+        }
+        named.into_iter().filter(|entry|bound.iter().any(|candidate|candidate.id==entry.id)).collect()
+    } else {bound.into_iter().filter(|entry|request.user.as_deref().is_none_or(|user|entry.user.as_deref().is_some_and(|actual|actual.eq_ignore_ascii_case(user.trim())))).collect()};
+    match matches.as_slice() {
+        [one]=>Ok(*one),
+        []=>Err(LoginError::new(404,"no_vault_entry","no entry matches the current browser address; choose an entry whose website URI permits this page")),
+        many=>Err(LoginError::new(409,"ambiguous_vault_entry","several entries match this website; choose item and user explicitly")
+            .with("candidates",json!(many.iter().take(10).map(|entry|entry.public()).collect::<Vec<_>>()))),
+    }
+}
+fn missing_web_origin()->LoginError {LoginError::new(409,"web_origin_unproven","no unique current browser address was exposed outside webpage content; finish navigation or expose the browser address before trying again")}
+
 /// Fill and submit the login form on screen.
 pub async fn sign_in(
     w: &mut RunnerClient,
@@ -1400,13 +1543,19 @@ pub async fn sign_in(
         .find(|r| r.kind == "Application")
         .map(|r| r.label.clone())
         .unwrap_or_default();
-    let active = w.active_bundles().await.unwrap_or_default();
+    let active = w.active_bundles().await.map_err(|_|phone_error("current login context"))?;
     let (bundle, web_sheet) = presenting_app(&active);
-    let page_host = if web_sheet { sheet_host(&rows) } else { None };
-    let matched = matched_app(bundle.as_deref(), web_sheet, page_host.as_deref());
+    let web_location=if web_sheet {
+        let snapshot=tokio::time::timeout(Duration::from_secs(5),w.browser_snapshot()).await.map_err(|_|missing_web_origin())?.map_err(|_|missing_web_origin())?;
+        if !snapshot.coverage.is_complete() {return Err(missing_web_origin());}
+        rows=snapshot.rows;
+        Some(crate::login_web::location(&rows).ok_or_else(missing_web_origin)?)
+    } else {None};
+    let page_host=web_location.as_ref().map(|location|location.host().to_string());
+    let mut matched = matched_app(bundle.as_deref(), web_sheet, page_host.as_deref());
     let mut form = read_form(&rows);
-    if form.secure_fields >= 2 {
-        return Err(not_a_login_form());
+    if form.not_a_login() {
+        return Err(not_a_login_form(&rows));
     }
     if form.account.is_none() && form.password.is_none() {
         return Err(if form.code.is_some() {
@@ -1425,19 +1574,18 @@ pub async fn sign_in(
     }
 
     let entries = vault.entries().await?;
-    let entry = pick_entry(
-        &entries,
-        request,
-        bundle.as_deref(),
-        &app_name,
-        page_host.as_slice(),
-    )
-    .map_err(|e| e.with("matched_app", matched.clone()))?
-    .clone();
+    let entry=if let Some(page)=web_location.as_ref() {pick_web_entry(&entries,request,page)} else {
+        pick_entry(&entries,request,bundle.as_deref(),&app_name,page_host.as_slice())
+    }.map_err(|error|error.with("matched_app",matched.clone()))?.clone();
     drop(entries);
     let credentials = vault.credentials(&entry.id).await?;
+    // Vault unlock/retrieval can outlive a navigation. Bind the first account
+    // write to fresh native browser evidence as well as later password/code.
+    if web_sheet {matched=current_entry_context(w,&rows,&entry).await?;}
     let submit = request.submit.unwrap_or(true);
     let mut filled: Vec<&str> = Vec::new();
+    let mut account_already_present=false;
+    let mut session_started=false;
 
     if let (Some(index), Some(username)) = (form.account, &credentials.username) {
         // Found on hardware: a site username typed into a phone-number field
@@ -1449,16 +1597,27 @@ pub async fn sign_in(
                 "this app's account field takes a phone number, but the vault entry's username is not one; nothing was typed. Pick an entry that holds the phone number, or use another way to sign in that the app offers",
             ));
         }
-        fill(w, &rows[index], username, "account").await?;
-        filled.push("account");
+        // A second page can retain its email field. Do not clear/retype the
+        // already matching account while the password is ready to be filled.
+        if form.password.is_some() && account_matches(&rows[index],username) {
+            account_already_present=true;
+        } else {
+            fill(w, &rows[index], username, "account").await?;
+            filled.push("account");
+        }
         if form.password.is_some() {
             // Focusing a small-font web input zooms Safari (hardware: an admin
             // login), which moves and resizes the password field. Find it again
             // by its role on a fresh read, not by the frame it had before.
             rows = w.elements().await.map_err(|_| phone_error("screen read"))?;
             form = read_form(&rows);
-            if form.secure_fields >= 2 {
-                return Err(not_a_login_form());
+            if form.not_a_login() {
+                return Err(not_a_login_form(&rows));
+            }
+            if account_already_present && !form.account.is_some_and(|index|account_matches(&rows[index],username)) {
+                return Err(LoginError::new(409,"account_context_changed",
+                    "the previously matching account is no longer proven on this password page; no password was typed. Inspect the current account before another attempt")
+                    .with("password_submitted",false.into()).with("retry_safe",false.into()));
             }
         }
     }
@@ -1500,7 +1659,8 @@ pub async fn sign_in(
                 "filled the account; the password page comes after Next",
             ));
         }
-        let Some(before) = press(w, LOGIN_VERBS).await? else {
+        remember_session(&entry);session_started=true;
+        let Some(_before) = press(w, LOGIN_VERBS).await? else {
             return Ok(done(
                 &entry,
                 &matched,
@@ -1511,17 +1671,27 @@ pub async fn sign_in(
                 "filled the account but found no Next or Log in button; read the screen",
             ));
         };
-        rows = next_screen(w, &before, Duration::from_secs(6)).await;
+        rows = credential_step(w, Duration::from_secs(8)).await
+            .map_err(|error|error.with("filled",json!(filled)))?;
         form = read_form(&rows);
-        if form.secure_fields >= 2 {
-            return Err(not_a_login_form());
+        if form.not_a_login() {
+            return Err(not_a_login_form(&rows));
         }
+    }
+    if form.code.is_some() && form.password.is_none() {
+        matched=current_entry_context(w,&rows,&entry).await?;
+        if !session_started {remember_session(&entry);}
+        return Ok(done(&entry,&matched,&filled,true,&rows,Some(code_channel(&rows)),
+            "the account step reached a verification-code page; confirm the app sent the code, then use phone_login with code_via to continue"));
     }
     let mut submitted = false;
     if let (Some(index), Some(password)) = (form.password, &credentials.password) {
+        matched=current_entry_context(w,&rows,&entry).await.map_err(|error|error
+            .with("filled",json!(filled)).with("password_submitted",false.into()).with("retry_safe",false.into()))?;
         fill(w, &rows[index], password, "password").await?;
         filled.push("password");
         if submit {
+            if !session_started {remember_session(&entry);session_started=true;}
             let before = match press(w, LOGIN_VERBS).await? {
                 Some(before) => before,
                 None => {
@@ -1547,21 +1717,26 @@ pub async fn sign_in(
         ));
     }
 
-    remember_session(&entry);
+    if !session_started {remember_session(&entry);}
 
     // A second factor, when the app asks for one.
     let mut needs_code = None;
+    let mut code_receipt=None;
     if submitted {
         let after = read_form(&rows);
         if after.code.is_some() && after.password.is_none() {
             if credentials.has_totp {
+                rows=code_snapshot(w).await?;
+                if !crate::login_code::fields(&rows).is_empty() {
+                current_entry_context(w,&rows,&entry).await?;
                 let code = vault.totp(&entry.id).await?;
-                if let Some(index) = after.code {
-                    fill(w, &rows[index], &code, "verification code").await?;
-                    filled.push("one_time_code");
-                    if let Some(before) = press(w, VERIFY_VERBS).await? {
-                        rows = next_screen(w, &before, Duration::from_secs(8)).await;
-                    }
+                let entered=fill_code(w,&rows,&code).await?;
+                code_receipt=Some((entered.verified,entered.auto_advanced));
+                rows=entered.rows;
+                filled.push("one_time_code");
+                if !entered.auto_advanced && !crate::login_code::fields(&rows).is_empty() {
+                    rows=submit_code(w,&entry,entered.verified).await?.0;
+                }
                 }
             } else {
                 needs_code = Some(code_channel(&rows));
@@ -1573,34 +1748,145 @@ pub async fn sign_in(
         Some(_) => "the app asks for a verification code: call POST /agent/login/code with via sms or mail (and from: the sender) right after it was sent",
         None => "read the screen to confirm the login went through",
     };
-    Ok(done(
-        &entry, &matched, &filled, submitted, &rows, needs_code, hint,
-    ))
+    let mut result=done(&entry,&matched,&filled,submitted,&rows,needs_code,hint);
+    if account_already_present {result["account_already_present"]=true.into();}
+    if let Some((verified,advanced))=code_receipt {result["verified_code_digits"]=json!(verified);result["code_auto_advanced"]=advanced.into();}
+    Ok(result)
 }
 
 const CODE_LOGIN_HINT: &str = "this login uses a one-time code instead of a password: the account is filled and nothing was submitted; send the code with the app's own button (it may sign up a number it does not know — check the screen's wording with the user first), then call POST /agent/login/code";
+
+struct CodeFill {rows:Vec<ElementRow>,verified:usize,auto_advanced:bool}
+fn code_fill_error(verified:usize)->LoginError {
+    LoginError::new(409,"code_entry_unverified","code entry stopped because the original boxes or their values could not be verified; no further digits or submit were sent. Inspect the phone before another attempt")
+        .with("verified_digits",json!(verified)).with("retry_safe",false.into())
+}
+/// Attribute absence is not proof of an empty value. A capable Runner can
+/// establish explicit null/empty through the complete-value contract.
+async fn code_value(w:&mut RunnerClient,id:&str)->Option<Option<String>> {
+    match w.read_element_value(id,32).await {
+        Ok(value) if core::value_read::valid_contract(&value,32)&&value["complete"]==true => {
+            return if value["value"].is_null() {Some(None)} else {value["value"].as_str().map(|value|Some(value.to_string()))};
+        }
+        Err(error) if crate::runner::runner_http_error(&error).and_then(|error|error.message.as_deref())==Some("runner lacks ipu:valueRead")=>{},
+        _=>return None,
+    }
+    w.element_value(id).await.ok().flatten().map(Some)
+}
+
+fn empty_code_value(value:&Option<Option<String>>,row:&ElementRow)->bool {
+    matches!(value,Some(None))||matches!(value,Some(Some(value)) if value.is_empty()||Some(value.as_str())==row.placeholder.as_deref())
+}
+async fn code_snapshot(w:&mut RunnerClient)->Result<Vec<ElementRow>,LoginError> {
+    let snapshot=tokio::time::timeout(Duration::from_secs(5),w.element_snapshot()).await
+        .map_err(|_|code_fill_error(0))?.map_err(|_|code_fill_error(0))?;
+    if !snapshot.coverage.is_complete() {return Err(LoginError::new(409,"code_scope_unproven","a complete current code form is required before code retrieval or placement; no digit was sent"));}
+    Ok(snapshot.rows)
+}
+async fn fill_code(w:&mut RunnerClient,_rows:&[ElementRow],code:&Secret)->Result<CodeFill,LoginError> {
+    let fresh=code_snapshot(w).await?;
+    let rows=fresh.as_slice();
+    let fields=crate::login_code::fields(rows);
+    if fields.is_empty() {return Err(LoginError::new(422,"no_code_field","no unambiguous verification-code field or digit row on this screen"));}
+    let count=fields.len();
+    if count>1 && (code.expose().len()!=count||!code.expose().bytes().all(|digit|digit.is_ascii_digit())) {
+        return Err(LoginError::new(422,"code_length_mismatch","the code does not have one ASCII digit for each OTP box; nothing was typed").with("boxes",json!(count)));
+    }
+    let pieces:Vec<&str>=if count==1 {vec![code.expose()]} else {(0..count).map(|index|&code.expose()[index..index+1]).collect()};
+    let mut verified=0;
+    let work=async {
+        let matches=w.find_element_matches("class chain","**/XCUIElementTypeTextField").await.map_err(|_|code_fill_error(0))?;
+        if !matches.coverage.is_complete()||matches.ids.len()>32 {return Err(code_fill_error(0));}
+        let mut live=Vec::new();
+        for id in matches.ids {let rect=w.element_rect(&id).await.map_err(|_|code_fill_error(0))?;live.push((id,rect));}
+        let mut ids=Vec::new();
+        for &index in &fields {
+            let exact:Vec<_>=live.iter().filter(|(_,rect)|rect.iter().zip(rows[index].rect).all(|(a,b)|(a-b).abs()<=2.0)).collect();
+            let [one]=exact.as_slice() else {return Err(code_fill_error(0));};
+            if ids.contains(&one.0) {return Err(code_fill_error(0));} ids.push(one.0.clone());
+        }
+        // Empty all original boxes before entering a new code; never combine
+        // a newly fetched prefix with an older suffix and trigger auto-submit.
+        for (position,id) in ids.iter().enumerate() {
+            w.clear_element(id).await.map_err(|_|code_fill_error(0))?;
+            if !empty_code_value(&code_value(w,id).await,&rows[fields[position]]) {
+                let token=w.input_target_for_element(id,"").await.map_err(|_|code_fill_error(0))?.ok_or_else(||code_fill_error(0))?;
+                w.clear_input_target(&token).await.map_err(|_|code_fill_error(0))?;
+            }
+        }
+        let mut current:Vec<ElementRow>;
+        for (position,id) in ids.iter().enumerate() {
+            current=code_snapshot(w).await.map_err(|_|code_fill_error(verified))?;
+            let now=crate::login_code::fields(&current);
+            if now.len()!=count {return Err(code_fill_error(verified));}
+            for prior in 0..position {
+                let row=&current[now[prior]];
+                let known=row.value.as_ref().filter(|value|!row.value_unavailable&&row.value_truncated!=Some(true)&&value.as_str()==pieces[prior]);
+                let actual=if let Some(value)=known {Some(Some(value.clone()))} else {code_value(w,&ids[prior]).await};
+                if actual.as_ref().and_then(|value|value.as_deref())!=Some(pieces[prior]) {return Err(code_fill_error(verified));}
+            }
+            let rect=w.element_rect(id).await.map_err(|_|code_fill_error(verified))?;
+            if !rect.iter().zip(current[now[position]].rect).all(|(a,b)|(a-b).abs()<=2.0) {return Err(code_fill_error(verified));}
+            let digit=pieces[position];
+            w.type_into(id,digit).await.map_err(|_|code_fill_error(verified))?;
+            let mut native_verified=false;
+            let actual=code_value(w,id).await;
+            if !matches!(&actual,Some(Some(value)) if value==digit) {
+                // Acknowledged but ignored web setters get one guarded focus
+                // binding. Transport errors never permit another method.
+                let empty=empty_code_value(&actual,&current[now[position]]);
+                if empty {
+                    let token=w.input_target_for_element(id,digit).await.map_err(|_|code_fill_error(verified))?
+                        .ok_or_else(||code_fill_error(verified))?;
+                    native_verified=w.keys_to_target(digit,&token,Duration::from_secs(5)).await.map_err(|_|code_fill_error(verified))?==Some(true);
+                }
+                if !native_verified && code_value(w,id).await.as_ref().and_then(|value|value.as_deref())!=Some(digit) {
+                    let after=w.elements().await.map_err(|_|code_fill_error(verified))?;
+                    if position+1==count&&!unreadable(&after)&&crate::login_code::fields(&after).is_empty() {
+                        return Ok(CodeFill {rows:after,verified,auto_advanced:true});
+                    }
+                    return Err(code_fill_error(verified));
+                }
+            }
+            verified+=digit.chars().count();
+        }
+        current=code_snapshot(w).await.map_err(|_|code_fill_error(verified))?;
+        Ok(CodeFill {auto_advanced:!unreadable(&current)&&crate::login_code::fields(&current).is_empty(),rows:current,verified})
+    };
+    tokio::time::timeout(Duration::from_secs(30),work).await.unwrap_or_else(|_|Err(code_fill_error(verified)))
+}
 
 /// The login in progress, for a follow-up `POST /agent/login/code`.
 fn remember_session(entry: &VaultEntry) {
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(Session {
         started: Instant::now(),
-        entry_id: entry.id.clone(),
+        entry: entry.clone(),
         code_requests: 0,
     });
 }
 
-fn not_a_login_form() -> LoginError {
+fn not_a_login_form(rows: &[ElementRow]) -> LoginError {
+    let form = read_form(rows);
+    let fields: Vec<Value> = rows.iter().enumerate().filter(|(_, row)|
+        row.kind == "SecureTextField" && row.rect[2] > 0.0 && row.rect[3] > 0.0 && !token_field(row))
+        .take(16).map(|(index, row)| json!({
+            "index":index,"kind":row.kind,"rect":row.rect,"visible":row.visible,
+            "new_password":sets_a_password(row)
+        })).collect();
     LoginError::new(
         422,
         "not_a_login_form",
-        "this screen has more than one password field (sign-up or a password change); only an existing account's login is filled",
+        "this page has more than one password field, counting ones scrolled off screen, or a new-password field; no password was typed. password_fields identifies the blocking rows without values or labels. Only an existing account's login is filled; finish signup or password changes with a private user handoff",
     )
+    .with("reason", json!(if form.sets_password { "new_password_field" } else { "multiple_password_fields" }))
+    .with("secure_fields", json!(form.secure_fields))
+    .with("password_fields", json!(fields))
 }
 
 /// Which app the vault entry was matched for, reported with the result: the
 /// app presenting a web sheet stands in for the sheet's view service.
 fn matched_app(bundle: Option<&str>, web_sheet: bool, sheet_host: Option<&str>) -> Value {
-    json!({ "bundle": bundle, "web_sheet": web_sheet, "sheet_host": sheet_host })
+    json!({ "bundle": bundle, "web_context":web_sheet, "web_sheet": web_sheet&&!bundle.is_some_and(|bundle|BROWSERS.contains(&bundle)), "sheet_host": sheet_host })
 }
 
 fn done(
@@ -1644,7 +1930,7 @@ fn done(
 /// Fetch an SMS / email / authenticator code for the login in progress and
 /// enter it.
 pub async fn enter_code(w: &mut RunnerClient, request: &CodeRequest) -> Result<Value, LoginError> {
-    let (entry_id, elapsed) = {
+    let (entry, started) = {
         let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         let Some(current) = session
             .as_mut()
@@ -1663,18 +1949,18 @@ pub async fn enter_code(w: &mut RunnerClient, request: &CodeRequest) -> Result<V
                 "two codes were already requested for this login; ask the user before asking the app for another (repeat requests lock accounts)",
             ));
         }
-        current.code_requests += 1;
-        (current.entry_id.clone(), current.started.elapsed())
+        (current.entry.clone(),current.started)
     };
-    let rows = w.elements().await.map_err(|_| phone_error("screen read"))?;
+    let rows=code_snapshot(w).await?;
     let form = read_form(&rows);
-    let Some(index) = form.code else {
+    let Some(_index) = form.code else {
         return Err(LoginError::new(
             422,
             "no_code_field",
             "no verification-code field on this screen; read the screen",
         ));
     };
+    current_entry_context(w,&rows,&entry).await?;
     if let Some(from) = &request.from {
         if from.starts_with('-') || from.len() > 80 {
             return Err(LoginError::new(
@@ -1686,10 +1972,18 @@ pub async fn enter_code(w: &mut RunnerClient, request: &CodeRequest) -> Result<V
     }
     let via = request.via.as_deref().unwrap_or("auto");
     let wait = Duration::from_secs(request.wait_secs.unwrap_or(20).min(25));
+    if !matches!(via,"sms"|"mail"|"auto"|"totp") {return Err(LoginError::new(400,"invalid_request","via must be sms, mail, totp or auto"));}
+    {
+        let mut session=SESSION.lock().unwrap_or_else(|error|error.into_inner());
+        let current=session.as_mut().filter(|session|session.started==started&&session.entry.id==entry.id&&session.started.elapsed()<SESSION_TTL)
+            .ok_or_else(||LoginError::new(409,"no_login_in_progress","the login session changed before code retrieval"))?;
+        if current.code_requests>=MAX_CODE_REQUESTS {return Err(LoginError::new(429,"too_many_code_requests","two codes were already requested for this login"));}
+        current.code_requests+=1;
+    }
     let code = match via {
-        "totp" => Vault::locate()?.totp(&entry_id).await?,
+        "totp" => Vault::locate()?.totp(&entry.id).await?,
         "sms" | "mail" | "auto" => {
-            wait_for_code(via, request.from.as_deref(), elapsed, wait).await?
+            wait_for_code(via, request.from.as_deref(), started.elapsed(), wait).await?
         }
         _ => {
             return Err(LoginError::new(
@@ -1699,21 +1993,24 @@ pub async fn enter_code(w: &mut RunnerClient, request: &CodeRequest) -> Result<V
             ));
         }
     };
-    fill(w, &rows[index], &code, "verification code").await?;
+    let fresh=w.elements().await.map_err(|_|phone_error("current code screen"))?;
+    current_entry_context(w,&fresh,&entry).await?;
+    let entered=fill_code(w,&fresh,&code).await?;
     drop(code);
     let mut submitted = false;
-    let mut after = rows.clone();
-    if let Some(before) = press(w, VERIFY_VERBS).await? {
-        submitted = true;
-        after = next_screen(w, &before, Duration::from_secs(8)).await;
+    let mut after=entered.rows;
+    if !entered.auto_advanced && !crate::login_code::fields(&after).is_empty() {
+        let result=submit_code(w,&entry,entered.verified).await?;after=result.0;submitted=result.1;
     }
     let still = read_form(&after).code.is_some();
     Ok(json!({
         "ok": true,
         "filled": ["one_time_code"],
         "submitted": submitted,
-        "code_field_still_visible": submitted && still,
-        "hint": if submitted && still {
+        "code_field_still_visible": still,
+        "verified_digits":entered.verified,
+        "auto_advanced":entered.auto_advanced||(!submitted&&!unreadable(&after)&&!still),
+        "hint": if still {
             "the code field is still on screen: read it for an error before asking for another code"
         } else {
             "read the screen to confirm the login went through"
@@ -1848,6 +2145,38 @@ pub fn mail_code(stdout: &[u8], from: Option<&str>) -> Option<Secret> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_safari_uses_the_website_and_never_the_browser_or_presenter_vault_identity() {
+        assert_eq!(presenting_app(&["com.apple.mobilesafari".into()]),(Some("com.apple.mobilesafari".into()),true));
+        let rows=vec![ElementRow {kind:"Application".into(),label:"Safari".into(),rect:[0.0,0.0,390.0,844.0],..Default::default()},
+            ElementRow {kind:"Button".into(),label:"Address".into(),value:Some("accounts.google.com".into()),rect:[20.0,760.0,350.0,44.0],..Default::default()}];
+        let page=crate::login_web::location(&rows).unwrap();
+        let entries=vec![entry("google","Provider","me@example.test",&["https://google.com"]),entry("apple","Safari","other@example.test",&["https://apple.com"])];
+        assert_eq!(pick_web_entry(&entries,&LoginRequest::default(),&page).unwrap().id,"google");
+        let request=LoginRequest {item:Some("apple".into()),..Default::default()};
+        assert_eq!(pick_web_entry(&entries,&request,&page).unwrap_err().error,"item_not_for_this_app");
+        let mut multiple=entries;multiple.push(entry("another","Another provider account","other@example.test",&["https://accounts.google.com"]));
+        assert_eq!(pick_web_entry(&multiple,&LoginRequest::default(),&page).unwrap_err().error,"ambiguous_vault_entry");
+    }
+
+    #[test]
+    fn plain_password_and_unproven_code_fields_never_become_username_fields() {
+        for label in ["Password code","passcode","Postal code","Search"] {
+            let rows=vec![ElementRow {kind:"TextField".into(),label:label.into(),rect:[20.0,100.0,300.0,44.0],..Default::default()}];
+            let form=read_form(&rows);assert!(form.code.is_none(),"{label}");assert!(form.account.is_none(),"{label}");
+        }
+    }
+
+    #[test]
+    fn matching_account_requires_a_complete_known_value() {
+        let username=Secret::new("fixture@example.test".into());
+        let mut row=ElementRow {value:Some("fixture@example.test".into()),..Default::default()};
+        assert!(account_matches(&row,&username));
+        row.value_truncated=Some(true);assert!(!account_matches(&row,&username));
+        row.value_truncated=None;row.value_unavailable=true;assert!(!account_matches(&row,&username));
+        row.value_unavailable=false;row.value=Some("other@example.test".into());assert!(!account_matches(&row,&username));
+    }
 
     #[test]
     fn vault_list_accepts_null_missing_and_empty_uris_without_losing_logins() {
@@ -2000,7 +2329,7 @@ mod tests {
     }
 
     #[test]
-    fn the_strongest_tier_wins_and_ties_stay_ambiguous() {
+    fn every_matching_tier_remains_visible_for_account_selection() {
         let entries = vec![
             entry("1", "Taobao", "a@b.com", &["https://login.taobao.com"]),
             entry("2", "淘宝 old", "c@d.com", &[]),
@@ -2009,10 +2338,10 @@ mod tests {
         let found = candidates(&entries, Some("com.taobao.taobao4iphone"), "淘宝", &[]);
         assert_eq!(
             found.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-            vec!["1"]
+            vec!["1", "2"]
         );
         let found = candidates(&entries, Some("com.other.app"), "Other", &[]);
-        assert_eq!(found[0].id, "3", "an iosapp:// URI beats a name");
+        assert_eq!(found[0].id, "3", "an iosapp:// URI is listed first");
         let found = candidates(&entries, Some("cn.unknown.app"), "淘宝", &[]);
         assert_eq!(found[0].id, "2", "the display name is the last resort");
         assert!(candidates(&entries, None, "x", &[]).is_empty());
@@ -2058,7 +2387,7 @@ mod tests {
         assert_eq!(sheet_host(&rows).as_deref(), Some("github.com"));
         assert_eq!(sheet_host(&rows[..2]), None);
         // GitHub keeps two vault entries: the account with its TOTP, and the
-        // TOTP alone. The sheet's host finds both; the one with a username wins.
+        // TOTP alone. Both stay visible: a username is not account selection.
         let entries = vec![
             entry("a", "github.com", "me@x.com", &["https://github.com/login"]),
             VaultEntry {
@@ -2076,24 +2405,16 @@ mod tests {
             &["github.com".into()],
         );
         assert_eq!(found.len(), 2);
-        let picked = prefer_with_username(found);
+        let picked = order_candidates(found, &["github.com".into()]);
         assert_eq!(
             picked.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-            vec!["a"]
+            vec!["a", "b"]
         );
         let request = LoginRequest::default();
-        let one = pick_entry(
-            &entries,
-            &request,
-            Some("com.github.stormbreaker.prod"),
-            "",
-            &[],
-        )
-        .unwrap();
-        assert_eq!(
-            one.id, "a",
-            "the presenting app's bundle implies github.com"
-        );
+        let error = pick_entry(&entries, &request, Some("com.github.stormbreaker.prod"), "", &[]).err().unwrap();
+        assert_eq!(error.error, "ambiguous_vault_entry");
+        let selected = LoginRequest { user: Some("me@x.com".into()), ..Default::default() };
+        assert_eq!(pick_entry(&entries, &selected, Some("com.github.stormbreaker.prod"), "", &[]).unwrap().id, "a");
     }
 
     #[test]
@@ -2186,15 +2507,10 @@ mod tests {
             ),
         ];
         let request = LoginRequest::default();
-        let one = pick_entry(
-            &entries,
-            &request,
-            Some("com.github.stormbreaker.prod"),
-            "",
-            &["github.com".into()],
-        )
-        .unwrap();
-        assert_eq!(one.id, "gh", "the entry named after the page host wins");
+        let error = pick_entry(&entries, &request, Some("com.github.stormbreaker.prod"), "", &["github.com".into()])
+            .err().unwrap();
+        assert_eq!(error.error, "ambiguous_vault_entry", "a host-named entry cannot hide another account");
+        assert_eq!(error.extra["candidates"].as_array().unwrap().len(), 2);
         // Without a page host nothing breaks the tie: still ambiguous.
         let tied = pick_entry(
             &entries,
@@ -2204,6 +2520,38 @@ mod tests {
             &[],
         );
         assert!(tied.is_err());
+    }
+
+    #[test]
+    fn blocked_password_fields_are_identified_without_exposing_values() {
+        let mut visible = row("SecureTextField", "Current password", 200.0);
+        visible.value = Some("sensitive-password-text".into());
+        let mut offscreen = row("SecureTextField", "New password", 1200.0);
+        offscreen.visible = Some(false);
+        offscreen.value = Some("other-sensitive-text".into());
+        let error = not_a_login_form(&[visible, offscreen]);
+        assert_eq!(error.error, "not_a_login_form");
+        assert_eq!(error.extra["secure_fields"], 2);
+        assert_eq!(error.extra["reason"], "new_password_field");
+        assert_eq!(error.extra["password_fields"][1]["index"], 1);
+        assert_eq!(error.extra["password_fields"][1]["visible"], false);
+        let report = error.extra.to_string();
+        assert!(!report.contains("sensitive") && !report.contains("Current password"));
+    }
+
+    #[test]
+    fn a_higher_ranked_account_never_silently_hides_other_app_matches() {
+        let entries = vec![
+            entry("ios", "Example", "first@example.test", &["iosapp://com.example.app"]),
+            entry("web", "Example web", "second@example.test", &["https://example.com"]),
+            entry("name", "Example old", "third@example.test", &[]),
+        ];
+        let error = pick_entry(&entries, &LoginRequest::default(), Some("com.example.app"), "Example", &["example.com".into()])
+            .err().unwrap();
+        assert_eq!(error.error, "ambiguous_vault_entry");
+        assert_eq!(error.extra["candidates"].as_array().unwrap().len(), 3);
+        let request = LoginRequest { item: Some("web".into()), ..Default::default() };
+        assert_eq!(pick_entry(&entries, &request, Some("com.example.app"), "Example", &["example.com".into()]).unwrap().id, "web");
     }
 
     #[test]
@@ -2302,6 +2650,77 @@ mod tests {
             None,
             "never a sign-up button"
         );
+    }
+
+    #[test]
+    fn a_password_field_scrolled_off_screen_still_counts() {
+        // Issue #448, reproduced on a simulator: a WKWebView page with
+        // 現在のパスワード scrolled above the screen and 新規パスワード in view.
+        // The tree keeps the off-screen field with `visible:false`; counting
+        // only the visible one filled the new password.
+        let mut current = row("SecureTextField", "現在のパスワード", -1021.0);
+        current.visible = Some(false);
+        let rows = vec![current, row("SecureTextField", "パスワード", 634.0)];
+        let form = read_form(&rows);
+        assert_eq!(form.secure_fields, 2);
+        assert_eq!(form.password, None);
+        assert!(form.not_a_login());
+
+        // A disabled second field counts too.
+        let mut disabled = row("SecureTextField", "Password", 300.0);
+        disabled.enabled = Some(false);
+        let rows = vec![row("SecureTextField", "Password", 200.0), disabled];
+        assert!(read_form(&rows).not_a_login());
+
+        // A hidden input with no frame is not a field anyone fills.
+        let mut hidden = row("SecureTextField", "", 0.0);
+        hidden.rect = [0.0, 0.0, 0.0, 0.0];
+        let rows = vec![
+            row("TextField", "Email", 200.0),
+            row("SecureTextField", "Password", 260.0),
+            hidden,
+        ];
+        let form = read_form(&rows);
+        assert_eq!(form.secure_fields, 1);
+        assert_eq!(form.password, Some(1));
+        assert!(!form.not_a_login());
+    }
+
+    #[test]
+    fn a_lone_new_password_field_is_not_a_login() {
+        for label in ["新規パスワード", "New password", "新しいパスワード", "新密码"] {
+            let rows = vec![row("SecureTextField", label, 300.0)];
+            let form = read_form(&rows);
+            assert!(form.not_a_login(), "{label}");
+            assert_eq!(form.password, None, "{label}");
+        }
+        // The placeholder says it as well as a label would.
+        let mut field = row("SecureTextField", "", 300.0);
+        field.placeholder = Some("Enter a new password".to_string());
+        assert!(read_form(&[field]).not_a_login());
+        // A login's own password field (or a re-auth's current one) is filled.
+        for label in [
+            "Password",
+            "パスワード",
+            "现在的密码",
+            "Current password",
+            "現在のパスワード",
+            "Confirm password",
+        ] {
+            let form = read_form(&[row("SecureTextField", label, 300.0)]);
+            assert!(!form.not_a_login(), "{label}");
+            assert_eq!(form.password, Some(0), "{label}");
+        }
+    }
+
+    #[test]
+    fn an_only_password_field_off_screen_is_counted_but_not_filled() {
+        let mut field = row("SecureTextField", "Password", 1200.0);
+        field.visible = Some(false);
+        let form = read_form(&[row("TextField", "Email", 200.0), field]);
+        assert_eq!(form.secure_fields, 1);
+        assert_eq!(form.password, None);
+        assert!(!form.not_a_login());
     }
 
     #[test]

@@ -5421,7 +5421,7 @@ impl Setup {
                 legacy.ios
             ),
             Some(legacy) => format!(
-                "device runner ready (iOS {}, started over USB because this Mac cannot reach the iPhone's lockdown over Wi-Fi): keep the cable in — the runner stops when it is pulled",
+                "device runner ready (iOS {}, started over USB): keep the cable in — the runner stops when it is pulled",
                 legacy.ios
             ),
             None => "device runner and launchd supervisor verified".to_string(),
@@ -5522,7 +5522,8 @@ impl Setup {
                 legacy.wifi_mac = Some(mac);
             }
         }
-        let host = self.legacy_host();
+        let wifi = self.legacy_host();
+        let host = legacy_ios::select_launch_host(&launcher, &self.ctx.udid, wifi, on_usb);
         if host.is_none() && !on_usb {
             let mut message = legacy_needs_usb_message(&ios);
             if !self.ctx.wifi_tunnel_allowed() {
@@ -5543,7 +5544,7 @@ impl Setup {
                 ok(&format!("iOS {ios}: starting over USB (IPU_RUNNER_TRANSPORT=usb)"))
             }
             None => ok(&format!(
-                "iOS {ios}: starting over USB (lockdownd does not answer over Wi-Fi yet)"
+                "iOS {ios}: starting over USB (no usable Wi-Fi connection to the developer image service)"
             )),
         }
         self.phase(

@@ -118,7 +118,43 @@ fn row_line_with_ids(index: u64, row: &Value, show_id: bool, full_id: bool) -> S
     if let Some(overlay) = text(row, "overlay") {
         line.push_str(&format!(" overlay={overlay}"));
     }
+    if let Some(bounds) = row.get("normalized_bounds").and_then(Value::as_array) {
+        if let Some(numbers) = bounds.iter().map(Value::as_f64).collect::<Option<Vec<_>>>().filter(|n| n.len()==4) {
+            line.push_str(&format!(" bounds=[{:.4},{:.4},{:.4},{:.4}]",numbers[0],numbers[1],numbers[2],numbers[3]));
+        }
+    }
     line
+}
+
+/// Coordinates are scaled from the daemon's reported viewport, never pixels
+/// guessed from a screenshot. Keep complete row indexes and original bounds.
+fn rows_with_normalized_bounds(rows: &[Value], json: &Value) -> Vec<Value> {
+    let screen = json.get("screen");
+    let dimensions = screen.and_then(|screen| Some((
+        screen.get("width")?.as_f64()?, screen.get("height")?.as_f64()?)));
+    let counts = label_counts(rows.iter());
+    rows.iter().map(|row| {
+        let mut row = row.clone();
+        let Some(object) = row.as_object_mut() else { return row; };
+        object.remove("normalized_bounds");
+        let label = object.get("label").and_then(Value::as_str).unwrap_or("");
+        if counts.get(label).copied().unwrap_or(0) < 2 { return row; }
+        let Some((sw, sh)) = dimensions.filter(|(w,h)| w.is_finite() && h.is_finite() && *w>0.0 && *h>0.0) else { return row; };
+        let Some(rect) = object.get("rect").and_then(Value::as_array).filter(|rect| rect.len()==4) else { return row; };
+        let Some(rect) = rect.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()
+            .filter(|rect| rect.iter().all(|n| n.is_finite()) && rect[2]>0.0 && rect[3]>0.0) else { return row; };
+        let bounds = [rect[0]/sw, rect[1]/sh, rect[2]/sw, rect[3]/sh];
+        if bounds.iter().all(|n| n.is_finite()) {
+            object.insert("normalized_bounds".into(), serde_json::json!(bounds));
+        }
+        row
+    }).collect()
+}
+
+pub fn add_normalized_bounds(json: &mut Value) {
+    let Some(rows) = json.get("elements").and_then(Value::as_array) else { return; };
+    let rows = rows_with_normalized_bounds(rows, json);
+    json["elements"] = Value::Array(rows);
 }
 
 /// Kinds a person taps; their label already names the text and icons inside.
@@ -306,6 +342,9 @@ fn hidden_summary(hidden: &[String], out: &mut Vec<String>) {
 
 /// The blocks around the rows that a model should still see, compactly.
 fn extra_blocks(json: &Value, out: &mut Vec<String>) {
+    if json.get("read_mode").and_then(Value::as_str)==Some("bounded") {
+        out.push(format!("bounded native read: {} · partial view; missing rows do not prove absence or uniqueness",json.get("read_limits").unwrap_or(&Value::Null)));
+    }
     let mut partial_view = false;
     for key in ["scope", "filter"] {
         if let Some(block) = json.get(key).filter(|block| block.is_object()) {
@@ -370,13 +409,14 @@ pub fn elements_with_hidden(json: &Value, include_hidden: bool) -> Option<String
         return None;
     }
     let mut out = vec![format!(
-        "snapshot {snapshot} · {} rows (tap: element=#N + snapshot)",
-        rows.len()
+        "snapshot {snapshot} · {} rows ({})",
+        rows.len(), if json.get("action_refs")==Some(&Value::Bool(false)) {"diagnostic indexes; get a complete read before indexed input"} else {"tap: element=#N + snapshot"}
     )];
     if include_hidden && rows.iter().any(is_hidden) {
         out.push("hidden = off-screen or not drawn; scroll into view before acting".into());
     }
-    rows_block_with_hidden(rows, &mut out, include_hidden);
+    let normalized = rows_with_normalized_bounds(rows, json);
+    rows_block_with_hidden(&normalized, &mut out, include_hidden);
     extra_blocks(json, &mut out);
     Some(out.join("\n"))
 }
@@ -480,7 +520,8 @@ pub fn observed(json: &Value) -> Option<String> {
         out.push(format!("- {removed} removed · = {unchanged} unchanged"));
     } else if let Some(rows) = json.get("elements").and_then(Value::as_array) {
         out.push(format!("{} rows (no baseline: whole screen)", rows.len()));
-        rows_block(rows, &mut out);
+        let normalized = rows_with_normalized_bounds(rows, json);
+        rows_block(&normalized, &mut out);
     } else {
         return None;
     }
@@ -571,6 +612,7 @@ pub fn batch(json: &Value) -> Option<String> {
     head.push_str(&format!(" · {completed}/{total} steps · {applied} applied"));
     let mut out = vec![head];
     if let Some(steps) = steps {
+        out.extend(image_check_lines(json));
         let list = step_list(steps, true);
         if !list.is_empty() {
             out.push(format!("steps: {list}"));
@@ -695,6 +737,45 @@ pub fn flow_run(summary: &Value) -> Option<String> {
 /// observation and timing left to the structured copy), and the screen the
 /// batch ended on when the daemon observed one. `None` when the body is not a
 /// failed batch, so the caller keeps the raw JSON.
+/// Bounded state-check evidence remains visible when structured output is off
+/// or slim; never print values, labels or identifiers from this diagnostic.
+pub fn target_state_diagnostics(json: &Value) -> Option<String> {
+    let diagnostic = json.get("target_diagnostics")?;
+    let candidates = diagnostic.get("candidates")?.as_array()?;
+    let mut lines = vec!["target check (current tree indexes; read fresh elements before acting):".to_string()];
+    for candidate in candidates.iter().take(12) {
+        let Some(index) = candidate.get("index").and_then(Value::as_u64) else { continue; };
+        let kind: String = candidate.get("kind").and_then(Value::as_str).unwrap_or("").chars().take(40).collect();
+        let rect = candidate.get("rect").and_then(Value::as_array).filter(|rect| rect.len()==4)
+            .and_then(|rect| rect.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
+            .filter(|rect| rect.iter().all(|number| number.is_finite()));
+        let bounds = rect.map(|rect| format!(" rect=[{:.1},{:.1},{:.1},{:.1}]",rect[0],rect[1],rect[2],rect[3])).unwrap_or_default();
+        let checks = candidate.get("unproven").and_then(Value::as_array).map(|checks| checks.iter().take(4).filter_map(|check| {
+            let field=check.get("field").and_then(Value::as_str)?;
+            if !matches!(field,"value"|"focused"|"enabled"|"visible") {return None;}
+            let expected=check.get("expected").and_then(Value::as_bool).map(|value|value.to_string()).unwrap_or_else(||"requested".into());
+            let reason: String=check.get("reason").and_then(Value::as_str).unwrap_or("unavailable").chars().take(40).collect();
+            Some(format!("{field}={expected}: {reason}"))
+        }).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+        lines.push(format!("  #{index} [{kind}]{bounds} {}",if checks.is_empty() {"matches"} else {&checks}));
+    }
+    if let Some(omitted) = diagnostic.get("omitted").and_then(Value::as_u64).filter(|n|*n>0) {
+        lines.push(format!("  {omitted} more candidates omitted"));
+    }
+    Some(lines.join("\n"))
+}
+
+fn image_check_lines(json:&Value)->Vec<String> {
+    json.get("steps").and_then(Value::as_array).into_iter().flatten()
+        .filter(|step|step["kind"]=="assert_image").filter_map(|step| {
+            let observation=step.get("observation")?;
+            let index=step.get("index").and_then(Value::as_u64).map(|n|n+1).unwrap_or(0);
+            let fields=["read","matched","similarity","min_similarity","checked_region","matched_region","reason"]
+                .into_iter().filter_map(|key|observation.get(key).map(|value|format!("{key}={value}"))).collect::<Vec<_>>();
+            Some(format!("image step {index}: {}",fields.join(" ")))
+        }).collect()
+}
+
 pub fn failed_batch(json: &Value) -> Option<String> {
     if json.get("ok") != Some(&Value::Bool(false)) {
         return None;
@@ -706,8 +787,7 @@ pub fn failed_batch(json: &Value) -> Option<String> {
         .get("failed_step")
         .and_then(Value::as_u64)
         .map(|index| (index + 1).to_string())
-        .or_else(|| text(json, "failed_step"))
-        .unwrap_or_default();
+        .or_else(|| text(json, "failed_step"));
     let completed = text(json, "completed").unwrap_or_default();
     let applied = text(json, "applied_actions").unwrap_or_else(|| "0".to_string());
     let outcome = text(json, "batch_outcome")
@@ -719,8 +799,12 @@ pub fn failed_batch(json: &Value) -> Option<String> {
             .and_then(Value::as_u64)
             .map_or(0, |n| n as usize),
     );
+    // Privacy redaction deliberately withholds the failing step: do not
+    // invent an index or render an empty "step  of N".
+    let position = failed.map(|index| format!("step {index} of {total}"))
+        .unwrap_or_else(|| format!("step unavailable of {total}"));
     let mut head = format!(
-        "FAILED {error} · step {failed} of {total} · {completed} completed · {applied} applied · {outcome}"
+        "FAILED {error} · {position} · {completed} completed · {applied} applied · {outcome}"
     );
     match retry_safe {
         Some(true) => head.push_str(" · retry_safe"),
@@ -736,6 +820,8 @@ pub fn failed_batch(json: &Value) -> Option<String> {
             .collect::<Vec<_>>();
         if !facts.is_empty() { out.push(format!("app lifecycle: {}", facts.join(" · "))); }
     }
+
+    if let Some(diagnostics) = target_state_diagnostics(json) { out.push(diagnostics); }
 
     // A long text that stopped part-way: how far it got is the whole point.
     // `remaining_text` itself stays in the structured content.
@@ -759,6 +845,7 @@ pub fn failed_batch(json: &Value) -> Option<String> {
         };
         out.push(format!("text: {confirmed} of {total} characters typed, {uncertain} uncertain; {next}"));
     }
+    out.extend(image_check_lines(json));
     let list = step_list(steps, false);
     if !list.is_empty() {
         out.push(format!("steps: {list}"));
@@ -951,6 +1038,37 @@ pub fn found_label(json: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duplicate_targets_use_actual_viewport_and_preserve_snapshot_identity() {
+        let mut body = serde_json::json!({"ok":true,"snapshot":"original","screen":{"width":400,"height":800},
+            "elements":[{"index":7,"kind":"Button","label":"Close","rect":[20,40,40,80]},
+                {"index":12,"kind":"Button","label":"Close","rect":[320,640,40,80]},
+                {"index":19,"kind":"Button","label":"Next","rect":[1,2,3,4]}]});
+        add_normalized_bounds(&mut body);
+        assert_eq!(body["snapshot"], "original");
+        assert_eq!(body["elements"][0]["index"], 7);
+        assert_eq!(body["elements"][1]["rect"], serde_json::json!([320,640,40,80]));
+        assert_eq!(body["elements"][0]["normalized_bounds"], serde_json::json!([0.05,0.05,0.1,0.1]));
+        assert!(body["elements"][2].get("normalized_bounds").is_none());
+        let text = elements(&body).unwrap();
+        assert!(text.contains("bounds=[0.0500,0.0500,0.1000,0.1000]"), "{text}");
+        assert!(text.contains("bounds=[0.8000,0.8000,0.1000,0.1000]"), "{text}");
+        body["screen"]["width"] = 0.into();
+        add_normalized_bounds(&mut body);
+        assert!(body["elements"][0].get("normalized_bounds").is_none());
+        assert!(!elements(&body).unwrap().contains("bounds="));
+    }
+
+    #[test]
+    fn redacted_batch_failure_does_not_render_a_blank_step_number() {
+        let result = super::failed_batch(&serde_json::json!({
+            "ok": false, "error": "screen_private", "requested_steps": 2,
+            "steps": [], "retry_safe": true, "outcome": "not_sent"
+        })).unwrap();
+        assert!(result.contains("step unavailable of 2"), "{result}");
+        assert!(!result.contains("step  of"), "{result}");
+    }
+
     #[test]
     fn list_summaries_keep_uncertain_swipe_warning() {
         let report=serde_json::json!({"ok":false,"found":false,"rows":[],"pages":[],

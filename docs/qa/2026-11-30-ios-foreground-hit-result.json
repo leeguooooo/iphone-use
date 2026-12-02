@@ -1,0 +1,92 @@
+{
+  "scope": "simulator_only",
+  "production_base": "fc3e60428045df7c9a84adcf7864b1fbe0ad841a",
+  "runtime": "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+  "xcode": "Xcode 27.2\nBuild version 27B52",
+  "physical_device_acceptance": false,
+  "input": {
+    "run_id": "06b60569-8bd5-4533-a59d-51c900ed4d2b",
+    "passed": true,
+    "cases": [
+      {
+        "name": "input-500",
+        "passed": true,
+        "characters": 500,
+        "sha256": "c43a1b625b24cab8ef3f948d824e24c9268e260a03dde211618e22fa190b4f40",
+        "continuation_calls": 2,
+        "continuation_exercised": true,
+        "consumed_token_replay_checked": true
+      },
+      {
+        "name": "literal-private-unicode",
+        "passed": true,
+        "characters": 14,
+        "sha256": "2361926a3cb469d6c9236c5cdcb332f26f8c8cde774ca1667029d26cb2f85d7a",
+        "return_events": 0,
+        "continuation_calls": 0,
+        "replacement_from_middle": true
+      }
+    ],
+    "cleanup_errors": [],
+    "simulator_cleanup": {
+      "passed": true,
+      "shutdown_attempts": 1,
+      "delete_attempts": 1,
+      "observations": [
+        "Booted",
+        "Shutdown",
+        "absent"
+      ],
+      "commands": [
+        {
+          "action": "shutdown",
+          "state": "client_completed"
+        },
+        {
+          "action": "delete",
+          "state": "client_completed"
+        }
+      ],
+      "final_state": "absent"
+    },
+    "native_active_app": {
+      "name": "",
+      "processArguments": {
+        "args": [],
+        "env": {}
+      },
+      "bundleId": "com.leeguoo.iphone-use.state-oracle",
+      "pid": 36614
+    },
+    "independent_fixture_pid": 36614,
+    "daemon_sha256": "1c8c302e4950075043997608418b258137231715b21c77cac30519d2e2cd8a50",
+    "mcp_sha256": "3be8da9466e27a7f6b43b8f59845ab9326f8bdad807993a462bfd98310ff9806"
+  },
+  "working_source_sha256": {
+    "runner/IPhoneUseRunner/IPhoneUseRunnerUITests/IPURBridge.m": "f601ccac17e43995c89305ebe8e0362d97ef7d511f83676584843f54fe3350f9"
+  },
+  "safari": {
+    "run_id": "cc3384db-f7ab-4c56-868e-147dd1808187",
+    "script_sha256": "c84c59aa67c0cb8c59a695f4ce927108b4c9f07ccd63b7377938ace902a5a99f",
+    "runner_binary_sha256": "f9d0c889bb68e8f05ad888c4265be9064ee6cf99c27f7f1acc9a881c9dc2e09c",
+    "daemon_sha256": "1c8c302e4950075043997608418b258137231715b21c77cac30519d2e2cd8a50",
+    "mcp_sha256": "3be8da9466e27a7f6b43b8f59845ab9326f8bdad807993a462bfd98310ff9806",
+    "passed": true,
+    "native_alert_posts_logged": 12,
+    "native_source_diagnostic": {
+      "http_status": 200,
+      "pid": "37363",
+      "coverage_complete": "1",
+      "markers": [
+        {
+          "type": "XCUIElementTypeOther",
+          "rawIdentifier": "SFDialogView"
+        },
+        {
+          "type": "XCUIElementTypeStaticText",
+          "rawIdentifier": "SFDialogViewMessageText"
+        }
+      ]
+    }
+  }
+}

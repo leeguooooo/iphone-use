@@ -1043,6 +1043,16 @@ async fn diagnose_failure(
     }
 
     let observation = result.get("observation");
+    if step["kind"] == "assert_image" {
+        diagnosis["budget_ms"]=0.into();
+        diagnosis["observable"]=observation.and_then(|v|v.get("read")).cloned().unwrap_or(false.into());
+        diagnosis["error"]=result.get("error").cloned().unwrap_or("image_unreadable".into());
+        for key in ["similarity","min_similarity","checked_region","matched_region","reason"] {
+            if let Some(value)=observation.and_then(|v|v.get(key)) {diagnosis[key]=value.clone();}
+        }
+        return Some(diagnosis);
+    }
+
     // Compact element output omits default flags and cannot resolve the
     // provider uncertainty explicitly reported by this failed expectation.
     let indexes = |key: &str| -> Vec<u64> {
@@ -1810,6 +1820,30 @@ mod tests {
             }
         });
         (format!("http://{address}"), task, request_rx)
+    }
+
+    #[tokio::test]
+    async fn image_failure_diagnosis_uses_only_existing_scores_without_reading_screen() {
+        let steps=serde_json::json!([{"kind":"assert_image","expect":{"reference_png":"PRIVATE_TEMPLATE"}}]);
+        let result=serde_json::json!({"ok":false,"failed_step":0,"error":"image_mismatch",
+            "observation":{"read":true,"similarity":0.3,"checked_region":[0.1,0.2,0.3,0.4],"reason":"pixels_differ"}});
+        let diagnostic=super::diagnose_failure(Some(&steps),&result,&crate::client::DaemonClient::new("http://127.0.0.1:9",None)).await.unwrap();
+        assert_eq!(diagnostic["error"],"image_mismatch");assert_eq!(diagnostic["reason"],"pixels_differ");
+        assert_eq!(diagnostic["similarity"],0.3);assert_eq!(diagnostic["budget_ms"],0);
+        assert!(!diagnostic.to_string().contains("PRIVATE_TEMPLATE"));
+    }
+
+    #[test]
+    fn saved_canvas_flow_preserves_image_guard_before_coordinate_action() {
+        use base64::Engine;
+        let reference=base64::engine::general_purpose::STANDARD.encode(include_bytes!("../tests/fixtures/synthetic-canvas-reference.png"));
+        let document=serde_json::json!({"version":1,"name":"canvas-guard","steps":[
+            {"kind":"assert_image","expect":{"reference_png":reference,"region":[0.1,0.2,0.3,0.4]}},
+            {"kind":"tap","x":0.5,"y":0.5}]});
+        let flow=super::parse_flow(document.to_string().as_bytes(),"synthetic canvas flow");
+        let flow=flow.unwrap();
+        assert_eq!(flow.step_templates[0]["kind"],"assert_image");
+        assert_eq!(flow.step_templates[0]["expect"]["reference_png"],reference);
     }
 
     #[test]

@@ -27,8 +27,8 @@
 //!   testmanagerd connection that started it, i.e. as long as the launcher
 //!   process. Launched over USB it ends when the cable is pulled (iPhone 12
 //!   mini, iOS 15.4.1); launched over Wi-Fi it keeps running with no cable. So
-//!   setup launches over Wi-Fi whenever the phone's lockdownd answers on its
-//!   LAN address, and over USB otherwise.
+//!   when USB is also available, setup prefers Wi-Fi only after the paired
+//!   image-mounter path answers on the phone's LAN address.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -335,6 +335,26 @@ pub enum Mount {
     /// remount: only restarting the phone helps.
     NeedsReboot,
     Failed(String),
+}
+
+/// With a physical cable available, only commit to a Wi-Fi launch after the
+/// selected phone answers the image-service probe. Off cable, let mount
+/// report the real Wi-Fi failure rather than selecting a nonexistent USB path.
+pub fn select_launch_host(
+    launcher: &Path,
+    udid: &str,
+    wifi: Option<String>,
+    on_usb: bool,
+) -> Option<String> {
+    wifi.filter(|host| {
+        if !on_usb {
+            return true;
+        }
+        let mut args = vec!["probe-mounter".to_string()];
+        args.extend(target_args(udid, Some(host)));
+        let (_, code) = run_launcher(launcher, &args, Duration::from_secs(15));
+        code == Some(0)
+    })
 }
 
 /// Mount the Developer Disk Image unless one is, and prove testmanagerd
@@ -915,6 +935,38 @@ mod tests {
         assert_eq!(usb, ["launch", "--udid", "00008101-000409443404001E", "--bundle-id", "com.leeguoo.iphone-use.runner.6zpxg4kvvs.xctrunner"]);
         let wifi = launch_argv("U", Some("192.168.0.59"), "b");
         assert_eq!(wifi, ["launch", "--udid", "U", "--host", "192.168.0.59", "--bundle-id", "b.xctrunner"]);
+    }
+
+    #[test]
+    fn cable_fallback_requires_a_successful_wifi_image_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("launcher");
+        let calls = dir.path().join("launcher.calls");
+        std::fs::write(
+            &launcher,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.calls"
+test -f "$0.ready"
+"#,
+        ).unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let available_wifi = Some("192.0.2.130".to_string());
+        // iOS 16.5 regression: a cached Wi-Fi address accepts TCP, but its
+        // developer image service does not answer. Choose the attached cable.
+        assert_eq!(select_launch_host(&launcher, "IX", available_wifi.clone(), true), None);
+        let expected = "probe-mounter --udid IX --host 192.0.2.130\n";
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected);
+
+        // With no cable, there is no fallback; an explicit USB configuration
+        // supplies no Wi-Fi candidate. Neither case needs the extra probe.
+        assert_eq!(select_launch_host(&launcher, "IX", available_wifi.clone(), false), available_wifi);
+        assert_eq!(select_launch_host(&launcher, "IX", None, true), None);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected);
+        std::fs::write(launcher.with_extension("ready"), "").unwrap();
+        assert_eq!(select_launch_host(&launcher, "IX", available_wifi.clone(), true), available_wifi);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected.repeat(2));
     }
 
     #[test]

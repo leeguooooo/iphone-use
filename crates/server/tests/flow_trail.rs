@@ -67,7 +67,7 @@ fn launches_name_flows_offer_a_draft_and_flow_runs_stay_out_of_it() {
             }
             Some((Duration::ZERO, r#"{"value":null}"#.to_string()))
         });
-        let state = build_state_with_runner(runner.url());
+        let state = support::fixture_with_installed_apps(build_state_with_runner(runner.url()), &["com.example.notes", "com.example.todo"]);
 
         // Entering an app that has flows names them in the same response.
         let (status, json) = call(&state, "POST", "/agent/actions", &batch("com.example.notes", 0), false).await;

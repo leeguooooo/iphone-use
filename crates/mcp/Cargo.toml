@@ -1,6 +1,6 @@
 [package]
 name = "iphone-use-mcp"
-version = "0.28.1"
+version = "0.29.4"
 edition = "2021"
 license-file = "../../LICENSE"
 description = "MCP stdio server that wraps the iphone-use daemon's agent HTTP API"
@@ -17,13 +17,13 @@ path = "src/main.rs"
 # Renamed: a dependency called `core` shadows std's `core` in derive macros.
 iu_core = { package = "core", path = "../core", features = ["schema"] }
 # MCP protocol — official Rust SDK.
-# Version 1.7.0 (stable as of 2026-06).  Features:
+# 3.9 is the floor: RUSTSEC-2026-0462 is fixed there.  Features:
 #   server        — ServerHandler trait + tool routing macros (default-on)
 #   macros        — #[tool], #[tool_router] proc-macro (default-on)
 #   transport-io  — tokio stdio transport for the MCP stdio server mode
 #   schemars      — JSON Schema generation for tool parameter types
 #   transport-streamable-http-server — `--listen`: MCP over streamable HTTP
-rmcp = { version = "1.7.0", features = ["server", "macros", "transport-io", "schemars", "transport-streamable-http-server"] }
+rmcp = { version = "3.9", features = ["server", "macros", "transport-io", "schemars", "transport-streamable-http-server"] }
 schemars = "1.2"
 
 # HTTP client — same version / features as crates/server so the workspace
@@ -31,7 +31,7 @@ schemars = "1.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # `--listen` serves rmcp's streamable HTTP service; same axum as crates/server.
-axum = "0.7"
+axum = "0.8"
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
@@ -47,7 +47,7 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 
 # Base64 encode for PNG → MCP image content
-base64 = "0.22"
+base64 = "0.23"
 
 # Registry checksums (flow update verifies every file against index.json)
 sha2 = "0.11"

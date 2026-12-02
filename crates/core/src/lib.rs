@@ -4,10 +4,12 @@
 extern crate std as core;
 
 pub mod auth;
+pub mod owner_process;
 pub mod clock;
 pub mod control;
 pub mod drag;
 pub mod home_layout;
+pub mod pinch;
 pub mod env;
 pub mod progress;
 pub mod runner_auth;
@@ -18,3 +20,7 @@ pub mod match_ordinal;
 
 /// Maximum duration of the single observation selected by a tree wait timeout of zero.
 pub const SINGLE_READ_WAIT_BUDGET_MS: u64 = 500;
+
+pub mod image_assertion;
+
+pub mod element_read;
