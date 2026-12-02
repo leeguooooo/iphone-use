@@ -1640,6 +1640,90 @@ phone. Pick the matching variant or record one (`health/export-all-zh-cn`).
 `--confirm` / `confirm=true`; confirm only after the user approved the exact
 target and inputs.
 
+
+### Finding a target: `locate_image`, `tap_at`, drag `at`
+
+`assert_image` checks one fixed region. When the camera moves, a target is
+somewhere else; search for it on the current frame instead of reusing old
+coordinates:
+
+```json
+{"steps":[
+  {"kind":"locate_image","bind":"hive","expect":{
+    "reference_png":"<base64 crop of one beehive>","frame_width":1600,
+    "region":[0.0,0.3,0.6,0.7],"min_similarity":0.9}},
+  {"kind":"tap_at","at":"hive"},
+  {"kind":"assert_image","expect":{"reference_png":"<crop of the green selection>","region":[0.1,0.3,0.5,0.6]}},
+  {"kind":"drag","points":[{"at":"hive"},{"x":0.72,"y":0.41}],"hold_ms":500,"duration_ms":400}
+]}
+```
+
+`frame_width` is the pixel width of the full screenshot the reference was cut
+from; the reference is scaled to the live frame. Exactly one candidate in the
+region binds its centre to `bind`; later `tap_at` steps and drag
+`points[].at` in the same batch use it. No candidate stops with
+`locate_not_found`, several with `locate_ambiguous`. Either way the next input
+is not sent and the observation lists up to 8 normalized candidates
+(`x`, `y`, `similarity`), the frame size and its `orientation`. Narrow the
+region until the target is unique. A name is valid only inside its batch.
+
+With `count` instead of `bind` the step checks that exactly that many copies
+are in the region (`locate_count_mismatch` otherwise). Use it to verify a
+saved layout after reopening (`"count":6` in the target area).
+
+Saved flows need `"allow_vision": true` to contain `locate_image`: set it only
+when the task allows reading the screen's pixels.
+
+## Guarded gestures: target app, orientation, preconditions
+
+`/agent/actions` takes two optional batch fields:
+
+- `expect_app` (bundle id): before every touch or text action (tap, drag,
+  swipe, longpress, pinch, scroll, type, key, back, ...) the foreground app is
+  read. If another app is in front (the game fell back to the home screen, a
+  call took over), that step and every later one are not sent; the failure is
+  `app_changed` with `expected_app`, `app`, `failed_step`, `completed` and
+  `applied_actions` (how far the batch got). `launch_app`, `home`, `open_url`,
+  shortcuts and system alerts are exempt. A foreground that cannot be read
+  fails as `foreground_unverified`.
+- `expect_orientation` (`portrait`/`landscape`): checked once before the first
+  step; a mismatch sends nothing (`orientation_changed`).
+
+A saved flow sends `expect_app` = its `app` when it sets `"guard_app": true`.
+It sends `expect_orientation` when a point input says how it was measured.
+
+In a flow, a gesture can carry its precondition: `"require"` on `tap`,
+`tap_at`, `tap_locator`, `longpress`, `swipe` or `drag` is a `wait_for`,
+`assert_image` or `locate_image` step that runs right before it. A `wait_for`
+there defaults to `timeout_ms: 0` (one read). If it fails the gesture is not
+sent. Example: drag only while the green selection marker shows:
+
+```json
+{"kind":"drag","points":[{"at":"hive"},{"input":"spot"}],
+ "require":{"kind":"assert_image","expect":{"reference_png":"<marker>","region":[0.1,0.3,0.5,0.6]}}}
+```
+
+The batch then has more steps than the flow; the run result adds
+`flow_step_of` (flow step of every batch step) and `failed_flow_step`.
+
+## Save, reopen and verify as separate runs
+
+A delivered gesture only means the phone received the touch. For a change that
+has to persist (a game layout):
+
+1. One flow moves things (`locate_image` → `tap_at` → `require` → `drag`).
+2. A separate flow saves (`tap_locator`/`tap` the save button, then `wait_for`
+   or `assert_image` for the saved state).
+3. A separate flow reopens the screen and checks the result (`locate_image`
+   with `count` in the source and target regions, `assert_image` for the
+   shape).
+
+If a save's outcome is unknown (`outcome_unknown`, a timeout, the app was
+closed), run the verify flow first and act on what it finds; never replay the
+moves blindly, or the same objects are moved twice. Game rules (which object,
+which wall, the ring, the radius) belong in the task's flows, not in the tool.
+See `examples/flows/layout-*.json`.
+
 ### Flow v1 format
 
 ```json
@@ -1665,11 +1749,20 @@ target and inputs.
 
 Top-level fields are closed (unknown fields are rejected): `version, name,
 description, inputs, steps, app, category, risk, locale, tags, verified_on,
-app_version_min, example_inputs`. Step kinds: `tap, longpress, multi_longpress, pinch, swipe, drag,
-tap_label, tap_locator, type, key, shortcut, scroll, launch_app, back, alert,
-picker, wait_for, pause`. `wait_for.expect` takes `application`, `present[]`,
-`absent[]`. Only a `type` step may reference an input (`"input":"name"`), and
-every declared input must be used. New fields wait for a client release before
+app_version_min, example_inputs, outputs, guard_app, allow_vision`. Step kinds:
+`tap, tap_at, longpress, multi_longpress, pinch, swipe, drag, tap_label,
+tap_locator, type, key, shortcut, scroll, launch_app, back, alert, picker,
+wait_for, assert_image, locate_image, pause`. `wait_for.expect` takes
+`application`, `present[]`, `absent[]`.
+
+Inputs are `"type":"string"` or `"type":"point"`. A `type` step references a
+string input (`"input":"name"`); a `tap` or `longpress` step, or a drag
+point, references a point input the same way instead of `x`/`y`. A point value
+is `x,y` or `{"x":0.31,"y":0.62,"orientation":"landscape","source":"shot-17",
+"captured_at_ms":1764650000000}` (normalized, top-left origin). A point input
+may set `max_age_ms`; older values (or values without `captured_at_ms`) are
+refused before anything is sent. `source` is echoed under `points` in the run
+result. Every declared input must be used. New fields wait for a client release before
 they can enter the registry.
 
 ### Outputs: flows that return data

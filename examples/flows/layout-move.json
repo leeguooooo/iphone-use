@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "app": "com.example.game",
+  "category": "games",
+  "guard_app": true,
+  "name": "Layout: move one object",
+  "risk": "side_effect",
+  "allow_vision": true,
+  "description": "Template. Find one object in the source area, select it, and drag it to a passed-in spot only while the selection marker shows. Replace every reference_png with crops from your own screenshots.",
+  "inputs": {
+    "spot": {
+      "type": "point",
+      "description": "target spot measured on the current screen",
+      "max_age_ms": 60000
+    }
+  },
+  "steps": [
+    {
+      "kind": "locate_image",
+      "bind": "item",
+      "expect": {
+        "reference_png": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABR0lEQVR4nBXMIUItIQBAUbPFYiZbKGayhfLyZAvFTLZQXmYH7IAdsAN2wDZ+8Z8JJ9778vLy+vdGIJLIXBQqjc5gstgc9AYEIonMRaHS6Awmi815vQfvBgQiicxFodLoDCaLzXm/B8GAQCSRuShUGp3BZLE54R58GBCIJDIXhUqjM5gsNufjHnwaEIgkMheFSqMzmCw25/MeJAMCkUTmolBpdAaTxeake/BlQCCSyFwUKo3OYLLYnK978Pj390YgksgPAwqVRmcwWWzO4x5cBgQiiXwZUKg0OoPJYnOue/BtQCCSyN8GFCqNzmCy2Jzve/BjQCCSyD8GFCqNzmCy2Jyfe1ANCEQSuRpQqDQ6g8lic+o9+DUgEEnkXwMKlUZnMFlszu89eBoQiCTy04BCpdEZTBab87wH3YBAJJG7AYVKozOYLDaH//RM6hAEktCQAAAAAElFTkSuQmCC",
+        "frame_width": 1600,
+        "region": [
+          0.0,
+          0.3,
+          0.5,
+          0.7
+        ],
+        "min_similarity": 0.9
+      }
+    },
+    {
+      "kind": "tap_at",
+      "at": "item",
+      "after_ms": 300
+    },
+    {
+      "kind": "drag",
+      "hold_ms": 500,
+      "duration_ms": 400,
+      "require": {
+        "kind": "assert_image",
+        "expect": {
+          "reference_png": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABR0lEQVR4nBXMIUItIQBAUbPFYiZbKGayhfLyZAvFTLZQXmYH7IAdsAN2wDZ+8Z8JJ9778vLy+vdGIJLIXBQqjc5gstgc9AYEIonMRaHS6Awmi815vQfvBgQiicxFodLoDCaLzXm/B8GAQCSRuShUGp3BZLE54R58GBCIJDIXhUqjM5gsNufjHnwaEIgkMheFSqMzmCw25/MeJAMCkUTmolBpdAaTxeake/BlQCCSyFwUKo3OYLLYnK978Pj390YgksgPAwqVRmcwWWzO4x5cBgQiiXwZUKg0OoPJYnOue/BtQCCSyN8GFCqNzmCy2Jzve/BjQCCSyD8GFCqNzmCy2Jyfe1ANCEQSuRpQqDQ6g8lic+o9+DUgEEnkXwMKlUZnMFlszu89eBoQiCTy04BCpdEZTBab87wH3YBAJJG7AYVKozOYLDaH//RM6hAEktCQAAAAAElFTkSuQmCC",
+          "region": [
+            0.0,
+            0.3,
+            0.5,
+            0.7
+          ],
+          "min_similarity": 0.9
+        }
+      },
+      "points": [
+        {
+          "at": "item"
+        },
+        {
+          "input": "spot"
+        }
+      ]
+    }
+  ]
+}

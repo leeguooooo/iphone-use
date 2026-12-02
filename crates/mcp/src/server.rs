@@ -346,8 +346,13 @@ pub struct RunStepsParams {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PhoneDragPoint {
-    pub x: f64,
-    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    /// Instead of x/y: the name an earlier `locate_image` step bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
     #[serde(default)]
     pub dwell_ms: u64,
 }
@@ -600,6 +605,25 @@ pub enum PhoneStep {
     },
     /// Check a fresh fixed screen region against a PNG reference before later input.
     AssertImage { expect: iu_core::image_assertion::ImageAssertion },
+    /// Find a PNG reference inside a region of one fresh frame; exactly one
+    /// match binds its centre to `bind` for later `tap_at` / drag `points[].at`.
+    /// No match or several stop the batch with the candidates; nothing after is sent.
+    /// With `count` (1..8) and no `bind` it only checks that exactly that
+    /// many copies are there (a verification after save).
+    LocateImage {
+        expect: iu_core::image_assertion::ImageLocate,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+    },
+    /// Tap the point an earlier `locate_image` step in this batch bound.
+    TapAt {
+        at: String,
+        /// Pause after this step, ms.
+        #[serde(default)]
+        after_ms: u64,
+    },
     /// Fixed pause, 1..3000 ms; prefer `wait_for`.
     Pause { ms: u64 },
 }
@@ -4153,6 +4177,12 @@ fn url_has_scheme(url: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+fn valid_bind_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::Value, String> {
     const MAX_STEPS: usize = 24;
     const MAX_AFTER_MS: u64 = 3_000;
@@ -4172,6 +4202,7 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
 
     let mut encoded = Vec::with_capacity(steps.len());
     let mut declared_wait_ms = 0_u64;
+    let mut bound: Vec<String> = Vec::new();
     for (index, step) in steps.into_iter().enumerate() {
         let mut action_step = |action: serde_json::Value, after_ms: u64| {
             declared_wait_ms = declared_wait_ms.saturating_add(after_ms);
@@ -4319,9 +4350,23 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                     if [x1, y1, x2, y2].iter().any(Option::is_some) {
                         return Err(format!("steps[{index}] drag needs either points or x1/y1/x2/y2, not both; no action was sent"));
                     }
+                    for point in &points {
+                        if point.at.is_some() == (point.x.is_some() || point.y.is_some())
+                            || point.at.is_none() && (point.x.is_none() || point.y.is_none())
+                        {
+                            return Err(format!("steps[{index}] every drag point needs x and y, or at; no action was sent"));
+                        }
+                    }
+                    if let Some(at) = points.iter().filter_map(|point| point.at.as_ref()).find(|at| !bound.contains(at)) {
+                        return Err(format!("steps[{index}] drag point at {at:?} is not bound by an earlier locate_image step; no action was sent"));
+                    }
+                    let refs = points.iter().any(|point| point.at.is_some());
                     let action = serde_json::json!({"type":"drag","points":points,"hold_ms":hold_ms,"duration_ms":duration_ms});
-                    iu_core::drag::Path::parse(&action)
-                        .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
+                    // Bound points are checked by the daemon once they resolve.
+                    if !refs {
+                        iu_core::drag::Path::parse(&action)
+                            .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
+                    }
                     action_step(action, after_ms)
                 } else {
                     let (Some(x1), Some(y1), Some(x2), Some(y2)) = (x1, y1, x2, y2) else {
@@ -4700,6 +4745,30 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
             PhoneStep::AssertImage { expect } => {
                 expect.validate().map_err(|hint|format!("steps[{index}]: {hint}; no action was sent"))?;
                 serde_json::json!({"kind":"assert_image","expect":expect})
+            }
+            PhoneStep::LocateImage { expect, bind, count } => {
+                expect.validate().map_err(|hint|format!("steps[{index}]: {hint}; no action was sent"))?;
+                match (&bind, count) {
+                    (Some(bind), None | Some(1)) => {
+                        if !valid_bind_name(bind) {
+                            return Err(format!("steps[{index}].bind must be 1-64 ASCII letters, digits, '-' or '_'; no action was sent"));
+                        }
+                        bound.push(bind.clone());
+                    }
+                    (None, Some(1..=8)) => {}
+                    _ => return Err(format!("steps[{index}] locate_image needs bind (one target) or count 1..8 (a check), not both; no action was sent")),
+                }
+                let mut step = serde_json::json!({"kind":"locate_image","expect":expect});
+                if let Some(bind) = bind { step["bind"] = bind.into(); }
+                if let Some(count) = count { step["count"] = count.into(); }
+                step
+            }
+            PhoneStep::TapAt { at, after_ms } => {
+                validate_after(after_ms)?;
+                if !bound.contains(&at) {
+                    return Err(format!("steps[{index}] tap_at {at:?} is not bound by an earlier locate_image step; no action was sent"));
+                }
+                action_step(serde_json::json!({"type":"tap","at":at}), after_ms)
             }
             PhoneStep::Pause { ms } => {
                 if ms == 0 || ms > MAX_AFTER_MS {

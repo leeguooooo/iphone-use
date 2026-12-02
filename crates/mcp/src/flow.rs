@@ -72,6 +72,15 @@ struct FlowDocument {
     /// `outputs.rs`). Makes a read task return data, not just "done".
     #[serde(default)]
     outputs: BTreeMap<String, crate::outputs::FlowOutput>,
+    /// Every touch is sent only while `app` is in front. When the app is
+    /// replaced (it fell back to the home screen, another app opened), the
+    /// remaining gestures are not sent and the receipt says how far it got.
+    #[serde(default)]
+    guard_app: bool,
+    /// The task allows reading the screen's pixels to find targets
+    /// (`locate_image`). Without it such steps are refused.
+    #[serde(default)]
+    allow_vision: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -83,6 +92,9 @@ pub struct FlowInputDefinition {
     pub description: Option<String>,
     #[serde(default = "default_required")]
     pub required: bool,
+    /// `point` only: refuse a value whose `captured_at_ms` is older than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_ms: Option<u64>,
 }
 
 /// Risk class of a flow. Missing metadata is treated as `Unknown`, which is
@@ -188,6 +200,8 @@ pub struct ValidatedFlow {
     pub inputs: BTreeMap<String, FlowInputDefinition>,
     pub step_templates: Vec<serde_json::Value>,
     pub outputs: BTreeMap<String, crate::outputs::FlowOutput>,
+    /// Send `expect_app` = `meta.app` with every run (see `FlowDocument`).
+    pub guard_app: bool,
 }
 
 impl ValidatedFlow {
@@ -325,11 +339,14 @@ fn validate_input_definitions(inputs: &BTreeMap<String, FlowInputDefinition>) ->
                  {MAX_INPUT_NAME_CHARS} ASCII letters, digits, '-' or '_'"
             );
         }
-        if definition.kind != "string" {
+        if definition.kind != "string" && definition.kind != "point" {
             bail!(
-                "flow input {name:?} has unsupported type {:?}; expected \"string\"",
+                "flow input {name:?} has unsupported type {:?}; expected \"string\" or \"point\"",
                 definition.kind
             );
+        }
+        if definition.max_age_ms.is_some() && definition.kind != "point" {
+            bail!("flow input {name:?}: max_age_ms applies only to type \"point\"");
         }
         if definition.description.as_ref().is_some_and(|description| {
             description.chars().count() > MAX_INPUT_DESCRIPTION_CHARS
@@ -342,6 +359,11 @@ fn validate_input_definitions(inputs: &BTreeMap<String, FlowInputDefinition>) ->
         }
     }
     Ok(())
+}
+
+fn uses_locate_image(step: &serde_json::Value) -> bool {
+    step.get("kind").and_then(serde_json::Value::as_str) == Some("locate_image")
+        || step.get("require").is_some_and(uses_locate_image)
 }
 
 fn referenced_input(step: &serde_json::Value) -> Result<Option<&str>> {
@@ -365,12 +387,81 @@ fn referenced_input(step: &serde_json::Value) -> Result<Option<&str>> {
         .ok_or_else(|| anyhow::anyhow!("a kind=\"type\" step input must be a non-empty string"))
 }
 
+/// A `point` input's value: where a target was found on an earlier screen.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PointValue {
+    pub x: f64,
+    pub y: f64,
+    /// `portrait` or `landscape` of the frame the point was measured on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<String>,
+    /// Free text naming that frame (a screenshot id), echoed in the receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// When that frame was taken, unix ms; checked against `max_age_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at_ms: Option<u64>,
+}
+
+/// Parse `{"x":..,"y":..,...}` or the short `x,y`.
+pub fn parse_point_value(name: &str, raw: &str, definition: &FlowInputDefinition, now_ms: u64) -> Result<PointValue> {
+    let trimmed = raw.trim();
+    let point = if trimmed.starts_with('{') {
+        serde_json::from_str::<PointValue>(trimmed)
+            .with_context(|| format!("flow input {name:?} must be a point {{\"x\":0..1,\"y\":0..1,\"orientation\"?,\"source\"?,\"captured_at_ms\"?}}"))?
+    } else {
+        let (x, y) = trimmed
+            .split_once(',')
+            .ok_or_else(|| anyhow::anyhow!("flow input {name:?} must be a point: x,y or a JSON object"))?;
+        PointValue {
+            x: x.trim().parse().with_context(|| format!("flow input {name:?} x"))?,
+            y: y.trim().parse().with_context(|| format!("flow input {name:?} y"))?,
+            orientation: None,
+            source: None,
+            captured_at_ms: None,
+        }
+    };
+    if ![point.x, point.y].iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+        bail!("flow input {name:?} point x/y must be normalized 0..1; no action was sent");
+    }
+    if point.orientation.as_deref().is_some_and(|o| o != "portrait" && o != "landscape") {
+        bail!("flow input {name:?} orientation must be portrait or landscape");
+    }
+    if let Some(max_age) = definition.max_age_ms {
+        let Some(at) = point.captured_at_ms else {
+            bail!("flow input {name:?} needs captured_at_ms (max_age_ms {max_age}); no action was sent");
+        };
+        if now_ms.saturating_sub(at) > max_age {
+            bail!("flow input {name:?} was measured {} ms ago, older than max_age_ms {max_age}: locate it again on the current screen; no action was sent", now_ms.saturating_sub(at));
+        }
+    }
+    Ok(point)
+}
+
+/// Steps after `require` expansion and input substitution, plus what the
+/// run request must carry for them.
+#[derive(Debug, Default)]
+pub struct Materialized {
+    pub steps: Vec<serde_json::Value>,
+    /// Template index of every expanded step (a `require` shares its step's).
+    pub origins: Vec<usize>,
+    /// Orientation every passed-in point was measured in.
+    pub orientation: Option<String>,
+    /// Points used, by input name, for the receipt.
+    pub points: BTreeMap<String, PointValue>,
+}
+
 fn materialize_steps(
     templates: &[serde_json::Value],
     definitions: &BTreeMap<String, FlowInputDefinition>,
     values: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<PhoneStep>> {
-    materialize(templates, definitions, values)?
+    to_phone_steps(materialize_full(templates, definitions, values)?.steps)
+}
+
+fn to_phone_steps(steps: Vec<serde_json::Value>) -> Result<Vec<PhoneStep>> {
+    steps
         .into_iter()
         .enumerate()
         .map(|(index, step)| {
@@ -387,24 +478,115 @@ pub fn materialize_step_values(
     definitions: &BTreeMap<String, FlowInputDefinition>,
     values: &BTreeMap<String, String>,
 ) -> Result<Vec<serde_json::Value>> {
-    materialize(templates, definitions, Some(values))
+    Ok(materialize_full(templates, definitions, Some(values))?.steps)
 }
 
-fn materialize(
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+pub fn materialize_full(
     templates: &[serde_json::Value],
     definitions: &BTreeMap<String, FlowInputDefinition>,
     values: Option<&BTreeMap<String, String>>,
-) -> Result<Vec<serde_json::Value>> {
+) -> Result<Materialized> {
+    let now = unix_ms();
     let mut referenced = BTreeSet::new();
-    let mut steps = Vec::with_capacity(templates.len());
+    let mut out = Materialized::default();
+    // The value of input `name` as a point (validation uses the centre).
+    let point_of = |name: &str, index: usize, referenced: &mut BTreeSet<String>, out: &mut Materialized| -> Result<Option<(f64, f64)>> {
+        let definition = definitions.get(name).ok_or_else(|| {
+            anyhow::anyhow!("steps[{index}] references undefined flow input {name:?}")
+        })?;
+        if definition.kind != "point" {
+            bail!("steps[{index}] uses input {name:?} as a point but it is type {:?}", definition.kind);
+        }
+        referenced.insert(name.to_string());
+        // Validation without values: a distinct stand-in per input, so a
+        // drag between two inputs is not a zero-length path.
+        let Some(values) = values else {
+            let position = definitions.keys().position(|key| key == name).unwrap_or(0) as f64;
+            let spread = 0.1 + 0.8 * position / definitions.len().max(1) as f64;
+            return Ok(Some((spread, spread)));
+        };
+        let Some(raw) = values.get(name) else {
+            if definition.required {
+                bail!("missing required flow input {name:?}; no action was sent");
+            }
+            return Ok(None);
+        };
+        let point = parse_point_value(name, raw, definition, now)?;
+        if let Some(orientation) = &point.orientation {
+            match &out.orientation {
+                Some(seen) if seen != orientation => bail!("point inputs were measured in different orientations; no action was sent"),
+                _ => out.orientation = Some(orientation.clone()),
+            }
+        }
+        let xy = (point.x, point.y);
+        out.points.insert(name.to_string(), point);
+        Ok(Some(xy))
+    };
     for (index, template) in templates.iter().enumerate() {
         let mut materialized = template.clone();
-        if let Some(name) = referenced_input(template)
+        if let Some(object) = materialized.as_object_mut() {
+            if let Some(mut require) = object.remove("require") {
+                let kind = object.get("kind").and_then(serde_json::Value::as_str).unwrap_or_default();
+                if !matches!(kind, "tap" | "tap_at" | "longpress" | "drag" | "swipe" | "tap_locator") {
+                    bail!("steps[{index}]: require is accepted on tap, tap_at, tap_locator, longpress, swipe and drag, not {kind:?}");
+                }
+                let rkind = require.get("kind").and_then(serde_json::Value::as_str).unwrap_or_default();
+                if !matches!(rkind, "wait_for" | "assert_image" | "locate_image") {
+                    bail!("steps[{index}].require must be a wait_for, assert_image or locate_image step");
+                }
+                // A precondition checks the screen once; it does not wait.
+                if rkind == "wait_for" {
+                    if let Some(r) = require.as_object_mut() {
+                        r.entry("timeout_ms").or_insert(serde_json::json!(0));
+                    }
+                }
+                out.steps.push(require);
+                out.origins.push(index);
+            }
+        }
+        let kind = materialized.get("kind").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+        if matches!(kind.as_str(), "tap" | "longpress") && materialized.get("input").is_some() {
+            let object = materialized.as_object_mut().expect("has input");
+            if object.contains_key("x") || object.contains_key("y") {
+                bail!("steps[{index}] uses either input or x/y, never both");
+            }
+            let name = object.remove("input").and_then(|v| v.as_str().map(str::to_string))
+                .filter(|n| !n.is_empty()).ok_or_else(|| anyhow::anyhow!("steps[{index}].input must name a point input"))?;
+            match point_of(&name, index, &mut referenced, &mut out)? {
+                Some((x, y)) => { object.insert("x".into(), x.into()); object.insert("y".into(), y.into()); }
+                None => bail!("steps[{index}] needs point input {name:?}; no action was sent"),
+            }
+        } else if kind == "drag" && materialized.get("points").is_some() {
+            let points = materialized["points"].as_array_mut().ok_or_else(|| anyhow::anyhow!("steps[{index}].points must be an array"))?;
+            for point in points.iter_mut() {
+                let Some(point) = point.as_object_mut() else { continue };
+                let Some(name) = point.remove("input") else { continue };
+                let name = name.as_str().filter(|n| !n.is_empty()).map(str::to_string)
+                    .ok_or_else(|| anyhow::anyhow!("steps[{index}] points[].input must name a point input"))?;
+                if point.contains_key("x") || point.contains_key("y") || point.contains_key("at") {
+                    bail!("steps[{index}] a drag point uses one of input, at or x/y");
+                }
+                match point_of(&name, index, &mut referenced, &mut out)? {
+                    Some((x, y)) => { point.insert("x".into(), x.into()); point.insert("y".into(), y.into()); }
+                    None => bail!("steps[{index}] needs point input {name:?}; no action was sent"),
+                }
+            }
+        } else if let Some(name) = referenced_input(template)
             .with_context(|| format!("validate steps[{index}] input reference"))?
         {
             let definition = definitions.get(name).ok_or_else(|| {
                 anyhow::anyhow!("steps[{index}] references undefined flow input {name:?}")
             })?;
+            if definition.kind != "string" {
+                bail!("steps[{index}] types input {name:?} but it is type {:?}", definition.kind);
+            }
             referenced.insert(name.to_string());
             let value = match values.and_then(|provided| provided.get(name)) {
                 Some(value) => value.clone(),
@@ -417,7 +599,8 @@ fn materialize(
             object.remove("input");
             object.insert("text".to_string(), serde_json::Value::String(value));
         }
-        steps.push(materialized);
+        out.steps.push(materialized);
+        out.origins.push(index);
     }
     let unused = definitions
         .keys()
@@ -427,7 +610,7 @@ fn materialize(
     if !unused.is_empty() {
         bail!("flow defines unused inputs: {}", unused.join(", "));
     }
-    Ok(steps)
+    Ok(out)
 }
 
 pub fn parse_input_assignments(
@@ -544,6 +727,12 @@ pub fn parse_flow(bytes: &[u8], origin: &str) -> Result<ValidatedFlow> {
     }
 
     validate_metadata(&document)?;
+    if document.guard_app && document.app.is_none() {
+        bail!("flow guard_app needs app: the bundle id the gestures belong to");
+    }
+    if !document.allow_vision && document.steps.iter().any(uses_locate_image) {
+        bail!("flow uses locate_image, which reads screen pixels to find targets; set allow_vision: true only when the task allows that");
+    }
     validate_input_definitions(&document.inputs)?;
     crate::outputs::validate(&document.outputs)?;
     let step_count = document.steps.len();
@@ -568,6 +757,7 @@ pub fn parse_flow(bytes: &[u8], origin: &str) -> Result<ValidatedFlow> {
         inputs: document.inputs,
         step_templates: document.steps,
         outputs: document.outputs,
+        guard_app: document.guard_app,
     })
 }
 
@@ -1342,6 +1532,23 @@ pub async fn execute_and_diagnose(
     if let (Some(object), Some(status)) = (value.as_object_mut(), status) {
         object.insert("http_status".into(), serde_json::json!(status));
     }
+    // `require` adds steps: say which flow step a batch index belongs to, and
+    // where every passed-in point came from.
+    if let Ok(materialized) = materialize_full(&flow.step_templates, &flow.inputs, Some(inputs)) {
+        if let Some(object) = value.as_object_mut() {
+            if materialized.origins.iter().enumerate().any(|(i, o)| i != *o) {
+                if let Some(failed) = object.get("failed_step").and_then(serde_json::Value::as_u64) {
+                    if let Some(origin) = materialized.origins.get(failed as usize) {
+                        object.insert("failed_flow_step".into(), serde_json::json!(origin));
+                    }
+                }
+                object.insert("flow_step_of".into(), serde_json::json!(materialized.origins));
+            }
+            if !materialized.points.is_empty() {
+                object.insert("points".into(), serde_json::json!(materialized.points));
+            }
+        }
+    }
     if succeeded && !flow.outputs.is_empty() {
         let (values, missing) = read_outputs(flow, daemon).await;
         if let Some(object) = value.as_object_mut() {
@@ -1701,8 +1908,18 @@ pub async fn execute_flow_run(
             flow.name()
         );
     }
-    let steps = materialize_steps(&flow.step_templates, &flow.inputs, Some(inputs))?;
-    let request = phone_steps_request(steps).map_err(anyhow::Error::msg)?;
+    let materialized = materialize_full(&flow.step_templates, &flow.inputs, Some(inputs))?;
+    let orientation = materialized.orientation.clone();
+    let steps = to_phone_steps(materialized.steps)?;
+    let mut request = phone_steps_request(steps).map_err(anyhow::Error::msg)?;
+    if flow.guard_app {
+        if let Some(app) = &flow.meta.app {
+            request["expect_app"] = serde_json::json!(app);
+        }
+    }
+    if let Some(orientation) = orientation {
+        request["expect_orientation"] = serde_json::json!(orientation);
+    }
     let status_body = daemon
         .get_text("/agent/status")
         .await
@@ -1858,6 +2075,94 @@ mod tests {
         let request = phone_steps_request(steps).unwrap();
         assert_eq!(request["steps"][0]["action"]["type"], "shortcut");
         assert_eq!(request["steps"][3]["kind"], "wait_for");
+    }
+
+    fn reference_b64() -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(include_bytes!("../tests/fixtures/synthetic-canvas-reference.png"))
+    }
+
+    #[test]
+    fn point_inputs_fill_tap_and_drag_and_carry_orientation() {
+        let document = serde_json::json!({"version":1,"name":"move","app":"com.example.game","guard_app":true,
+            "inputs":{"hive":{"type":"point"},"spot":{"type":"point","max_age_ms":60000}},
+            "steps":[{"kind":"tap","input":"hive"},
+                     {"kind":"drag","points":[{"input":"hive"},{"input":"spot","dwell_ms":200}]}]});
+        let flow = parse_flow(document.to_string().as_bytes(), "points").unwrap();
+        assert!(flow.guard_app);
+        let now = unix_ms();
+        let inputs = BTreeMap::from([
+            ("hive".to_string(), r#"{"x":0.3,"y":0.6,"orientation":"landscape","source":"shot-1"}"#.to_string()),
+            ("spot".to_string(), format!(r#"{{"x":0.7,"y":0.2,"orientation":"landscape","captured_at_ms":{now}}}"#)),
+        ]);
+        let m = materialize_full(&flow.step_templates, &flow.inputs, Some(&inputs)).unwrap();
+        assert_eq!(m.orientation.as_deref(), Some("landscape"));
+        let request = phone_steps_request(to_phone_steps(m.steps).unwrap()).unwrap();
+        assert_eq!(request["steps"][0]["action"]["x"], 0.3);
+        assert_eq!(request["steps"][1]["action"]["points"][1]["x"], 0.7);
+        assert_eq!(request["steps"][1]["action"]["points"][1]["dwell_ms"], 200);
+        // A stale point is refused before anything is sent.
+        let stale = BTreeMap::from([
+            ("hive".to_string(), "0.3,0.6".to_string()),
+            ("spot".to_string(), format!(r#"{{"x":0.7,"y":0.2,"captured_at_ms":{}}}"#, now - 120_000)),
+        ]);
+        let error = materialize_full(&flow.step_templates, &flow.inputs, Some(&stale)).unwrap_err();
+        assert!(format!("{error:#}").contains("max_age_ms"), "{error:#}");
+        // Points measured in two orientations cannot both be right.
+        let mixed = BTreeMap::from([
+            ("hive".to_string(), r#"{"x":0.3,"y":0.6,"orientation":"portrait"}"#.to_string()),
+            ("spot".to_string(), format!(r#"{{"x":0.7,"y":0.2,"orientation":"landscape","captured_at_ms":{now}}}"#)),
+        ]);
+        assert!(materialize_full(&flow.step_templates, &flow.inputs, Some(&mixed)).is_err());
+        let out_of_range = BTreeMap::from([("hive".to_string(), "1.3,0.6".to_string()), ("spot".to_string(), "0.1,0.1".to_string())]);
+        assert!(materialize_full(&flow.step_templates, &flow.inputs, Some(&out_of_range)).is_err());
+    }
+
+    #[test]
+    fn guard_app_needs_an_app_and_a_string_input_cannot_be_a_point() {
+        let no_app = serde_json::json!({"version":1,"name":"x","guard_app":true,"steps":[{"kind":"tap","x":0.5,"y":0.5}]});
+        assert!(parse_flow(no_app.to_string().as_bytes(), "x").is_err());
+        let wrong = serde_json::json!({"version":1,"name":"x","inputs":{"t":{"type":"string"}},"steps":[{"kind":"tap","input":"t"}]});
+        assert!(parse_flow(wrong.to_string().as_bytes(), "x").is_err());
+    }
+
+    #[test]
+    fn require_expands_before_its_gesture_and_maps_back_to_the_flow_step() {
+        let document = serde_json::json!({"version":1,"name":"drag-selected","allow_vision":true,"steps":[
+            {"kind":"locate_image","bind":"hive","expect":{"reference_png":reference_b64(),"frame_width":1600,"region":[0.0,0.3,1.0,0.7]}},
+            {"kind":"tap_at","at":"hive"},
+            {"kind":"drag","require":{"kind":"assert_image","expect":{"reference_png":reference_b64(),"region":[0.1,0.2,0.3,0.4]}},
+             "points":[{"at":"hive"},{"x":0.8,"y":0.5}]}]});
+        let flow = parse_flow(document.to_string().as_bytes(), "require").unwrap();
+        let m = materialize_full(&flow.step_templates, &flow.inputs, Some(&BTreeMap::new())).unwrap();
+        assert_eq!(m.origins, vec![0, 1, 2, 2]);
+        let request = phone_steps_request(to_phone_steps(m.steps).unwrap()).unwrap();
+        assert_eq!(request["steps"][0]["kind"], "locate_image");
+        assert_eq!(request["steps"][1]["action"], serde_json::json!({"type":"tap","at":"hive"}));
+        assert_eq!(request["steps"][2]["kind"], "assert_image");
+        assert_eq!(request["steps"][3]["action"]["points"][0]["at"], "hive");
+        // Pixel search needs the task's explicit consent.
+        let mut no_vision = document.clone();
+        no_vision["allow_vision"] = false.into();
+        assert!(parse_flow(no_vision.to_string().as_bytes(), "require").is_err());
+        // A reference to a name nothing bound is refused.
+        let mut unbound = document.clone();
+        unbound["steps"][1]["at"] = "other".into();
+        assert!(parse_flow(unbound.to_string().as_bytes(), "require").is_err());
+        // require only guards gestures, and only with a check step.
+        let bad = serde_json::json!({"version":1,"name":"x","steps":[{"kind":"pause","ms":5,"require":{"kind":"pause","ms":1}}]});
+        assert!(parse_flow(bad.to_string().as_bytes(), "x").is_err());
+    }
+
+    #[test]
+    fn require_wait_for_defaults_to_one_read() {
+        let document = serde_json::json!({"version":1,"name":"x","steps":[
+            {"kind":"tap","x":0.5,"y":0.5,"require":{"kind":"wait_for","expect":{"present":[{"label":"Selected"}]}}}]});
+        let flow = parse_flow(document.to_string().as_bytes(), "x").unwrap();
+        let steps = ran_steps(&flow, &BTreeMap::new());
+        assert_eq!(steps[0]["kind"], "wait_for");
+        assert_eq!(steps[0]["timeout_ms"], 0);
+        assert_eq!(steps[1]["action"]["type"], "tap");
     }
 
     #[test]

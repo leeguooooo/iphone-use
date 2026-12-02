@@ -12876,6 +12876,90 @@ struct AgentActionsRequest {
     /// so the agent's next decision needs no separate read.
     #[serde(default)]
     observe: bool,
+    /// Bundle id the batch's gestures belong to. Before every touch or text
+    /// action the foreground app is read; when it is another app (the game
+    /// fell back to the home screen, a call took over) that step and every
+    /// later one are not sent and the failure says how far the batch got.
+    #[serde(default)]
+    expect_app: Option<String>,
+    /// `portrait` or `landscape`: refuse the whole batch before any step when
+    /// the phone is held the other way (coordinates passed in from an earlier
+    /// screen would land somewhere else).
+    #[serde(default)]
+    expect_orientation: Option<String>,
+}
+
+/// Replace `at` references (bound by an earlier `locate_image`) with
+/// coordinates: `{"type":"tap","at":"hive"}` and drag `points[i].at`.
+/// `None` names a reference that is not bound.
+fn resolve_point_refs(
+    action: &serde_json::Value,
+    bound: &dyn Fn(&str) -> Option<(f64, f64)>,
+) -> Result<Option<serde_json::Value>, String> {
+    let has_ref = action.get("at").is_some()
+        || action
+            .get("points")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|points| points.iter().any(|p| p.get("at").is_some()));
+    if !has_ref {
+        return Ok(None);
+    }
+    let mut resolved = action.clone();
+    let place = |object: &mut serde_json::Map<String, serde_json::Value>| -> Result<(), String> {
+        let Some(name) = object.remove("at") else { return Ok(()) };
+        let name = name.as_str().ok_or("at must be the name a locate_image step bound")?.to_string();
+        if object.contains_key("x") || object.contains_key("y") {
+            return Err(format!("at {name:?} and x/y are mutually exclusive"));
+        }
+        let (x, y) = bound(&name).ok_or_else(|| format!("at {name:?} is not bound by an earlier locate_image step"))?;
+        object.insert("x".into(), x.into());
+        object.insert("y".into(), y.into());
+        Ok(())
+    };
+    let kind = resolved.get("type").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+    let object = resolved.as_object_mut().ok_or("action must be an object")?;
+    if object.contains_key("at") {
+        if !matches!(kind.as_str(), "tap" | "longpress") {
+            return Err(format!("at is only accepted on tap, longpress and drag points, not {kind:?}"));
+        }
+        place(object)?;
+    }
+    if let Some(points) = object.get_mut("points").and_then(serde_json::Value::as_array_mut) {
+        if kind != "drag" && points.iter().any(|p| p.get("at").is_some()) {
+            return Err("points[].at is only accepted on drag".into());
+        }
+        for point in points {
+            if let Some(point) = point.as_object_mut() {
+                place(point)?;
+            }
+        }
+    }
+    Ok(Some(resolved))
+}
+
+/// Action types that act on whatever app is in front, so `expect_app` must
+/// hold before they are sent. Leaving actions (home, launch_app, open_url,
+/// shortcut) and system alerts are exempt.
+fn action_needs_expected_app(action: &serde_json::Value) -> bool {
+    matches!(
+        action.get("type").and_then(serde_json::Value::as_str),
+        Some(
+            "tap" | "tap_locator" | "multi_longpress" | "pinch" | "longpress" | "scroll"
+                | "set_value" | "text" | "key" | "swipe" | "drag" | "picker" | "perform" | "back"
+        )
+    )
+}
+
+/// `expect_app` check: the expected bundle must be among the active apps.
+fn check_expected_app(expected: &str, active: &[String]) -> Result<(), crate::guard::Refusal> {
+    if active.iter().any(|bundle| bundle == expected) {
+        Ok(())
+    } else {
+        Err(crate::guard::Refusal::WrongApp {
+            expected: expected.to_string(),
+            actual: active.first().cloned(),
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -12899,6 +12983,18 @@ enum AgentActionStep {
     },
     /// One fresh image check before the following input; no polling or image in the result.
     AssertImage { expect: core::image_assertion::ImageAssertion },
+    /// Find a reference picture in a region of one fresh frame. Exactly one
+    /// match binds its centre to `bind` for later `at` references; none or
+    /// several stop the batch before the next input, with the candidates.
+    /// With `count` (2..8) it instead checks that exactly that many copies
+    /// are there (a verification after save), and binds nothing.
+    LocateImage {
+        expect: core::image_assertion::ImageLocate,
+        #[serde(default)]
+        bind: Option<String>,
+        #[serde(default)]
+        count: Option<usize>,
+    },
     /// A bounded animation pause; prefer a semantic or image precondition.
     Pause { ms: u64 },
 }
@@ -13086,12 +13182,30 @@ async fn guard_foreground(
     client: &mut crate::runner::RunnerClient,
     action: &serde_json::Value,
 ) -> Result<(), crate::guard::Refusal> {
+    guard_foreground_expecting(client, action, None).await
+}
+
+/// [`guard_foreground`] plus the batch's `expect_app`, from one foreground read.
+async fn guard_foreground_expecting(
+    client: &mut crate::runner::RunnerClient,
+    action: &serde_json::Value,
+    expect_app: Option<&str>,
+) -> Result<(), crate::guard::Refusal> {
     let policy = crate::guard::Policy::get();
-    if !policy.needs_foreground(action) {
+    let expected = expect_app.filter(|_| action_needs_expected_app(action));
+    if !policy.needs_foreground(action) && expected.is_none() {
         return Ok(());
     }
     match tokio::time::timeout(GUARD_FOREGROUND_TIMEOUT, client.active_bundles()).await {
-        Ok(Ok(active)) => policy.check_foreground(&active),
+        Ok(Ok(active)) => {
+            if policy.needs_foreground(action) {
+                policy.check_foreground(&active)?;
+            }
+            match expected {
+                Some(expected) => check_expected_app(expected, &active),
+                None => Ok(()),
+            }
+        }
         _ => Err(crate::guard::Refusal::ForegroundUnknown),
     }
 }
@@ -13783,12 +13897,27 @@ fn validate_agent_actions(request: &AgentActionsRequest) -> Result<(), String> {
             "steps exceeds the maximum of {AGENT_ACTIONS_MAX_STEPS}"
         ));
     }
+    if let Some(app) = &request.expect_app {
+        if !crate::app_lookup::valid_bundle(app) {
+            return Err("expect_app must be a bundle id such as com.example.Game".to_string());
+        }
+    }
+    if request.expect_orientation.as_deref().is_some_and(|o| !matches!(o, "portrait" | "landscape")) {
+        return Err("expect_orientation must be portrait or landscape".to_string());
+    }
+    let mut bound_names: Vec<&str> = Vec::new();
 
     let mut declared_wait_ms = 0_u64;
     let mut text_chars = 0_usize;
     for (index, step) in request.steps.iter().enumerate() {
         match step {
             AgentActionStep::Action { action, after_ms } => {
+                let placeholder;
+                let action = match resolve_point_refs(action, &|name: &str| bound_names.contains(&name).then_some((0.5, 0.5))) {
+                    Ok(Some(resolved)) => { placeholder = resolved; &placeholder }
+                    Ok(None) => action,
+                    Err(error) => return Err(format!("steps[{index}]: {error}")),
+                };
                 let Some(action) = action.as_object() else {
                     return Err(format!("steps[{index}].action must be an object"));
                 };
@@ -13885,6 +14014,19 @@ fn validate_agent_actions(request: &AgentActionsRequest) -> Result<(), String> {
             }
             AgentActionStep::AssertImage { expect } => {
                 crate::image_assertion::prepare(expect).map_err(|error| format!("steps[{index}]: {error}"))?;
+            }
+            AgentActionStep::LocateImage { expect, bind, count } => {
+                crate::image_assertion::prepare_locate(expect).map_err(|error| format!("steps[{index}]: {error}"))?;
+                match (bind, count) {
+                    (Some(bind), None | Some(1)) => {
+                        if bind.is_empty() || bind.len() > 64 || !bind.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                            return Err(format!("steps[{index}].bind must be 1-64 ASCII letters, digits, '-' or '_'"));
+                        }
+                        bound_names.push(bind.as_str());
+                    }
+                    (None, Some(count)) if (1..=crate::image_assertion::MAX_CANDIDATES).contains(count) => {}
+                    _ => return Err(format!("steps[{index}]: locate_image needs bind (one target) or count 1..{} (a check), not both", crate::image_assertion::MAX_CANDIDATES)),
+                }
             }
             AgentActionStep::Pause { ms } => {
                 if *ms == 0 || *ms > AGENT_ACTIONS_MAX_PAUSE_MS {
@@ -14537,7 +14679,7 @@ fn batch_needs_private_scope(request: &AgentActionsRequest) -> bool {
             && action.get("element").is_none() && action.get("label").is_none()
             && action.get("confirm_checkout") != Some(&serde_json::Value::Bool(true)))))
         || request.observe || request.steps.iter().any(|step|
-        matches!(step, AgentActionStep::WaitFor { .. } | AgentActionStep::AssertImage { .. })
+        matches!(step, AgentActionStep::WaitFor { .. } | AgentActionStep::AssertImage { .. } | AgentActionStep::LocateImage { .. })
             || matches!(step, AgentActionStep::Action { action, .. } if is_capture_or_volume(action) || action.get("type").and_then(serde_json::Value::as_str) == Some("set_value")))
 }
 
@@ -14722,7 +14864,7 @@ async fn agent_actions_scoped(
     // Do not open a Focus helper before a leading visual guard: that would
     // change the very screen the precondition must observe.
     let image_before_input=request.steps.iter().take_while(|step| !matches!(step,AgentActionStep::Action {..}))
-        .any(|step|matches!(step,AgentActionStep::AssertImage {..}));
+        .any(|step|matches!(step,AgentActionStep::AssertImage {..} | AgentActionStep::LocateImage {..}));
     if !system_request_only && !single_read_only && !has_continuation && !image_before_input { engage_agent_focus(&state, runner, first_launch.flatten(), true).await; }
     // Long text steps add their typing time (zero for text up to one chunk).
     let typing_allowance: std::time::Duration = request
@@ -14767,6 +14909,20 @@ async fn agent_actions_scoped(
     let mut applied_actions = 0_usize;
     let mut last_applied_was_lock = false;
     let mut step_results = Vec::with_capacity(request.steps.len());
+    if let Some(expected) = request.expect_orientation.as_deref() {
+        let actual = match tokio::time::timeout_at(batch_deadline, w.window_size()).await {
+            Ok(Ok((width, height))) => Some(if width > height { "landscape" } else { "portrait" }),
+            _ => None,
+        };
+        if actual != Some(expected) {
+            let mut body = agent_actions_failure_body(0, 0, 0, "orientation_changed", "not_sent", true, &[], None);
+            body["expected_orientation"] = expected.into();
+            body["orientation"] = actual.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null);
+            body["hint"] = "the phone is not held the way the passed-in points were measured; nothing was sent. Locate the targets again on the current screen.".into();
+            return agent_actions_json(StatusCode::CONFLICT, body);
+        }
+    }
+    let mut bindings: std::collections::HashMap<String, (f64, f64)> = std::collections::HashMap::new();
     for (index, step) in request.steps.iter().enumerate() {
         if batch_privacy_revoked(&state, observes_screen, privacy_generation, &capture_scope) {
             return private_batch_refusal_with_steps(index, completed, applied_actions, &step_results);
@@ -14802,6 +14958,13 @@ async fn agent_actions_scoped(
 
         match step {
             AgentActionStep::Action { action, after_ms } => {
+                let resolved_action;
+                let action = match resolve_point_refs(action, &|name: &str| bindings.get(name).copied()) {
+                    Ok(Some(resolved)) => { resolved_action = resolved; &resolved_action }
+                    Ok(None) => action,
+                    Err(_) => return agent_actions_failure(StatusCode::UNPROCESSABLE_ENTITY, index, completed, applied_actions,
+                        "point_unbound", "not_sent", applied_actions == 0, &step_results, None),
+                };
                 // Dispatch exactly once. If the batch deadline wins after this
                 // point, the action outcome is unknown and the whole batch must
                 // not be replayed automatically.
@@ -14825,7 +14988,7 @@ async fn agent_actions_scoped(
                             }
                         }
                         if let Err(refusal) =
-                            scoped_observation(&state, &capture_scope, guard_foreground(&mut w, action)).await
+                            scoped_observation(&state, &capture_scope, guard_foreground_expecting(&mut w, action, request.expect_app.as_deref())).await
                         {
                             if capture_scope.current(&state) {
                                 guard_blocked = Some(refusal);
@@ -14915,7 +15078,7 @@ async fn agent_actions_scoped(
                     if let (Some(body), serde_json::Value::Object(extra)) =
                         (body.as_object_mut(), refusal.to_json())
                     {
-                        for key in ["hint", "app"] {
+                        for key in ["hint", "app", "expected_app"] {
                             if let Some(value) = extra.get(key) {
                                 body.insert(key.to_string(), value.clone());
                             }
@@ -15200,6 +15363,56 @@ async fn agent_actions_scoped(
                 step_results.push(serde_json::json!({"index":index,"kind":"assert_image","ok":matched,"observation":observation}));
                 if !matched {
                     let error=if observation["read"]==true {"image_mismatch"} else {"image_unreadable"};
+                    return agent_actions_failure(StatusCode::CONFLICT,index,completed,applied_actions,error,"not_sent",
+                        applied_actions==0,&step_results,Some(observation));
+                }
+            }
+            AgentActionStep::LocateImage { expect, bind, count: expected_count } => {
+                let prepared = match crate::image_assertion::prepare_locate(expect) {
+                    Ok(prepared) => prepared,
+                    Err(_) => return agent_actions_failure(StatusCode::UNPROCESSABLE_ENTITY,index,completed,applied_actions,
+                        "image_reference_invalid","not_sent",applied_actions==0,&step_results,None),
+                };
+                let deadline=std::cmp::min(batch_deadline,tokio::time::Instant::now()+std::time::Duration::from_secs(5));
+                let capture=scoped_observation(&state,&capture_scope,async {
+                    let shot=crate::runner::ShotRequest {max_side:Some(1600),jpeg:false,quality:crate::runner::ShotRequest::DEFAULT_QUALITY};
+                    tokio::time::timeout_at(deadline,w.screenshot_sized(shot,deadline.saturating_duration_since(tokio::time::Instant::now()))).await
+                }).await;
+                if batch_privacy_revoked(&state,true,privacy_generation,&capture_scope) {
+                    return private_batch_refusal_with_steps(index,completed,applied_actions,&step_results);
+                }
+                let observation = match capture {
+                    Ok(Ok(capture)) => {
+                        let bytes = capture.bytes;
+                        match tokio::task::spawn_blocking(move || crate::image_assertion::locate(&prepared, &bytes)).await {
+                            Ok(Ok(observation)) => observation,
+                            Ok(Err(reason)) => serde_json::json!({"read":false,"source":"fresh_region_image","reason":reason}),
+                            Err(_) => serde_json::json!({"read":false,"source":"fresh_region_image","reason":"locate_failed"}),
+                        }
+                    }
+                    _ => serde_json::json!({"read":false,"source":"fresh_region_image","reason":"capture_unavailable"}),
+                };
+                let count = observation["count"].as_u64();
+                let wanted = expected_count.unwrap_or(1) as u64;
+                let ok = count == Some(wanted) && observation["more"] != true;
+                let mut receipt = serde_json::json!({"index":index,"kind":"locate_image","ok":ok,"bind":bind,"expected_count":wanted,"observation":observation});
+                if ok && bind.is_none() {
+                    step_results.push(receipt);
+                } else if let (true, Some(bind)) = (ok, bind) {
+                    let c = &receipt["observation"]["candidates"][0];
+                    let point = (c["x"].as_f64().unwrap_or(0.5), c["y"].as_f64().unwrap_or(0.5));
+                    receipt["point"] = serde_json::json!({"x":point.0,"y":point.1});
+                    bindings.insert(bind.clone(), point);
+                    step_results.push(receipt);
+                } else {
+                    let error = match count {
+                        None => "image_unreadable",
+                        Some(0) => "locate_not_found",
+                        Some(_) if expected_count.is_some() => "locate_count_mismatch",
+                        _ => "locate_ambiguous",
+                    };
+                    let observation = receipt["observation"].clone();
+                    step_results.push(receipt);
                     return agent_actions_failure(StatusCode::CONFLICT,index,completed,applied_actions,error,"not_sent",
                         applied_actions==0,&step_results,Some(observation));
                 }
@@ -34929,5 +35142,51 @@ mod disappearance_tests {
         assert!(!disappearance_observed(&expect, &mut seen, &mut one));
         let mut other = serde_json::json!({"ocr_absent":[{"seen":false},{"seen":true}]});
         assert!(disappearance_observed(&expect, &mut seen, &mut other));
+    }
+}
+
+#[cfg(test)]
+mod guarded_gesture_tests {
+    use super::*;
+
+    #[test]
+    fn expected_app_must_be_active() {
+        let active = vec!["com.apple.springboard".to_string()];
+        let refusal = check_expected_app("com.example.game", &active).unwrap_err();
+        assert_eq!(refusal.error(), "app_changed");
+        let body = refusal.to_json();
+        assert_eq!(body["expected_app"], "com.example.game");
+        assert_eq!(body["app"], "com.apple.springboard");
+        assert_eq!(body["outcome"], "not_sent");
+        assert!(check_expected_app("com.example.game", &["com.example.game".to_string()]).is_ok());
+        assert!(action_needs_expected_app(&serde_json::json!({"type":"drag"})));
+        assert!(!action_needs_expected_app(&serde_json::json!({"type":"launch_app","bundle":"x.y"})));
+        assert!(!action_needs_expected_app(&serde_json::json!({"type":"home"})));
+    }
+
+    #[test]
+    fn point_refs_resolve_only_when_bound() {
+        let bound = |name: &str| (name == "hive").then_some((0.25, 0.75));
+        let tap = resolve_point_refs(&serde_json::json!({"type":"tap","at":"hive"}), &bound).unwrap().unwrap();
+        assert_eq!(tap, serde_json::json!({"type":"tap","x":0.25,"y":0.75}));
+        let drag = resolve_point_refs(&serde_json::json!({"type":"drag","points":[{"at":"hive","dwell_ms":5},{"x":0.9,"y":0.1}]}), &bound).unwrap().unwrap();
+        assert_eq!(drag["points"][0], serde_json::json!({"x":0.25,"y":0.75,"dwell_ms":5}));
+        assert!(resolve_point_refs(&serde_json::json!({"type":"tap","at":"nest"}), &bound).is_err());
+        assert!(resolve_point_refs(&serde_json::json!({"type":"tap","at":"hive","x":0.1}), &bound).is_err());
+        assert!(resolve_point_refs(&serde_json::json!({"type":"swipe","at":"hive"}), &bound).is_err());
+        assert!(resolve_point_refs(&serde_json::json!({"type":"tap","x":0.1,"y":0.2}), &bound).unwrap().is_none());
+    }
+
+    #[test]
+    fn batch_validation_checks_refs_order_app_and_orientation() {
+        let parse = |v: serde_json::Value| serde_json::from_value::<AgentActionsRequest>(v).unwrap();
+        let unbound = parse(serde_json::json!({"steps":[{"kind":"action","action":{"type":"tap","at":"hive"}}]}));
+        assert!(validate_agent_actions(&unbound).unwrap_err().contains("not bound"));
+        let bad_app = parse(serde_json::json!({"expect_app":"not a bundle","steps":[{"kind":"pause","ms":1}]}));
+        assert!(validate_agent_actions(&bad_app).is_err());
+        let bad_orientation = parse(serde_json::json!({"expect_orientation":"sideways","steps":[{"kind":"pause","ms":1}]}));
+        assert!(validate_agent_actions(&bad_orientation).is_err());
+        let ok = parse(serde_json::json!({"expect_app":"com.example.game","expect_orientation":"landscape","steps":[{"kind":"pause","ms":1}]}));
+        assert!(validate_agent_actions(&ok).is_ok());
     }
 }
