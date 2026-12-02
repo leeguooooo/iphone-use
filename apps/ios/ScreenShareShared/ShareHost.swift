@@ -100,10 +100,12 @@ final class ShareHost: @unchecked Sendable {
     func approve(viewer id: String) -> Bool {
         var ok = false
         update {
-            guard $0.viewer?.id == id, $0.phase == .waiting else { return }
-            $0.viewer?.approved = true
-            $0.viewer?.approvedAt = Date()
+            let now = Date()
+            guard $0.viewer?.id == id, $0.phase == .waiting, !$0.expired(now: now) else { return }
             ok = true
+            guard $0.viewer?.approved == false else { return }
+            $0.viewer?.approved = true
+            $0.viewer?.approvedAt = now
         }
         return ok
     }
@@ -125,10 +127,10 @@ final class ShareHost: @unchecked Sendable {
             if let reason = r.endedReason { out["reason"] = reason }
         } else if r.denied.contains(viewer) {
             out["state"] = "denied"
-        } else if let v = r.viewer, v.id == viewer {
-            out["state"] = v.approved ? (role == .broadcast && r.phase == .live ? "live" : "approved") : "pending"
         } else if r.expired(now: now) {
             out["state"] = "expired"
+        } else if let v = r.viewer, v.id == viewer {
+            out["state"] = v.approved ? (role == .broadcast && r.phase == .live ? "live" : "approved") : "pending"
         } else if r.viewer != nil || r.phase == .live {
             out["state"] = "busy"
         } else {
@@ -144,8 +146,8 @@ final class ShareHost: @unchecked Sendable {
         let now = Date()
         lock.withLock {
             if record.phase == .ended || record.denied.contains(viewer) { return }
-            if let v = record.viewer, v.id == viewer { return } // asked already
             if record.expired(now: now) { refusal = ["state": "expired"]; return }
+            if let v = record.viewer, v.id == viewer { return } // asked already
             // Only the extension serves a live session; it never takes new viewers.
             if role == .broadcast || record.viewer?.approved == true {
                 refusal = ["state": "busy"]

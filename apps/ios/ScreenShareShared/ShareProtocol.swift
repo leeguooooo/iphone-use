@@ -304,8 +304,13 @@ struct ShareRecord: Codable, Equatable, Sendable {
         return now.timeIntervalSince(at) <= ShareConstants.approvalLifetime
     }
 
+    var inviteDeadline: Date? {
+        guard phase == .waiting, viewer?.approved != true else { return nil }
+        return createdAt.addingTimeInterval(ShareConstants.inviteLifetime)
+    }
+
     func expired(now: Date = Date()) -> Bool {
-        phase == .waiting && viewer?.approved != true && now.timeIntervalSince(createdAt) > ShareConstants.inviteLifetime
+        inviteDeadline.map { now >= $0 } ?? false
     }
 }
 

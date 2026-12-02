@@ -235,6 +235,40 @@ final class ScreenShareTests: XCTestCase {
         XCTAssertEqual(state["state"] as? String, "expired")
     }
 
+    func testPendingViewerExpiresBeforeApproval() {
+        let record = ShareRecord.new(relay: relay, sharerName: "A")
+        let h = host(record)
+        XCTAssertEqual(ask(h, record, "POST", "/share/join").1["state"] as? String, "pending")
+        h.update { $0.createdAt = Date().addingTimeInterval(-ShareConstants.inviteLifetime - 1) }
+
+        XCTAssertEqual(ask(h, record, "GET", "/share/state").1["state"] as? String, "expired")
+        let retry = ask(h, record, "POST", "/share/join")
+        XCTAssertEqual(retry.0, 409)
+        XCTAssertEqual(retry.1["state"] as? String, "expired")
+        XCTAssertFalse(h.approve(viewer: "viewer-a"))
+        XCTAssertNil(h.current.viewer?.approvedAt)
+        XCTAssertFalse(h.current.approvalFresh())
+    }
+
+    func testApprovalBeforeInviteDeadlineKeepsItsOwnLifetime() {
+        let record = ShareRecord.new(relay: relay, sharerName: "A")
+        let h = host(record)
+        ask(h, record, "POST", "/share/join")
+        XCTAssertTrue(h.approve(viewer: "viewer-a"))
+        let approvedAt = h.current.viewer?.approvedAt
+        h.update { $0.createdAt = Date().addingTimeInterval(-ShareConstants.inviteLifetime - 1) }
+
+        XCTAssertNil(h.current.inviteDeadline)
+        XCTAssertTrue(h.current.approvalFresh())
+        XCTAssertEqual(ask(h, record, "GET", "/share/state").1["state"] as? String, "approved")
+        XCTAssertTrue(h.approve(viewer: "viewer-a"))
+        XCTAssertEqual(h.current.viewer?.approvedAt, approvedAt)
+
+        var live = h.current
+        live.phase = .live
+        XCTAssertEqual(ask(host(live, role: .broadcast), record, "GET", "/share/state").1["state"] as? String, "live")
+    }
+
     func testBroadcastServesVideoAndHintsOnlyToTheApprovedViewer() {
         var record = ShareRecord.new(relay: relay, sharerName: "A")
         record.viewer = .init(id: "viewer-a", name: "B", approved: true, requestedAt: Date())

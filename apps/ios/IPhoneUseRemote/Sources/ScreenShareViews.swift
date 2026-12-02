@@ -147,6 +147,12 @@ struct ShareHostView: View {
         .navigationTitle("共享我的屏幕")
         .sheet(isPresented: $faceTime) { FaceTimeGuideView() }
         .onAppear { host.reload() }
+        .task(id: host.record?.inviteDeadline) {
+            guard let deadline = host.record?.inviteDeadline else { return }
+            do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
+            catch { return }
+            host.reload()
+        }
     }
 
     @ViewBuilder private var startSection: some View {
