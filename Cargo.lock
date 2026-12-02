@@ -499,7 +499,7 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "core"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "iphone-use-mcp"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1350,7 +1350,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "legacy-launch"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "core",
  "idevice",
@@ -2422,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
