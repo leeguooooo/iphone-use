@@ -8,6 +8,7 @@ import android.bluetooth.*;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
 import java.io.*;
@@ -87,7 +88,11 @@ public class HidService extends Service {
             .setContentText("Bluetooth keyboard and mouse bridge")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true).build();
-        startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        } else {
+            startForeground(1, n);
+        }
         adapter = ((BluetoothManager) getSystemService(BLUETOOTH_SERVICE)).getAdapter();
         server = new Thread(this::serve, "hid-server");
         server.start();
