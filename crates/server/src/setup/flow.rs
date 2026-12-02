@@ -2084,7 +2084,7 @@ impl Setup {
     fn launch(&mut self, xcodebuild: &Path, xctestrun: &Path, from_cache: bool) -> Step<String> {
         let probe = checks::on_usb(&self.ctx.udid, &checks::usb_udids());
         let previous_session = if probe { self.runner_session() } else { None };
-        let no_diagnostics = !runner::test_diagnostics_wanted() && xcodebuild_has_no_diagnostics(xcodebuild);
+        let no_diagnostics = !runner::test_diagnostics_wanted() && runner::xcodebuild_has_no_diagnostics(xcodebuild);
         sweep_launch_logs();
         // A launch that keeps diagnostics on for debugging gets Xcode's
         // recording back; every other launch records nothing on the phone.
@@ -5354,31 +5354,6 @@ fn sweep_launch_logs() {
             freed / (1024 * 1024)
         ));
     }
-}
-
-/// Whether `xcodebuild` takes `-collect-test-diagnostics` (see
-/// [`runner::NO_TEST_DIAGNOSTICS`]). Asked once per supervisor run and
-/// xcodebuild; an xcodebuild whose `-help` cannot be read is treated as
-/// lacking it, so the launch keeps working on any Xcode.
-fn xcodebuild_has_no_diagnostics(xcodebuild: &Path) -> bool {
-    static CACHE: std::sync::Mutex<Option<(PathBuf, bool)>> = std::sync::Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((path, supported)) = cache.as_ref() {
-        if path == xcodebuild {
-            return *supported;
-        }
-    }
-    let supported = std::process::Command::new(xcodebuild)
-        .arg("-help")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .is_some_and(|out| {
-            runner::supports_no_test_diagnostics(&String::from_utf8_lossy(&out.stdout))
-                || runner::supports_no_test_diagnostics(&String::from_utf8_lossy(&out.stderr))
-        });
-    *cache = Some((xcodebuild.to_path_buf(), supported));
-    supported
 }
 
 /// This phone has run on the legacy path and its lockdownd answers on its

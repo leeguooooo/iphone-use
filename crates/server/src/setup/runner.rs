@@ -73,6 +73,31 @@ pub fn supports_no_test_diagnostics(help: &str) -> bool {
     help.contains(NO_TEST_DIAGNOSTICS[0])
 }
 
+/// Whether `xcodebuild` takes `-collect-test-diagnostics` (see
+/// [`NO_TEST_DIAGNOSTICS`]). Asked once per supervisor run and
+/// xcodebuild; an xcodebuild whose `-help` cannot be read is treated as
+/// lacking it, so the launch keeps working on any Xcode.
+pub(crate) fn xcodebuild_has_no_diagnostics(xcodebuild: &Path) -> bool {
+    static CACHE: std::sync::Mutex<Option<(PathBuf, bool)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((path, supported)) = cache.as_ref() {
+        if path == xcodebuild {
+            return *supported;
+        }
+    }
+    let supported = std::process::Command::new(xcodebuild)
+        .arg("-help")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            supports_no_test_diagnostics(&String::from_utf8_lossy(&out.stdout))
+                || supports_no_test_diagnostics(&String::from_utf8_lossy(&out.stderr))
+        });
+    *cache = Some((xcodebuild.to_path_buf(), supported));
+    supported
+}
+
 /// What the runner's `.xctestrun` must say so XCTest records nothing on the
 /// phone (#402). Since Xcode 15 a UI test screen-records the whole session by
 /// default (`PreferredScreenCaptureFormat = screenRecording`) and keeps the
@@ -114,7 +139,9 @@ pub fn set_test_recording(xctestrun: &Path, values: &[(&str, &str); 3]) -> Resul
         return Err(format!("{} is not a dictionary", xctestrun.display()));
     };
     let mut changed = false;
+    let mut found_target = false;
     let mut apply = |target: &mut plist::Dictionary| {
+        found_target = true;
         for &(key, want) in values {
             if target.get(key).and_then(plist::Value::as_string) != Some(want) {
                 target.insert(key.to_string(), plist::Value::String(want.to_string()));
@@ -140,6 +167,9 @@ pub fn set_test_recording(xctestrun: &Path, values: &[(&str, &str); 3]) -> Resul
                 apply(target);
             }
         }
+    }
+    if !found_target {
+        return Err(format!("{} contains no recognizable XCTest targets", xctestrun.display()));
     }
     if !changed {
         return Ok(false);
