@@ -30,7 +30,8 @@
     "parentalControls": false,
     "ageAssurance": false,
     "advertising": false,
-    "healthOrWellnessTopics": false
+    "healthOrWellnessTopics": false,
+    "socialMedia": false
   },
   "reviewNotes": "Phone-to-phone screen sharing is new in 1.1.0. It works with two iPhones running this app and does not require a Mac or a review account.\n\nOn phone A, open Settings > Screen Sharing (Two Phones) > Share My Screen > Create Invite. On phone B, open the same Screen Sharing page, choose View Their Screen and scan A's code. Verify the four-digit match code on both phones. On A, tap Allow, then Start Sharing and confirm in the system broadcast sheet. Switch A to another app to see its live screen on B. From B, send text or tap a spot on the picture. Return to A's share page to see the guidance. Either person can end the session; the viewer clears the picture.\n\nThe default screen-sharing relay is iphone-use-relay.leeguoo.com. The invite carries the key for end-to-end encryption of the picture and guidance. The viewer can send guidance during a shared broadcast. For cross-app input, the separate Remote Control tab connects to an iphone-use service set up by the user on a Mac or on a previously prepared target phone. The App Store build can act as the controller.\n\nFor a one-device preview of Remote Control, tap Try the demo on the first screen. The bundled recording supports the outlined tap targets and an edge swipe to go back. A video of the existing remote-control mode from a previous release is available here: https://github.com/leeguooooo/iphone-use/releases/download/app-review-media/phone-use-remote-demo.mp4",
   "locales": {
