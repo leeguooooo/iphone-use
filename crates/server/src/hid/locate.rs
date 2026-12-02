@@ -101,9 +101,7 @@ pub fn locate_back(
         }
     }
     let spots = blobs(&pts, (w / 80).max(4));
-    let Some(first) = spots.first() else {
-        return None;
-    };
+    let first = spots.first()?;
     let area = (right - left) * (bottom - top);
     if first.len() < 15 || first.len() > area / 4 {
         return None; // nothing moved, or more than a pointer
@@ -176,7 +174,7 @@ fn blobs(pts: &[(usize, usize)], cell: usize) -> Vec<Vec<(usize, usize)>> {
         }
         found.push(blob);
     }
-    found.sort_by(|a, b| b.len().cmp(&a.len()));
+    found.sort_by_key(|spot| std::cmp::Reverse(spot.len()));
     found
         .into_iter()
         .map(|blob| blob.into_iter().map(|i| pts[i]).collect())
