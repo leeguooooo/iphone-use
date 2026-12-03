@@ -1,4 +1,6 @@
 name: iOS app
+# Runners: jobs moved off GitHub-hosted runners follow the repository variable USE_HOSTED_RUNNERS
+# (self-hosted `build` Mac by default, "true" = GitHub-hosted); the older jobs follow SELF_HOSTED_RUNNER.
 
 # The remote app's unit tests on a hosted Mac simulator. Nothing ran them
 # before a merge; a Swift regression surfaced only when a user ran
@@ -38,7 +40,8 @@ jobs:
   remote-connection:
     name: Remote connection and credential recovery
     # The iOS app requires Swift 6 on a supported macOS runner image.
-    runs-on: macos-15
+    if: vars.USE_HOSTED_RUNNERS == 'true' || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ vars.USE_HOSTED_RUNNERS == 'true' && 'macos-15' || fromJSON('["self-hosted","build"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,6 +54,7 @@ jobs:
     # DeviceSession.swift / LocalControlAcceptance.swift), so this job uses the
     # newest hosted image and whatever Xcode it ships, unlike the other macOS
     # jobs which pin Xcode 16.2.
+    # Stays GitHub-hosted: the self-hosted build Mac has no iOS simulator runtime installed.
     runs-on: macos-26
     timeout-minutes: 40
     env:
