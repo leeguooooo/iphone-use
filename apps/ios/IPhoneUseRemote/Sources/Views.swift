@@ -95,6 +95,11 @@ struct IPhoneUseRemoteApp: App {
                 }
                 // The landing page a scanned QR opens hands off here.
                 .onOpenURL { app.handle(url: $0) }
+                .task {
+                    // Signed in: keep this phone in the account's device list.
+                    await AccountModel.shared.registerThisDevice()
+                    await AccountModel.shared.refreshDevices()
+                }
                 .appOnChange(of: scenePhase) { _, phase in
                     switch phase {
                     case .active: app.becameActive()
@@ -268,6 +273,7 @@ struct ConnectView: View {
                     }
                 }
             }
+            AccountMacsSection(app: app, onConnected: onDone)
             Section {
                 TextField("192.168.1.11:44321", text: $address)
                     .keyboardType(.URL)

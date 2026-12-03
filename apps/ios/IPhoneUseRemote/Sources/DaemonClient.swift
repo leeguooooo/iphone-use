@@ -163,6 +163,8 @@ enum DaemonError: LocalizedError {
     case notIphoneUse
     /// The daemon has no `/pair` (it predates scan-to-connect).
     case daemonTooOld
+    /// The Mac is not signed in to this account (or refused the token).
+    case accountRejected
     /// iOS blocked the request: Local Network access is off for this app.
     case localNetworkDenied
     /// An HTTP error; the body is kept for logs and never shown.
@@ -325,6 +327,18 @@ final class DaemonClient: @unchecked Sendable {
         return token
     }
 
+    /// Pair with the account instead of a scanned code: the daemon accepts
+    /// an access token of the account it is signed in to.
+    func pair(accountToken: String) async throws -> String {
+        let (data, response) = try await postPair(["account_token": accountToken])
+        try takeSessionCookie(from: response)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = json["device_token"] as? String else {
+            throw DaemonError.notIphoneUse
+        }
+        return token
+    }
+
     /// Fresh session from a paired device's token. Returns the replacement
     /// token the daemon hands back (sliding renewal), or nil from older daemons.
     @discardableResult
@@ -364,6 +378,9 @@ final class DaemonClient: @unchecked Sendable {
             }
             if body["device_token"] != nil, error == "device_token_invalid" {
                 throw DaemonError.pairingRevoked
+            }
+            if body["account_token"] != nil, error == "account_not_signed_in" || error == "account_token_invalid" {
+                throw DaemonError.accountRejected
             }
             throw DaemonError.notIphoneUse
         case 429:

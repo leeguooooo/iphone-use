@@ -198,6 +198,26 @@ iphone-use remote cloudflare on --token-file token.txt --url https://phone.examp
 - 别的电脑上的 agent 和 MCP 客户端：`IPHONE_USE_URL=<地址> IPHONE_USE_TOKEN=<daemon 密码或 agent token>`。
 - daemon 没设密码时拒绝开启远程访问。两个小程序的日志在 `~/.iphone-use/remote/`（`tailnet.log`、`cloudflared.log`）；Tailscale 小程序不向 Tailscale 上传日志。
 
+## 登录账号（App 不用扫码就能找到这台 Mac）
+
+可选。这台 Mac 和 Phone Use Remote App 登录同一个 iphone-use 账号后，App 会在「我的设备」里列出它，点一下就连上，不用扫码。不登录账号时，扫码配对照样能用。
+
+```bash
+iphone-use login --account            # 打印一个链接和一组验证码，在浏览器里确认
+iphone-use account                    # 这台 Mac 登录的是谁，设备 id 是什么
+iphone-use logout                     # 从设备列表移除并退出登录
+```
+
+不带参数的 `iphone-use login` 仍然是上面那个一次性浏览器登录链接；加 `--account`（或 `--relay <地址>`）才是登录账号。`--instance NAME` 只给这个实例登录。登录信息存在 `~/.iphone-use/account.json`（只有你自己能读），正在运行的 daemon 几秒内就会读到。之后 daemon 会：
+
+- 把这台 Mac 的名字和地址（局域网地址、中继地址，设了 `IPHONE_USE_PUBLIC_URL` 时还有它）写进你的设备列表，每 10 分钟和地址变化时更新；
+- 用账号的中继打开云中继，除非 `IPHONE_USE_RELAY_URL` 指定了别的中继或设成 `off`。和其他远程访问一样，中继要求 daemon 设了密码；
+- 允许 App 用它的账号登录代替配对码连接，但只认同一个人登录的 App。
+
+账号服务器结束了这次登录（你在别处退出了全部登录，或登录过期）时，`iphone-use account` 会提示，App 也不能再通过账号连这台 Mac；重新运行 `iphone-use login --account` 即可。
+
+**自己部署服务器。** 用哪个登录服务器由中继告诉 daemon，所以自建时只要给出你的中继地址：`iphone-use login --account --relay https://relay.example.com`（或设置 `IPHONE_USE_RELAY_URL`）。中继和登录服务器各要配置什么，见 [docs/design/accounts.md](design/accounts.md)。
+
 ## Agent API
 
 完整参考：**[`docs/agent-api.html`](agent-api.html)**。随包的 skill（[`skills/iphone-use/SKILL.md`](../skills/iphone-use/SKILL.md)）教 agent 这套循环。

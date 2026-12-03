@@ -28,7 +28,8 @@ final class ShareHost: @unchecked Sendable {
     static let askHold: TimeInterval = 120
 
     let role: Role
-    private let keys: ShareKeys
+    /// Changes once, when an account share agrees its secret with the viewer.
+    private var keys: ShareKeys
     private let events: Events
     private let lock = NSLock()
     private var record: ShareRecord
@@ -60,7 +61,11 @@ final class ShareHost: @unchecked Sendable {
             responder.respond(status: 404, headers: ["content-type": "text/plain"], body: Data("not found\n".utf8))
             return
         }
-        guard let viewer = keys.verify(method: request.method, path: request.path, headers: request.headers),
+        if let epk = request.headers["x-share-epk"] { adoptAccountViewer(epk) }
+        let (keys, keyed) = lock.withLock { (self.keys, !record.secret.isEmpty) }
+        // An account share has no secret until a viewer's key arrives: nothing
+        // verifies against the empty one.
+        guard keyed, let viewer = keys.verify(method: request.method, path: request.path, headers: request.headers),
               let proof = request.headers["x-share-proof"], freshProof(proof) else {
             responder.respond(status: 401, headers: ["content-type": "text/plain"], body: Data("bad signature\n".utf8))
             return
@@ -93,6 +98,22 @@ final class ShareHost: @unchecked Sendable {
         default:
             reply(responder, 404, ["error": "not_found"])
         }
+    }
+
+    /// The first viewer key fixes an account share's secret; later keys are
+    /// ignored (their requests then fail to verify).
+    private func adoptAccountViewer(_ epk: String) {
+        let locked: ShareRecord? = lock.withLock {
+            guard record.secret.isEmpty, let offer = record.offerKey,
+                  let secret = ShareAccountKey.sharer(offerKey: offer, viewerPublic: epk, tunnel: record.id) else { return nil }
+            record.secret = secret
+            record.offerKey = nil
+            keys = ShareKeys(secret: secret)
+            return record
+        }
+        guard let locked else { return }
+        if persist { ShareStore.save(locked) }
+        events.changed(locked)
     }
 
     /// Approve exactly the viewer the person was shown.
@@ -209,6 +230,6 @@ final class ShareHost: @unchecked Sendable {
     private func reply(_ responder: RelayResponder, _ status: Int, _ object: [String: Any]) {
         let plain = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
         responder.respond(status: status, headers: ["content-type": "application/octet-stream", "cache-control": "no-store"],
-                          body: ShareKeys.seal(plain, keys.control))
+                          body: ShareKeys.seal(plain, lock.withLock { keys.control }))
     }
 }

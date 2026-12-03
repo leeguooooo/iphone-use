@@ -37,7 +37,7 @@ struct MainTabsView: View {
         .sheet(isPresented: $voiceCall.showing) { AssistantVoiceCallView(call: voiceCall, agent: app.agent) }
         .sheet(isPresented: $debugShareHost) { AppNavigationStack { ShareHostView() } }
         .fullScreenCover(item: $app.shareInvite) { item in
-            ShareViewerView(invite: item.invite) { app.shareInvite = nil }
+            ShareViewerView(invite: item.invite, epk: item.epk) { app.shareInvite = nil }
         }
         .tint(Theme.accent)
         .onDisappear { workspace.agent.pause() }
@@ -139,6 +139,13 @@ struct AppSettingsView: View {
                     NavigationLink { ModelSettingsView(agent: app.agent) } label: {
                         Label("模型与服务", systemImage: "sparkles")
                     }
+                }
+                Section {
+                    NavigationLink { AccountView(app: app) } label: {
+                        Label(AccountModel.shared.session?.displayName ?? String(localized: "登录账号"), systemImage: "person.crop.circle")
+                    }
+                } footer: {
+                    Text("可选。登录同一个账号的手机和 Mac 之间不用扫码。")
                 }
                 Section {
                     NavigationLink { ScreenShareHubView(app: app) } label: {

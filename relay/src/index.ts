@@ -29,7 +29,10 @@
 //                       the daemon scopes its cookie Path and links to it
 //   x-forwarded-for     the client's address
 
-export interface Env {
+import { handleAccounts, type AccountEnv } from "./accounts";
+export { Account } from "./accounts";
+
+export interface Env extends AccountEnv {
   PHONES: DurableObjectNamespace;
 }
 
@@ -76,6 +79,8 @@ export default {
     const url = new URL(request.url);
     const target = route(url);
     if (!target) {
+      const answered = await handleAccounts(request, env);
+      if (answered) return answered;
       return url.pathname === "/" ? new Response("iphone-use relay\n") : new Response("not found\n", { status: 404 });
     }
     if ("error" in target) return target.error;

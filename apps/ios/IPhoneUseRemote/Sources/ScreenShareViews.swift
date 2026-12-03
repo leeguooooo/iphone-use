@@ -6,6 +6,8 @@ import UIKit
 /// Wraps an invite so it can drive `fullScreenCover(item:)`.
 struct ShareInviteItem: Identifiable {
     let invite: ShareInvite
+    /// Set for a share found in the account directory (no QR code).
+    var epk: String? = nil
     var id: String { invite.id }
 }
 
@@ -55,6 +57,7 @@ struct ScreenShareHubView: View {
                     }
                 }
             }
+            AccountShareOffersSection(app: app)
             Section {
                 Button { faceTime = true } label: {
                     Label("用 FaceTime 远程控制", systemImage: "video")
@@ -84,6 +87,7 @@ struct ScreenShareHubView: View {
 
 struct ShareHostView: View {
     @ObservedObject private var host = ShareHostModel.shared
+    @ObservedObject private var account = AccountModel.shared
     @State private var name = UIDevice.current.name
     @State private var showRelay = false
     @State private var faceTime = false
@@ -96,7 +100,7 @@ struct ShareHostView: View {
             case .idle:
                 startSection
             case .waiting:
-                inviteSection
+                if host.record?.viaAccount == true { accountOfferSection } else { inviteSection }
                 Section { stopButton(String(localized: "取消邀请")) }
             case .asking(let viewer, let id, let code):
                 Section {
@@ -135,7 +139,7 @@ struct ShareHostView: View {
             case .ended(let reason):
                 Section {
                     Label(reason, systemImage: "checkmark.circle")
-                    Button("重新共享") { host.begin(name: name) }
+                    Button("重新共享") { host.begin(name: name, viaAccount: host.record?.viaAccount == true) }
                     Button("完成") { host.reset() }
                 }
                 hintsSection
@@ -162,6 +166,12 @@ struct ShareHostView: View {
                 Label("生成邀请", systemImage: "qrcode")
             }
             .buttonStyle(ProminentButtonStyle())
+            if account.signedIn {
+                Button { host.begin(name: name.isEmpty ? "iPhone" : name, viaAccount: true) } label: {
+                    Label("让我账号里的设备查看（不用扫码）", systemImage: "person.2")
+                }
+                .buttonStyle(ProminentButtonStyle(filled: false))
+            }
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
                 Text("会生成一个 15 分钟内有效、只能用一次的二维码。对方扫码后，你在这里同意，再开始共享。")
@@ -205,6 +215,22 @@ struct ShareHostView: View {
         }
     }
 
+    @ViewBuilder private var accountOfferSection: some View {
+        Section {
+            Text("已发到你登录同一个账号的其他设备。在那台设备上打开「设置 › 屏幕共享」，点「查看「\(host.record?.sharerName ?? "")」的屏幕」。")
+                .font(.footnote)
+            HStack {
+                Circle().fill(host.relayConnected ? Theme.ok : Theme.busy).frame(width: 8, height: 8)
+                Text(host.relayConnected ? "等待你的其他设备…" : "正在连接中继…")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("同一账号，不用扫码")
+        } footer: {
+            Text("15 分钟内有效。对方发来请求后，你仍要核对四位数字并同意。保持这个页面打开。")
+        }
+    }
+
     @ViewBuilder private var hintsSection: some View {
         if let hints = host.record?.hints, !hints.isEmpty {
             Section("对方的指引") {
@@ -227,8 +253,8 @@ struct ShareViewerView: View {
     @State private var faceTime = false
     @FocusState private var typing: Bool
 
-    init(invite: ShareInvite, onClose: @escaping () -> Void) {
-        _model = StateObject(wrappedValue: ShareViewerModel(invite: invite))
+    init(invite: ShareInvite, epk: String? = nil, onClose: @escaping () -> Void) {
+        _model = StateObject(wrappedValue: ShareViewerModel(invite: invite, epk: epk))
         self.onClose = onClose
     }
 

@@ -53,6 +53,33 @@ the id is cut short there because whoever has it can reach the phone's sign-in
 page. The full address is in `relay-identity.json` in the daemon's state
 directory (`"id"`), or in the log at `RUST_LOG=server::relay_client=debug`.
 
+## Accounts (optional)
+
+The relay also keeps the device list that lets a person's own signed-in phones and Macs find each
+other without QR codes (design: [docs/design/accounts.md](../docs/design/accounts.md)). It does not
+run an identity provider: it trusts access tokens from one OpenID Connect issuer, set in
+`wrangler.toml` `[vars]`:
+
+| Var | Meaning |
+| --- | --- |
+| `OIDC_ISSUER` | Issuer URL. Leave it empty to run without accounts (the `/v1/devices` routes then answer 404). |
+| `OIDC_APP_CLIENT_ID` | Client the iPhone app uses: authorization code + PKCE + refresh token, redirect `iphoneuse://oauth/callback`. |
+| `OIDC_CLI_CLIENT_ID` | Client `iphone-use login --account` uses on a Mac: device code grant (RFC 8628) + refresh token. |
+| `OIDC_AUDIENCES` | Optional, comma separated. Accepted `aud` values; defaults to the two clients. |
+| `OIDC_TENANT` | Optional. When set, the token's `tid` claim must match it. |
+| `OIDC_SCOPES` | Optional, default `openid profile email`. |
+| `ACCOUNT_URL` / `ACCOUNT_DELETE_URL` | Optional. The account page, and an endpoint the app calls with `DELETE` to delete the account. |
+
+Put both clients in one realm or tenant so `sub` is the same person on the phone and on the Mac.
+It needs discovery, JWKS (RS256 or ES256), PKCE and the device code grant, and access tokens whose
+`aud` contains the client id or whose `azp` equals it. Tested end to end with
+[cloudflare-sso](https://github.com/leeguooooo/cloudflare-sso); Keycloak, Authentik or Zitadel should
+fit those rules but have not been tried. Then point the app at your relay (Settings › Account › Server) and run
+`iphone-use login --relay https://your-relay` on the Mac.
+
+Clients read everything they need from `GET /.well-known/iphone-use`. The device list lives in the
+`Account` Durable Object, one per account; `npm test` runs the token and device-list tests.
+
 ## One origin per phone (optional)
 
 The path form `https://<relay>/p/<id>/…` puts every phone on one origin, so

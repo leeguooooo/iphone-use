@@ -79,17 +79,22 @@ final class ShareHostModel: ObservableObject {
     var invite: ShareInvite? { record?.invite }
 
     /// A new invite (the old one, if any, stops working).
-    func begin(name: String) {
+    /// `viaAccount`: offer it to the person's own signed-in devices (no QR
+    /// code) through the account directory, on the account's relay.
+    func begin(name: String, viaAccount: Bool = false) {
         endLocally(reason: nil, clear: true)
-        let relay = AddressInput.relayURL(relayAddress) ?? ShareConstants.defaultRelay
+        var relay = AddressInput.relayURL(relayAddress) ?? ShareConstants.defaultRelay
         UserDefaults.standard.set(relay.absoluteString, forKey: "share.relay")
-        let fresh = ShareRecord.new(relay: relay, sharerName: name)
+        if viaAccount, let accountRelay = AccountModel.shared.session?.server.relay { relay = accountRelay }
+        let fresh = viaAccount ? ShareRecord.newAccountOffer(relay: relay, sharerName: name)
+                               : ShareRecord.new(relay: relay, sharerName: name)
         guard ShareStore.save(fresh) else {
             record = nil
             return
         }
         record = fresh
         startTunnel(for: fresh)
+        if viaAccount { Task { await AccountModel.shared.publishShareOffer(fresh) } }
         #if DEBUG
         // Device QA reads the invite without scanning (devicectl copy from Documents).
         if let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
@@ -144,6 +149,11 @@ final class ShareHostModel: ObservableObject {
         }
         guard saved.id == record?.id || record == nil else { return }
         record = saved
+        // A viewer took the offer (its key fixed the secret), or the share
+        // moved on: take it out of the directory.
+        if saved.viaAccount == true, saved.offerKey == nil || saved.phase != .waiting {
+            Task { await AccountModel.shared.clearShareOffer(for: saved.id) }
+        }
         if saved.phase != .waiting {
             // The extension owns the tunnel now (or the session is over).
             tunnel?.stop()
@@ -174,6 +184,9 @@ final class ShareHostModel: ObservableObject {
     }
 
     private func endLocally(reason: String?, clear: Bool) {
+        if let id = record?.id, record?.viaAccount == true {
+            Task { await AccountModel.shared.clearShareOffer(for: id) }
+        }
         tunnel?.stop()
         tunnel = nil
         host = nil
@@ -243,8 +256,13 @@ final class ShareViewerModel: ObservableObject {
     private var everLive = false
     private var offline = 0
 
-    init(invite: ShareInvite, name: String = UIDevice.current.name) {
+    /// Account shares only: this viewer's ephemeral public key, sent on every
+    /// request so the sharer can agree the same secret (docs/design/accounts.md).
+    private let epk: String?
+
+    init(invite: ShareInvite, name: String = UIDevice.current.name, epk: String? = nil) {
         self.invite = invite
+        self.epk = epk
         keys = ShareKeys(secret: invite.secret)
         self.name = name
         let key = Self.viewerKey(invite.id)
@@ -369,6 +387,7 @@ final class ShareViewerModel: ObservableObject {
         let path = "/share/video"
         var request = URLRequest(url: invite.base.appendingPathComponent("share/video"))
         for (k, v) in keys.signedHeaders(method: "GET", path: path, viewer: viewerID) { request.setValue(v, forHTTPHeaderField: k) }
+        if let epk { request.setValue(epk, forHTTPHeaderField: "x-share-epk") }
         let reader = ShareVideoReader(request: request, key: keys.video, onMessage: { [weak self] message in
             self?.received(message)
         }, onEnd: { [weak self] in
@@ -427,6 +446,7 @@ final class ShareViewerModel: ObservableObject {
         request.httpMethod = method
         request.timeoutInterval = 20
         for (k, v) in keys.signedHeaders(method: method, path: path, viewer: viewerID) { request.setValue(v, forHTTPHeaderField: k) }
+        if let epk { request.setValue(epk, forHTTPHeaderField: "x-share-epk") }
         if let body {
             let plain = try JSONSerialization.data(withJSONObject: body)
             request.httpBody = ShareKeys.seal(plain, keys.control)

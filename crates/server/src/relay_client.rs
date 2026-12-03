@@ -59,16 +59,30 @@ pub fn public_url(relay: &str, state_dir: &Path) -> Option<String> {
     Some(format!("{}/p/{}", relay.trim_end_matches('/'), identity.id))
 }
 
+/// How often an open tunnel checks that `relay_url` still names its relay.
+const RECHECK_EVERY: Duration = Duration::from_secs(10);
+
 /// Keep the tunnel to the relay that `relay_url` names open for as long as the
 /// process runs. `relay_url` is asked again before each attempt, so a relay
-/// configured later is picked up.
-pub fn spawn(relay_url: impl Fn() -> Option<String> + Send + 'static, state_dir: PathBuf, port: u16) {
+/// configured later is picked up, and every [`RECHECK_EVERY`] while a tunnel is
+/// open: one whose relay is no longer named (signed out, another relay) is
+/// closed.
+pub fn spawn(relay_url: impl Fn() -> Option<String> + Send + Sync + 'static, state_dir: PathBuf, port: u16) {
     tokio::spawn(async move {
         let mut backoff = 1u64;
         loop {
             if let Some(relay) = relay_url() {
                 let started = std::time::Instant::now();
-                match run(&relay, &state_dir, port).await {
+                let changed = async {
+                    loop {
+                        tokio::time::sleep(RECHECK_EVERY).await;
+                        if relay_url().as_deref() != Some(relay.as_str()) {
+                            tracing::info!("relay tunnel: the relay changed; closing this tunnel");
+                            break;
+                        }
+                    }
+                };
+                match run(&relay, &state_dir, port, changed).await {
                     Ok(()) => backoff = 1,
                     Err(error) => tracing::warn!("relay tunnel: {error}"),
                 }
@@ -140,8 +154,14 @@ fn redacted_public_path(id: &str) -> String {
     format!("/p/{}…", id.chars().take(4).collect::<String>())
 }
 
-/// One tunnel session, until the relay or the network drops it.
-async fn run(relay: &str, state_dir: &Path, port: u16) -> Result<(), String> {
+/// One tunnel session, until the relay or the network drops it, or `stop`
+/// completes.
+async fn run(
+    relay: &str,
+    state_dir: &Path,
+    port: u16,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
     let identity = load_identity(state_dir)?;
     let url = format!("{}/t/{}", relay.trim_end_matches('/'), identity.id)
         .replacen("https://", "wss://", 1)
@@ -216,8 +236,13 @@ async fn run(relay: &str, state_dir: &Path, port: u16) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     let mut tasks: HashMap<u32, (tokio::task::JoinHandle<()>, Arc<tokio::sync::Semaphore>)> = HashMap::new();
+    let mut stop = std::pin::pin!(stop);
     let result = loop {
-        let message = match tokio::time::timeout(SILENCE_LIMIT, stream.next()).await {
+        let next = tokio::select! {
+            next = tokio::time::timeout(SILENCE_LIMIT, stream.next()) => next,
+            () = &mut stop => break Ok(()),
+        };
+        let message = match next {
             Ok(Some(message)) => message,
             Ok(None) => break Ok(()),
             Err(_) => break Err(format!("no answer from the relay for {}s; dialling again", SILENCE_LIMIT.as_secs())),
@@ -436,7 +461,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ipu-relay-silent-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let started = std::time::Instant::now();
-        let result = run(&format!("http://{addr}"), &dir, 1).await;
+        let result = run(&format!("http://{addr}"), &dir, 1, std::future::pending()).await;
         assert!(accepted.recv().await.is_some());
         let error = result.expect_err("a silent relay must end the tunnel");
         assert!(error.contains("no answer from the relay"), "{error}");
@@ -563,7 +588,7 @@ mod tests {
         let relay_url = format!("http://{relay_addr}");
         let tunnel = {
             let dir = dir.clone();
-            tokio::spawn(async move { run(&relay_url, &dir, port).await })
+            tokio::spawn(async move { run(&relay_url, &dir, port, std::future::pending()).await })
         };
         Harness { frames, daemon_events, tunnel, dir }
     }

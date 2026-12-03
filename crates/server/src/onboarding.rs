@@ -59,6 +59,28 @@ impl Target {
         self.base.clone()
     }
 
+    /// The daemon's address, for `account_cli`'s own calls.
+    pub fn daemon_base(&self) -> &str {
+        &self.base
+    }
+
+    /// The bearer token from the environment or the daemon's LaunchAgent.
+    pub fn daemon_token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    /// The state directory the daemon of this instance uses: an
+    /// IPHONE_USE_STATE_DIR override from the environment, else the one in
+    /// its LaunchAgent (install.sh carries it there), else the derived one.
+    pub fn daemon_state_dir(&self) -> std::path::PathBuf {
+        std::env::var("IPHONE_USE_STATE_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| plist_env(&self.instance.daemon_label, "IPHONE_USE_STATE_DIR"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.instance.state_dir.clone())
+    }
+
     /// The daemon's password is set (remote access refuses an open daemon).
     pub fn has_password(&self) -> bool {
         std::env::var("IPHONE_USE_PASSWORD")
