@@ -366,7 +366,7 @@ curl -s -H "$AUTH" -H "$MUTATION" -X POST "$HOST/agent/mode" -d '{"mode":"human"
   <tr><td><code>{"type":"keyboard"}</code></td><td>Dismiss the on-screen keyboard. <code>{"type":"key","name":"dismiss"}</code> and <code>hide</code> are aliases.</td></tr>
   <tr><td><code>{"type":"shortcut","name":"home"}</code></td><td>Supported through runner. <code>{"type":"home"}</code> is also accepted.</td></tr>
   <tr><td><code>{"type":"shortcut","name":"spotlight"}</code></td><td>Supported: go Home, then tap the SpringBoard Search pill.</td></tr>
-  <tr><td><code>{"type":"shortcut","name":"switcher"}</code></td><td><strong>Unsupported.</strong> runner cannot synthesize the App Switcher system gesture; the request fails instead of pretending success.</td></tr>
+  <tr><td><code>{"type":"shortcut","name":"switcher"}</code></td><td>Opens the App Switcher through the phone's hardware bridge (an ESP32 board or an Android phone paired as a keyboard, see <code>hardware</code> in status): two Home key presses, no AssistiveTouch needed. The runner cannot synthesize this gesture, so without a bridge the request is refused with <code>needs_hardware_bridge</code> and nothing is sent.</td></tr>
   <tr><td><code>{"type":"back"}</code></td><td>Navigate back with an on-device left-edge swipe.</td></tr>
   <tr><td><code>{"type":"launch_app","bundle":"com.apple.Preferences"}</code></td><td>Launch/foreground an app by bundle id. A limited known-name mapping is also accepted.</td></tr>
   <tr><td><code>{"type":"open_url","url":"https://example.com/page"}</code></td><td>Open a link through runner (<code>POST /session/:sid/url</code>): Safari, or the app that owns the scheme. The <code>url</code> needs a scheme and at most 2048 bytes (else <code>400 invalid_value</code>, nothing sent). <code>http</code>/<code>https</code> always open; any other scheme (<code>tel:</code>, <code>sms:</code>, <code>facetime:</code>, <code>mailto:</code>, <code>itms-services:</code>, app schemes such as <code>weixin://</code>) is refused with <code>403 url_scheme_not_allowed</code>, <code>outcome:"not_sent"</code>, unless the owner lists it in <code>IPHONE_USE_ALLOW_URL_SCHEMES</code> (comma list, <code>*</code> = any). Counts as one action against <code>IPHONE_USE_MAX_ACTIONS</code>, and leaves the app, so it is allowed while a blocked app is in front. The activity feed shows the host only.</td></tr>
@@ -871,7 +871,7 @@ curl -s -H "$AUTH" -H "$MUTATION" -X POST "$HOST/agent/input" -d '{"type":"scrol
 </aside>
 <aside class="note">
   <strong>System-command boundary.</strong> runner supports Home, Spotlight, Back, keyboard
-  dismissal, and the documented named keys. App Switcher is unsupported. Launching the
+  dismissal, and the documented named keys. App Switcher needs a hardware bridge. Launching the
   Shortcuts bridge, Control Center, and other system gestures are out of scope until they
   gain a device-side implementation and hardware acceptance.
 </aside>

@@ -17,6 +17,7 @@ pub mod file_handoff;
 pub mod focus;
 pub mod guard;
 pub mod h264sps;
+pub mod hid;
 pub mod home_layout;
 pub mod http;
 pub mod input_continuation;

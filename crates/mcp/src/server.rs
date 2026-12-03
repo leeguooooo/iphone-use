@@ -320,8 +320,8 @@ pub struct KeyParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShortcutParams {
-    /// Home, Spotlight, screen lock (`lock`), Photos capture (`save_screenshot`), or physical-only `volume_up` / `volume_down`.
-    /// App Switcher is unsupported by the device runner.
+    /// Home, Spotlight, screen lock (`lock`), the App Switcher (`switcher`, through a hardware bridge), Photos capture
+    /// (`save_screenshot`), or physical-only `volume_up` / `volume_down`.
     pub name: String,
     /// Default true: reply with the settled screen (delta since your last
     /// look, or the full tree); false = bare action, fastest.
@@ -1926,13 +1926,11 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "System shortcut: home, spotlight, lock (locks the screen; a passcode-protected phone \
-        requires a person to unlock it again), volume_up/volume_down (physical device; the ACK confirms \
-        the request, not the level) or save_screenshot (a mutation, unlike phone_screenshot: the \
-        receipt means requested, not saved; if iOS shows a preview choose Done/Save there, never \
-        take another; check Photos before claiming saved). Never replay an uncertain capture or \
-        volume press. App Switcher is unsupported; unknown names fail before input. phone_key for \
-        field keys, launch_app for an app."
+        description = "Run home, spotlight, or lock. A person must unlock a passcode-protected phone after lock. \
+        switcher opens App Switcher via an ESP32/Android hardware bridge. Without one, needs_hardware_bridge is returned before input. \
+        volume_up/volume_down require a physical phone and acknowledge the request only. save_screenshot requests a Photos capture. \
+        If iOS shows a preview, choose Done/Save and check Photos. Never replay an uncertain capture or volume press. \
+        Unknown names fail before input. Use phone_key for field keys."
     )]
     async fn phone_shortcut(
         &self,
@@ -1941,16 +1939,11 @@ impl PhoneHandler {
         self.progress_reset();
         let name = name.trim().to_ascii_lowercase();
         match name.as_str() {
-            "home" | "spotlight" | "lock" | "save_screenshot" | "volume_up" | "volume_down" => {
+            "home" | "spotlight" | "lock" | "switcher" | "save_screenshot" | "volume_up" | "volume_down" => {
                 send_input_observed(&self.daemon, &InputMsg::Shortcut { name }, observe).await
             }
-            "switcher" => CallToolResult::error(vec![ContentBlock::text(
-                "unsupported shortcut 'switcher': the device runner cannot open \
-                 the iOS App Switcher; use home, spotlight, or launch an app by a \
-                 supported device action instead",
-            )]),
             _ => CallToolResult::error(vec![ContentBlock::text(format!(
-                "unsupported shortcut '{name}'; supported: home, spotlight, lock, save_screenshot, volume_up, volume_down"
+                "unsupported shortcut '{name}'; supported: home, spotlight, lock, switcher, save_screenshot, volume_up, volume_down"
             ))]),
         }
     }
@@ -4471,9 +4464,9 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
             PhoneStep::Shortcut { name, after_ms } => {
                 validate_after(after_ms)?;
                 let name = name.trim().to_ascii_lowercase();
-                if !matches!(name.as_str(), "home" | "spotlight" | "lock" | "save_screenshot" | "volume_up" | "volume_down") {
+                if !matches!(name.as_str(), "home" | "spotlight" | "lock" | "switcher" | "save_screenshot" | "volume_up" | "volume_down") {
                     return Err(format!(
-                        "steps[{index}] has unsupported shortcut {name:?}; supported: home, spotlight, lock, save_screenshot, volume_up, volume_down; no action was sent"
+                        "steps[{index}] has unsupported shortcut {name:?}; supported: home, spotlight, lock, switcher, save_screenshot, volume_up, volume_down; no action was sent"
                     ));
                 }
                 action_step(serde_json::json!({"type":"shortcut","name":name}), after_ms)
@@ -6559,7 +6552,7 @@ mod tests {
                 after_ms: 0,
             },
             PhoneStep::Shortcut {
-                name: "switcher".to_string(),
+                name: "app_switcher".to_string(),
                 after_ms: 0,
             },
         ])

@@ -172,7 +172,7 @@
       </div>
       <ul>
         <li>It cannot get past the passcode or Face ID; someone has to unlock the phone.</li>
-        <li>App Switcher and Control Center are system gestures the runner cannot reach. System alerts are answered through their own action, not by tapping.</li>
+        <li>App Switcher and Control Center are system gestures the runner cannot reach. A phone with a hardware bridge (an ESP32 board, or an Android phone acting as a keyboard) can open the App Switcher, with AssistiveTouch off; Control Center stays out of reach. System alerts are answered through their own action, not by tapping.</li>
         <li><code>force_press</code> needs 3D Touch; on every iPhone since the XR / 11 it is refused before touching the screen. A long press (<code>menu</code>) works instead.</li>
         <li>An action whose outcome is unknown is marked <code>retry_safe:false</code>: the agent reads the screen again before doing anything else.</li>
       </ul>
