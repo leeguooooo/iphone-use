@@ -1,3 +1,4 @@
+# Forks (repository owner other than leeguooooo) always run on GitHub-hosted runners: the build Mac is not theirs.
 name: iOS app
 # Runners: jobs moved off GitHub-hosted runners follow the repository variable USE_HOSTED_RUNNERS
 # (self-hosted `build` Mac by default, "true" = GitHub-hosted); the older jobs follow SELF_HOSTED_RUNNER.
@@ -40,8 +41,8 @@ jobs:
   remote-connection:
     name: Remote connection and credential recovery
     # The iOS app requires Swift 6 on a supported macOS runner image.
-    if: vars.USE_HOSTED_RUNNERS == 'true' || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ vars.USE_HOSTED_RUNNERS == 'true' && 'macos-15' || fromJSON('["self-hosted","build"]') }}
+    if: (vars.USE_HOSTED_RUNNERS == 'true' || github.repository_owner != 'leeguooooo') || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ (vars.USE_HOSTED_RUNNERS == 'true' || github.repository_owner != 'leeguooooo') && 'macos-15' || fromJSON('["self-hosted","build"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
