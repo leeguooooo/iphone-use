@@ -88,7 +88,7 @@ namespace) per account. Errors: `401 {"error":"invalid_token","error_description
 	  "created_at": 1764700000 }             // set by the relay
 
 Limits: body <= 8 KiB, at most 50 devices per account, `lan` at most 8 entries, every URL
-http(s) and <= 512 chars. Devices not updated for 90 days are dropped on the next write.
+http(s) and <= 512 chars. Devices not updated for 90 days are dropped by a daily sweep (a Durable Object alarm).
 
 | Route | Does |
 | --- | --- |
@@ -151,6 +151,18 @@ existing auth limiter. A daemon that is not signed in answers `401 {"error":"acc
 The app lists `kind: mac|phone-daemon` devices from the directory, picks the address like a
 scanned pairing link (LAN first via `/pair/probe`, then `public`, then `relay`), sends
 `account_token`, and stores the result as a normal paired connection.
+
+**What the relay can do.** For a Mac reached through the relay, TLS ends at the relay, so the
+relay operator sees the app's access token on its way to `POST /pair` (and, as before, the
+session cookie and device token on every later request). Whoever runs the relay can therefore pair
+with a signed-in Mac; this is the same trust the relay already had for daemons reached through it.
+Self-host the relay to remove that party. Phone-to-phone shares do not have this property (ECDH).
+Signing in turns the daemon's relay tunnel on unless `IPHONE_USE_RELAY_URL=off`. The app sends the
+account token only to HTTPS addresses (relay or public), never to a LAN `http://` address.
+
+Accepted tokens (relay and daemon): `aud` contains the client, or `azp` equals it (providers that
+put a resource in `aud`, such as Keycloak); `token_use`, when present, must be `access`. Tested
+end to end with cloudflare-sso only.
 
 ## App sign-in
 

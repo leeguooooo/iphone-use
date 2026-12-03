@@ -118,6 +118,11 @@ struct AccountDevice: Codable, Identifiable, Equatable, Sendable {
         return out
     }
 
+    /// The addresses the account's token may be sent to: HTTPS only. A LAN
+    /// address is plain HTTP, and on another network the same private IP can
+    /// be someone else's machine.
+    var accountPairAddresses: [URL] { daemonAddresses.filter { $0.scheme?.lowercased() == "https" } }
+
     static func decodeList(_ data: Data) -> [AccountDevice]? {
         struct List: Decodable { var devices: [AccountDevice] }
         let decoder = JSONDecoder()
@@ -131,13 +136,15 @@ enum AccountError: LocalizedError, Equatable {
     case cancelled
     case signedOut
     case rejected(String)
+    /// The refresh token no longer works (invalid_grant): signed out.
+    case grantRevoked
     case network(String)
 
     var errorDescription: String? {
         switch self {
         case .accountsOff: return String(localized: "这个服务器没有开启账号登录。")
         case .cancelled: return nil
-        case .signedOut: return String(localized: "登录已失效，请重新登录。")
+        case .signedOut, .grantRevoked: return String(localized: "登录已失效，请重新登录。")
         case let .rejected(text): return text
         case let .network(text): return String(localized: "网络请求失败：\(text)")
         }
@@ -386,8 +393,9 @@ final class AccountModel: ObservableObject {
             let fresh = try await task.value
             store(fresh)
             return fresh.accessToken
-        } catch AccountError.rejected {
-            // invalid_grant: the session is gone (signed out elsewhere, revoked).
+        } catch AccountError.grantRevoked {
+            // The session is gone (signed out elsewhere, revoked). Anything
+            // else (rate limited, server trouble) keeps the session.
             forget()
             problem = AccountError.signedOut.errorDescription
             throw AccountError.signedOut
@@ -523,6 +531,9 @@ final class AccountModel: ObservableObject {
         let (status, data) = try await form(server.tokenEndpoint, fields)
         let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         guard status == 200, let access = json["access_token"] as? String else {
+            if json["error"] as? String == "invalid_grant", fields["grant_type"] == "refresh_token" {
+                throw AccountError.grantRevoked
+            }
             if (400..<500).contains(status) {
                 throw AccountError.rejected((json["error_description"] as? String) ?? (json["error"] as? String) ?? "HTTP \(status)")
             }

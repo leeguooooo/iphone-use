@@ -43,7 +43,8 @@ impl std::fmt::Display for JwtError {
 #[derive(Debug, Clone)]
 pub struct Expect<'a> {
     pub issuer: &'a str,
-    /// One accepted audience; `aud` (string or array) must contain it.
+    /// One accepted audience; `aud` (string or array) must contain it, or
+    /// `azp` must equal it (providers such as Keycloak put the client there).
     pub audience: &'a str,
     pub sub: Option<&'a str>,
     /// Compared only when the token carries a `tid` too.
@@ -180,9 +181,14 @@ fn check_claims(claims: &Value, expect: &Expect<'_>) -> Result<(), JwtError> {
         Value::String(aud) => aud == expect.audience,
         Value::Array(list) => list.iter().any(|aud| aud.as_str() == Some(expect.audience)),
         _ => false,
-    };
+    } || claims["azp"].as_str() == Some(expect.audience);
     if !aud_ok {
         return claim("not issued to the iPhone app".into());
+    }
+    // An ID token carries the same audience: only access tokens stand in
+    // for a pairing code.
+    if claims["token_use"].as_str().is_some_and(|use_| use_ != "access") {
+        return claim("not an access token".into());
     }
     let Some(exp) = claims["exp"].as_u64() else {
         return claim("no expiry".into());
@@ -353,6 +359,11 @@ mod tests {
             let mut c = claims();
             c["aud"] = json!("app-client");
             assert!(check(&signer, &keys, &signer.token(&c)).is_ok());
+            // Keycloak style: aud names another resource, azp is the app.
+            c["aud"] = json!("account");
+            c["azp"] = json!("app-client");
+            c["token_use"] = json!("access");
+            assert!(check(&signer, &keys, &signer.token(&c)).is_ok());
             // No tid in the token: not compared.
             let mut c = claims();
             c.as_object_mut().unwrap().remove("tid");
@@ -375,6 +386,13 @@ mod tests {
         assert!(refuse(&|c| c["iss"] = json!("https://evil.example")).contains("identity provider"));
         assert!(refuse(&|c| c["aud"] = json!("cli-client")).contains("iPhone app"));
         assert!(refuse(&|c| c["aud"] = json!(["cli-client"])).contains("iPhone app"));
+        // A CLI token whose authorized party is the CLI is still refused.
+        assert!(refuse(&|c| {
+            c["aud"] = json!("account");
+            c["azp"] = json!("cli-client");
+        })
+        .contains("iPhone app"));
+        assert!(refuse(&|c| c["token_use"] = json!("id")).contains("access token"));
         assert!(refuse(&|c| c["exp"] = json!(NOW - LEEWAY_SECS - 1)).contains("expired"));
         assert!(refuse(&|c| {
             c.as_object_mut().unwrap().remove("exp");

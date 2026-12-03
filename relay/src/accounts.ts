@@ -149,7 +149,9 @@ export async function verifyToken(token: string, config: AccountConfig, keys: Is
   if (!ok) throw new TokenError("bad signature");
   if (claims.iss !== config.issuer) throw new TokenError("wrong issuer");
   const aud = Array.isArray(claims.aud) ? claims.aud.filter((a): a is string => typeof a === "string") : typeof claims.aud === "string" ? [claims.aud] : [];
-  if (!aud.some((a) => config.audiences.includes(a))) throw new TokenError("wrong audience");
+  // Providers such as Keycloak put the client in azp and a resource in aud.
+  const azp = typeof claims.azp === "string" ? claims.azp : null;
+  if (!aud.some((a) => config.audiences.includes(a)) && !(azp && config.audiences.includes(azp))) throw new TokenError("wrong audience");
   const now = nowMs / 1000;
   if (typeof claims.exp !== "number" || claims.exp + 60 < now) throw new TokenError("expired");
   if (typeof claims.nbf === "number" && claims.nbf - 60 > now) throw new TokenError("not yet valid");
@@ -377,11 +379,22 @@ export class Account implements DurableObject {
       }
       const device: Device = { ...clean, created_at: existing?.created_at ?? now, updated_at: now };
       await this.state.storage.put("d:" + id, device);
+      // Daily sweep of devices nobody has seen for STALE_SECS (see alarm()).
+      if ((await this.state.storage.getAlarm()) === null) await this.state.storage.setAlarm(Date.now() + 86_400_000);
       return json(present([device], now)[0]);
     } catch (err) {
       if (err instanceof TokenError) return json({ error: "invalid_request", error_description: err.message }, 400);
       throw err;
     }
+  }
+
+  /// Drops devices not seen for STALE_SECS; runs daily while any remain.
+  async alarm(): Promise<void> {
+    const now = Math.floor(Date.now() / 1000);
+    const devices = await this.all();
+    const stale = devices.filter((d) => d.updated_at < now - STALE_SECS).map((d) => "d:" + d.id);
+    if (stale.length) await this.state.storage.delete(stale);
+    if (devices.length > stale.length) await this.state.storage.setAlarm(Date.now() + 86_400_000);
   }
 
   private async all(): Promise<Device[]> {

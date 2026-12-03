@@ -265,12 +265,15 @@ final class AppModel: ObservableObject {
     /// takes this account's token instead of a pairing code.
     @discardableResult
     func pair(account mac: AccountDevice) async -> AddOutcome {
-        let candidates = mac.daemonAddresses
-        // A Mac saved before (by scanning) keeps its entry.
+        // The account token only travels over HTTPS (its relay or public address).
+        let candidates = mac.accountPairAddresses
+        // A Mac saved before under one of those addresses keeps its entry.
         let known = candidates.first { url in devices.contains { $0.address == url.absoluteString } }
         guard let base = known ?? candidates.first else {
-            let outcome = AddOutcome.rejected(String(localized: "这台 Mac 还没有可用的地址。确认它上面的 iphone-use 在运行。"),
-                                              canSaveAnyway: false)
+            let message = mac.daemonAddresses.isEmpty
+                ? String(localized: "这台 Mac 还没有可用的地址。确认它上面的 iphone-use 在运行。")
+                : String(localized: "这台 Mac 只有局域网地址，账号登录信息不能明文发过去。请扫码连接，或让它的 iphone-use 打开中继后再试。")
+            let outcome = AddOutcome.rejected(message, canSaveAnyway: false)
             addError = Self.message(outcome)
             return outcome
         }

@@ -116,6 +116,11 @@ final class AccountTests: XCTestCase {
         XCTAssertTrue(list[0].isDaemon)
         XCTAssertEqual(list[0].daemonAddresses.map(\.absoluteString),
                        ["https://me.example", "https://relay.example/p/abc", "http://192.168.0.5:44321"])
+        // The account token never goes to the plain-HTTP LAN address.
+        XCTAssertEqual(list[0].accountPairAddresses.map(\.absoluteString), ["https://me.example", "https://relay.example/p/abc"])
+        var lanOnly = list[0]
+        lanOnly.urls = .init(lan: ["http://192.168.0.5:44321"])
+        XCTAssertTrue(lanOnly.accountPairAddresses.isEmpty)
         XCTAssertNotNil(list[1].openOffer())
         XCTAssertNil(list[2].openOffer())
     }

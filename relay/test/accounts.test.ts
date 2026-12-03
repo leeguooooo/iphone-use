@@ -58,6 +58,8 @@ test("rejects wrong issuer, audience, tenant, expiry, signature and token type",
     assert.rejects(verifyToken(await sign(k, claims), config, cache, now * 1000), (e: Error) => e instanceof TokenError && why.test(e.message));
   await bad({ ...good, iss: "https://evil" }, /issuer/);
   await bad({ ...good, aud: "other" }, /audience/);
+  await bad({ ...good, aud: "account", azp: "someone-else" }, /audience/);
+  assert.equal((await verifyToken(await sign(k, { ...good, aud: "account", azp: "app" }), config, cache, now * 1000)).sub, "u1");
   await bad({ ...good, tid: "t2" }, /tenant/);
   await bad({ ...good, exp: now - 61 }, /expired/);
   await bad({ ...good, nbf: now + 120 }, /not yet/);
@@ -109,7 +111,10 @@ test("listing hides lapsed offers and sorts newest first", () => {
 
 test("the account object stores, patches, lists and deletes devices", async () => {
   const store = new Map<string, unknown>();
+  let alarmAt: number | null = null;
   const storage = {
+    getAlarm: async () => alarmAt,
+    setAlarm: async (t: number) => { alarmAt = t; },
     get: async (k: string) => store.get(k),
     put: async (k: string, v: unknown) => void store.set(k, structuredClone(v)),
     delete: async (k: string | string[]) => { for (const x of [k].flat()) store.delete(x); return true; },
@@ -130,6 +135,15 @@ test("the account object stores, patches, lists and deletes devices", async () =
   assert.equal(r.status, 400);
   const list = await (await call("GET", "/v1/devices")).json();
   assert.deepEqual(list.devices.map((d: { name: string }) => d.name), ["Renamed"]);
+  assert.ok(alarmAt && alarmAt > Date.now(), "a write schedules the daily sweep");
+  // The sweep drops a device nobody has seen for 90 days and keeps the rest.
+  const old = "old_0123456789abcdefghijk";
+  store.set("d:" + old, { id: old, kind: "mac", name: "Old", created_at: 1, updated_at: 1 });
+  alarmAt = null;
+  await account.alarm();
+  assert.equal(store.has("d:" + old), false);
+  assert.equal(store.has("d:" + id), true);
+  assert.ok(alarmAt, "still devices left: sweep again tomorrow");
   assert.equal((await call("DELETE", "/v1/devices/" + id)).status, 200);
   assert.deepEqual((await (await call("GET", "/v1/devices")).json()).devices, []);
 });

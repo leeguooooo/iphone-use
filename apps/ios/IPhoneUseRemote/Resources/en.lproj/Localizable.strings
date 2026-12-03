@@ -817,3 +817,4 @@
 "同一个账号，不用扫码" = "Same account, no scan";
 "登录账号，自己的手机之间不用扫码" = "Sign in so your own phones skip the scan";
 "名字" = "Name";
+"这台 Mac 只有局域网地址，账号登录信息不能明文发过去。请扫码连接，或让它的 iphone-use 打开中继后再试。" = "This Mac only has local network addresses, and your sign-in can't be sent there unencrypted. Connect by scanning, or turn on the relay in its iphone-use and try again.";
