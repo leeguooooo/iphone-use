@@ -52,6 +52,16 @@ run with App Store builds is still to do (it needs a store release).
 The rest of this README covers controlling a phone through iphone-use, which still needs a computer
 for initial setup.
 
+## Accounts (optional)
+
+Settings › Account signs in through the relay's identity provider (`GET <relay>/.well-known/iphone-use`,
+then authorization code + PKCE in `ASWebAuthenticationSession`, redirect `iphoneuse://oauth/callback`).
+Signed in, the app lists the account's devices from the relay: phones offering their screen (viewed
+without a QR code; the key is agreed by ECDH between the two phones and both still show the check
+code) and Macs that ran `iphone-use login` (connected with the account's access token instead of a
+pairing code). Tokens stay in this app's Keychain; the broadcast extension never sees them. Settings ›
+Account › Server takes a self-hosted relay. Design: [docs/design/accounts.md](../../docs/design/accounts.md).
+
 ## Single-app integration (device acceptance in progress)
 
 The formal product installs one `com.leeguoo.iphone-use.remote` application. Its

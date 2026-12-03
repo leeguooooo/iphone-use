@@ -43,6 +43,8 @@ enum ConnectProblem: Equatable, Sendable {
     case notIphoneUse
     /// The daemon predates scan-to-connect.
     case daemonTooOld
+    /// The Mac is not signed in to the same account.
+    case accountRejected
     /// The daemon answered with an error status.
     case server(Int)
     case unreachable(Reach)
@@ -59,6 +61,7 @@ enum ConnectProblem: Equatable, Sendable {
             case .lockedOut: self = .lockedOut
             case .notIphoneUse: self = .notIphoneUse
             case .daemonTooOld: self = .daemonTooOld
+            case .accountRejected: self = .accountRejected
             case let .http(code, _):
                 self = code == 404 || (200..<400).contains(code) ? .notIphoneUse : .server(code)
             case .localNetworkDenied: self = .unreachable(.localNetworkDenied)
@@ -125,6 +128,7 @@ enum ConnectProblem: Equatable, Sendable {
         case .pairingRevoked, .sessionExpired: return String(localized: "需要重新登录")
         case .notIphoneUse: return String(localized: "这个地址不是 iphone-use")
         case .daemonTooOld: return String(localized: "Mac 端版本太旧")
+        case .accountRejected: return String(localized: "这台 Mac 不认这个账号")
         case .server: return String(localized: "Mac 上的服务出错了")
         case .unreachable(.localNetworkDenied): return String(localized: "没有本地网络权限")
         case .unreachable(.offline): return String(localized: "这台设备没有联网")
@@ -152,6 +156,8 @@ enum ConnectProblem: Equatable, Sendable {
             return String(localized: "这个地址有服务在应答，但不是 iphone-use。检查一下端口（默认 44321）。")
         case .daemonTooOld:
             return String(localized: "Mac 上的 iphone-use 不支持扫码连接，请先升级；也可以用控制密码连接。")
+        case .accountRejected:
+            return String(localized: "Mac 上的 iphone-use 没有登录同一个账号，或者登录已失效。在 Mac 上运行 iphone-use login 后再试，也可以扫码连接。")
         case let .server(code):
             return String(localized: "服务返回了错误（\(code)），稍后会自动重试。")
         case .unreachable(.timedOut):

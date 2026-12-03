@@ -8,6 +8,7 @@ struct WelcomeView: View {
     @State private var manual = false
     @State private var manualAfterScan = false
     @State private var screenShare = false
+    @State private var accountPage = false
     private var standalone: Bool { DeviceStore.supportsStandaloneControl }
 
     var body: some View {
@@ -74,6 +75,11 @@ struct WelcomeView: View {
                     }
                     .font(.subheadline.weight(.semibold))
                     .frame(minHeight: 44)
+                    Button { accountPage = true } label: {
+                        Label("登录账号，直接连接已登录的 Mac", systemImage: "person.crop.circle")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 44)
                     Text("演示播放从真实 iPhone 录下的画面，不连接任何设备。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -91,6 +97,9 @@ struct WelcomeView: View {
             }
             .appNavigationDestination(isPresented: $screenShare) {
                 ScreenShareHubView(app: app)
+            }
+            .appNavigationDestination(isPresented: $accountPage) {
+                AccountView(app: app)
             }
             .fullScreenCover(isPresented: $scanning, onDismiss: {
                 // "Enter by hand" from the scanner, once the camera is gone.
