@@ -9,6 +9,8 @@
 //! iphone-use status  # is the phone ready for agents (exit 0 when it is)
 //! iphone-use try     # a harmless first run: open Settings, read it, go Home
 //! iphone-use login   # one-time browser sign-in + a QR code for the phone
+//! iphone-use login --account [--relay URL] # sign in to an account (no QR for the app)
+//! iphone-use logout / account # sign that account out / show it
 //! iphone-use test    # run a test suite (iphone-use-mcp test)
 //! iphone-use schedule # scheduled flows and suites (iphone-use-mcp schedule)
 //! iphone-use simulators # list iOS simulators (preview)
@@ -28,6 +30,7 @@ use clap::{Parser, Subcommand};
 use server::config::Config;
 use server::http::{self, AppState};
 
+mod account_cli;
 mod onboarding;
 mod remote_cli;
 
@@ -350,6 +353,10 @@ enum Command {
     },
     /// Sign this Mac's browser in with a one-time link and show a QR code
     /// for the iPhone, without typing the password.
+    ///
+    /// With `--account` (or `--relay <url>`): sign this computer in to your
+    /// iphone-use account instead, so the Phone Use Remote app signed in to
+    /// the same account lists it and connects without a QR code.
     Login {
         /// A named instance (a second phone); default: IPHONE_USE_INSTANCE.
         #[arg(long)]
@@ -357,6 +364,31 @@ enum Command {
         /// Print the link instead of opening the browser.
         #[arg(long)]
         no_open: bool,
+        /// Sign this computer in to an account (shows a code to confirm in
+        /// the browser) instead of making a browser sign-in link.
+        #[arg(long)]
+        account: bool,
+        /// The relay that names the account server (implies --account);
+        /// default: IPHONE_USE_RELAY_URL, else the public iphone-use relay.
+        #[arg(long, value_name = "URL")]
+        relay: Option<String>,
+    },
+    /// Sign this computer out of its account: remove it from your device
+    /// list, revoke the sign-in and delete account.json.
+    Logout {
+        /// A named instance (a second phone); default: IPHONE_USE_INSTANCE.
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Which account this computer is signed in to, and its device id.
+    /// Exit 0 when signed in.
+    Account {
+        /// A named instance (a second phone); default: IPHONE_USE_INSTANCE.
+        #[arg(long)]
+        instance: Option<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Control the phone from any network: Tailscale or Cloudflare Tunnel.
     Remote {
@@ -1075,9 +1107,25 @@ fn main() -> Result<()> {
             let target = onboarding::Target::resolve(instance.as_deref())?;
             std::process::exit(remote_cli::run(&target, action)?)
         }
-        Command::Login { instance, no_open } => {
+        Command::Login {
+            instance,
+            no_open,
+            account,
+            relay,
+        } => {
             let target = onboarding::Target::resolve(instance.as_deref())?;
+            if account || relay.is_some() {
+                std::process::exit(account_cli::login(&target, relay, !no_open)?)
+            }
             std::process::exit(onboarding::run_login(&target, !no_open)?)
+        }
+        Command::Logout { instance } => {
+            let target = onboarding::Target::resolve(instance.as_deref())?;
+            std::process::exit(account_cli::logout(&target)?)
+        }
+        Command::Account { instance, json } => {
+            let target = onboarding::Target::resolve(instance.as_deref())?;
+            std::process::exit(account_cli::status(&target, json)?)
         }
         Command::Test { instance, args } => {
             let (instance, args) = take_instance(instance, args);
@@ -1433,15 +1481,34 @@ fn run_server(cfg: Config, state: Arc<AppState>, runtime_dir: std::path::PathBuf
             server::device_identity::spawn(state.clone());
         }
 
-        // The cloud relay, when configured: reach this daemon from anywhere.
-        // Only with a password — the relay puts every route on the internet.
-        let relay = std::env::var("IPHONE_USE_RELAY_URL").ok().filter(|v| !v.is_empty());
-        if server::remote::relay_allowed(cfg.password.is_some(), relay.as_deref()) {
-            let relay = relay.unwrap_or_default();
-            server::relay_client::spawn(move || Some(relay.clone()), server::instance::current().state_dir.clone(), cfg.port);
-        } else if relay.is_some() {
+        // The cloud relay: reach this daemon from anywhere. IPHONE_USE_RELAY_URL,
+        // else the relay of the account this Mac is signed in to (`iphone-use
+        // login --account`); `off` turns it off either way. Only with a
+        // password — the relay puts every route on the internet.
+        use server::account::RelayEnv;
+        let relay_env = server::account::relay_env();
+        let relay_url = {
+            let relay_env = relay_env.clone();
+            let account = state.account.clone();
+            let password_set = cfg.password.is_some();
+            move || -> Option<String> {
+                let url = match &relay_env {
+                    RelayEnv::Off => return None,
+                    RelayEnv::Url(url) => Some(url.clone()),
+                    RelayEnv::Unset => account.relay(),
+                };
+                server::remote::relay_allowed(password_set, url.as_deref()).then_some(url).flatten()
+            }
+        };
+        if cfg.password.is_some() && relay_env != RelayEnv::Off {
+            server::relay_client::spawn(relay_url.clone(), server::instance::current().state_dir.clone(), cfg.port);
+        } else if cfg.password.is_none() && matches!(relay_env, RelayEnv::Url(_)) {
             tracing::warn!("IPHONE_USE_RELAY_URL ignored: {}", server::remote::REQUIRES_PASSWORD);
+        } else if cfg.password.is_none() && state.account.file().is_some() {
+            tracing::warn!("cloud relay off for the signed-in account: {}", server::remote::REQUIRES_PASSWORD);
         }
+        // Signed in: keep this Mac listed in the account's device directory.
+        server::account::spawn(state.clone(), server::account::Describe::mac(), relay_url);
         let app = http::router(state);
         let serve_result = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal())

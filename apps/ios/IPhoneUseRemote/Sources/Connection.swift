@@ -157,7 +157,7 @@ enum ConnectProblem: Equatable, Sendable {
         case .daemonTooOld:
             return String(localized: "Mac 上的 iphone-use 不支持扫码连接，请先升级；也可以用控制密码连接。")
         case .accountRejected:
-            return String(localized: "Mac 上的 iphone-use 没有登录同一个账号，或者登录已失效。在 Mac 上运行 iphone-use login 后再试，也可以扫码连接。")
+            return String(localized: "Mac 上的 iphone-use 没有登录同一个账号，或者登录已失效。在 Mac 上运行 iphone-use login --account 后再试，也可以扫码连接。")
         case let .server(code):
             return String(localized: "服务返回了错误（\(code)），稍后会自动重试。")
         case .unreachable(.timedOut):

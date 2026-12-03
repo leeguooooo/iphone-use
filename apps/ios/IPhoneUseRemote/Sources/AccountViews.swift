@@ -14,13 +14,19 @@ struct AccountView: View {
         Form {
             if let session = account.session {
                 Section {
-                    AccountValueRow(title: "账号", value: session.displayName)
-                    if let email = session.email, email != session.displayName {
+                    if let name = session.name, !name.isEmpty {
+                        AccountValueRow(title: "名字", value: name)
+                    }
+                    if let email = session.email, !email.isEmpty {
                         AccountValueRow(title: "邮箱", value: email)
                     }
-                    TextField("这台设备的名字", text: $account.deviceName)
-                        .submitLabel(.done)
-                        .onSubmit { Task { await account.registerThisDevice(); await account.refreshDevices() } }
+                    HStack {
+                        Text("这台设备的名字")
+                        TextField("iPhone", text: $account.deviceName)
+                            .multilineTextAlignment(.trailing)
+                            .submitLabel(.done)
+                            .onSubmit { Task { await account.registerThisDevice(); await account.refreshDevices() } }
+                    }
                 } header: {
                     Text("账号")
                 } footer: {
@@ -40,7 +46,7 @@ struct AccountView: View {
                 } header: {
                     Text("我的设备")
                 } footer: {
-                    Text("Mac 上运行 iphone-use login 登录同一个账号后会出现在这里。向左滑可以移除不用的设备。")
+                    Text("Mac 上运行 iphone-use login --account 登录同一个账号后会出现在这里。向左滑可以移除不用的设备。")
                 }
                 Section {
                     if let url = session.server.accountURL {
@@ -136,7 +142,11 @@ struct AccountDeviceRow: View {
     }
 
     private var detail: String {
-        let seen = RelativeDateTimeFormatter().localizedString(for: Date(timeIntervalSince1970: device.updatedAt), relativeTo: Date())
+        // The relay's clock, not ours: never show a time in the future.
+        let formatter = RelativeDateTimeFormatter()
+        formatter.dateTimeStyle = .named
+        let now = Date()
+        let seen = formatter.localizedString(for: min(Date(timeIntervalSince1970: device.updatedAt), now), relativeTo: now)
         if device.openOffer() != nil { return String(localized: "正在共享屏幕 · \(seen)") }
         return String(localized: "活跃于 \(seen)")
     }
@@ -152,7 +162,7 @@ struct AccountMacsSection: View {
         Section {
             if account.signedIn {
                 if account.daemons.isEmpty {
-                    Text("账号里还没有 Mac。在 Mac 上运行 iphone-use login，登录同一个账号。")
+                    Text("账号里还没有 Mac。在 Mac 上运行 iphone-use login --account，登录同一个账号。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 ForEach(account.daemons) { mac in

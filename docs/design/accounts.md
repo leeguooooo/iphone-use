@@ -123,9 +123,9 @@ The sharer A (signed in) taps "Let my devices view":
 
 ## App ↔ Mac without pairing
 
-Daemon side (`iphone-use login`):
+Daemon side (`iphone-use login --account`; plain `iphone-use login` keeps making the one-time browser link that `install.sh` relies on):
 
-1. `iphone-use login [--relay <url>]` (default relay `https://iphone-use-relay.leeguoo.com`, or
+1. `iphone-use login --account [--relay <url>]` (default relay `https://iphone-use-relay.leeguoo.com`, or
    `IPHONE_USE_RELAY_URL`) fetches `/.well-known/iphone-use`, runs the device code grant with
    `cli_client_id`, prints `verification_uri_complete` + the user code (and a terminal QR), polls the
    token endpoint, and writes `<state dir>/account.json` (0600): `{relay, issuer, client_id,

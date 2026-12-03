@@ -58,7 +58,7 @@ Settings › Account signs in through the relay's identity provider (`GET <relay
 then authorization code + PKCE in `ASWebAuthenticationSession`, redirect `iphoneuse://oauth/callback`).
 Signed in, the app lists the account's devices from the relay: phones offering their screen (viewed
 without a QR code; the key is agreed by ECDH between the two phones and both still show the check
-code) and Macs that ran `iphone-use login` (connected with the account's access token instead of a
+code) and Macs that ran `iphone-use login --account` (connected with the account's access token instead of a
 pairing code). Tokens stay in this app's Keychain; the broadcast extension never sees them. Settings ›
 Account › Server takes a self-hosted relay. Design: [docs/design/accounts.md](../../docs/design/accounts.md).
 

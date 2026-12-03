@@ -767,7 +767,7 @@
 /* Accounts (docs/design/accounts.md) */
 "这台 Mac 还没有可用的地址。确认它上面的 iphone-use 在运行。" = "This Mac has no usable address yet. Make sure iphone-use is running on it.";
 "这台 Mac 不认这个账号" = "This Mac doesn't accept this account";
-"Mac 上的 iphone-use 没有登录同一个账号，或者登录已失效。在 Mac 上运行 iphone-use login 后再试，也可以扫码连接。" = "iphone-use on the Mac isn't signed in to the same account, or its sign-in has expired. Run iphone-use login on the Mac and try again, or connect by scanning.";
+"Mac 上的 iphone-use 没有登录同一个账号，或者登录已失效。在 Mac 上运行 iphone-use login --account 后再试，也可以扫码连接。" = "iphone-use on the Mac isn't signed in to the same account, or its sign-in has expired. Run iphone-use login --account on the Mac and try again, or connect by scanning.";
 "登录账号" = "Sign In";
 "可选。登录同一个账号的手机和 Mac 之间不用扫码。" = "Optional. Phones and Macs signed in to the same account connect without scanning.";
 "登录账号，直接连接已登录的 Mac" = "Sign in to connect to your signed-in Mac";
@@ -794,7 +794,7 @@
 "登录同一个账号的手机和 Mac 会互相列出来：看对方屏幕、连接自己的 Mac 都不用扫码。" = "Phones and Macs signed in to the same account list each other, so viewing a screen or connecting to your Mac needs no scan.";
 "移除" = "Remove";
 "我的设备" = "My Devices";
-"Mac 上运行 iphone-use login 登录同一个账号后会出现在这里。向左滑可以移除不用的设备。" = "A Mac shows up here after you run iphone-use login on it with the same account. Swipe left to remove a device you no longer use.";
+"Mac 上运行 iphone-use login --account 登录同一个账号后会出现在这里。向左滑可以移除不用的设备。" = "A Mac shows up here after you run iphone-use login --account on it with the same account. Swipe left to remove a device you no longer use.";
 "管理账号" = "Manage Account";
 "退出登录" = "Sign Out";
 "删除账号" = "Delete Account";
@@ -809,10 +809,11 @@
 "%@（这台）" = "%@ (this device)";
 "正在共享屏幕 · %@" = "Sharing screen · %@";
 "活跃于 %@" = "Active %@";
-"账号里还没有 Mac。在 Mac 上运行 iphone-use login，登录同一个账号。" = "No Macs on this account yet. Run iphone-use login on the Mac and sign in to the same account.";
+"账号里还没有 Mac。在 Mac 上运行 iphone-use login --account，登录同一个账号。" = "No Macs on this account yet. Run iphone-use login --account on the Mac and sign in to the same account.";
 "登录账号，直接连接你的 Mac" = "Sign in to connect to your Mac directly";
 "我账号里的 Mac" = "Macs on My Account";
 "你账号里的其他手机在「共享我的屏幕」里选「让我账号里的设备查看」后，会出现在这里。" = "Your other phones appear here after they choose “Let My Devices View” in Share My Screen.";
 "查看「%@」的屏幕" = "View %@'s Screen";
 "同一个账号，不用扫码" = "Same account, no scan";
 "登录账号，自己的手机之间不用扫码" = "Sign in so your own phones skip the scan";
+"名字" = "Name";

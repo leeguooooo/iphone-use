@@ -64,7 +64,7 @@ run an identity provider: it trusts access tokens from one OpenID Connect issuer
 | --- | --- |
 | `OIDC_ISSUER` | Issuer URL. Leave it empty to run without accounts (the `/v1/devices` routes then answer 404). |
 | `OIDC_APP_CLIENT_ID` | Client the iPhone app uses: authorization code + PKCE + refresh token, redirect `iphoneuse://oauth/callback`. |
-| `OIDC_CLI_CLIENT_ID` | Client `iphone-use login` uses on a Mac: device code grant (RFC 8628) + refresh token. |
+| `OIDC_CLI_CLIENT_ID` | Client `iphone-use login --account` uses on a Mac: device code grant (RFC 8628) + refresh token. |
 | `OIDC_AUDIENCES` | Optional, comma separated. Accepted `aud` values; defaults to the two clients. |
 | `OIDC_TENANT` | Optional. When set, the token's `tid` claim must match it. |
 | `OIDC_SCOPES` | Optional, default `openid profile email`. |
