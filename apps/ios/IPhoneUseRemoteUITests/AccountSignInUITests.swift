@@ -15,7 +15,8 @@ final class AccountSignInUITests: XCTestCase {
         app.launch()
 
         // Welcome screen (nothing paired yet) or Settings in the tabs.
-        let entry = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] '登录账号' OR label CONTAINS[c] 'Sign in'")).firstMatch
+        // Signed out it reads "Sign In"; signed in (a run that stopped halfway) it shows the account.
+        let entry = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] '登录账号' OR label CONTAINS[c] 'Sign in' OR label CONTAINS '@'")).firstMatch
         let settingsTab = app.buttons.matching(NSPredicate(format: "label IN {'设置', 'Settings'}")).firstMatch
         if !entry.waitForExistence(timeout: 5), settingsTab.waitForExistence(timeout: 10) {
             settingsTab.tap()
@@ -23,7 +24,11 @@ final class AccountSignInUITests: XCTestCase {
         XCTAssertTrue(entry.waitForExistence(timeout: 15))
         entry.tap()
         let signIn = app.buttons.matching(NSPredicate(format: "label == '登录' OR label == 'Sign In'")).firstMatch
-        XCTAssertTrue(signIn.waitForExistence(timeout: 10))
+        let signedOut = app.buttons.matching(NSPredicate(format: "label == '退出登录' OR label == 'Sign Out'")).firstMatch
+        if signedOut.waitForExistence(timeout: 5) {
+            signedOut.tap()
+        }
+        XCTAssertTrue(signIn.waitForExistence(timeout: 15))
         signIn.tap()
 
         // "Phone Use Remote wants to use account.leeguoo.com to sign in".
@@ -32,9 +37,17 @@ final class AccountSignInUITests: XCTestCase {
         if proceed.waitForExistence(timeout: 10) { proceed.tap() }
 
         let web = app.webViews.firstMatch
-        XCTAssertTrue(web.waitForExistence(timeout: 30))
+        let signOut = app.buttons.matching(NSPredicate(format: "label == '退出登录' OR label == 'Sign Out'")).firstMatch
+        // Already signed in on this device's browser: no form, straight back.
+        if web.waitForExistence(timeout: 20) {
         let emailField = web.textFields.firstMatch
-        XCTAssertTrue(emailField.waitForExistence(timeout: 30))
+        if !emailField.waitForExistence(timeout: 15) {
+            // "Choose an account": the browser still knows this account.
+            print("ACCOUNT-UITEST web tree:\n" + web.debugDescription)
+            let known = web.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", email)).firstMatch
+            if known.exists { known.tap() }
+        }
+        if emailField.waitForExistence(timeout: 15) {
         emailField.tap()
         sleep(1)
         app.typeText(email)
@@ -50,8 +63,9 @@ final class AccountSignInUITests: XCTestCase {
         app.typeText("\t")
         sleep(1)
         app.typeText(password + "\n")
+        }
+        }
 
-        let signOut = app.buttons.matching(NSPredicate(format: "label == '退出登录' OR label == 'Sign Out'")).firstMatch
         XCTAssertTrue(signOut.waitForExistence(timeout: 45), "never came back signed in")
         let thisPhone = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '（这台）' OR label CONTAINS '(this device)'")).firstMatch
         XCTAssertTrue(thisPhone.waitForExistence(timeout: 20), "this phone is not in the device list")
@@ -60,10 +74,14 @@ final class AccountSignInUITests: XCTestCase {
         add(shot)
         if env["ACCOUNT_DELETE"] == "1" {
             // Deletes the (throwaway) test account through the app.
-            app.buttons.matching(NSPredicate(format: "label IN {'删除账号', 'Delete Account'}")).firstMatch.tap()
-            let confirm = app.buttons.matching(NSPredicate(format: "label IN {'删除账号', 'Delete Account'}")).element(boundBy: 1)
-            XCTAssertTrue(confirm.waitForExistence(timeout: 10))
-            confirm.tap()
+            let row = app.buttons.matching(NSPredicate(format: "label IN {'删除账号', 'Delete Account'}")).firstMatch
+            let rowFrame = row.frame
+            row.tap()
+            let matches = app.buttons.matching(NSPredicate(format: "label IN {'删除账号', 'Delete Account'}"))
+            let shown = expectation(for: NSPredicate(format: "count >= 2"), evaluatedWith: matches)
+            wait(for: [shown], timeout: 10)
+            // The dialog's button is the one that is not the row (where it sits in the tree varies).
+            matches.allElementsBoundByIndex.first { $0.frame != rowFrame }?.tap()
             let deleted = app.staticTexts.matching(NSPredicate(format: "label IN {'账号已删除。', 'Account deleted.'}")).firstMatch
             XCTAssertTrue(deleted.waitForExistence(timeout: 30), "the account was not deleted")
             return
