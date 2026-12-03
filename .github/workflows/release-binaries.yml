@@ -350,6 +350,10 @@ jobs:
             orig_kcs=()
             while IFS= read -r k; do k="${k#"${k%%[![:space:]]*}"}"; k="${k#\"}"; orig_kcs+=("${k%\"}"); done < <(security list-keychains -d user)
             security list-keychains -d user -s "$KEYCHAIN" "${orig_kcs[@]}"
+            # Hosted images ship Apple's Developer ID G2 intermediate; the build Mac does not, and codesign
+            # then fails with errSecInternalComponent ("unable to build chain to self-signed root").
+            curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+            security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$KEYCHAIN" || true
           else
             security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
             security default-keychain -s "$KEYCHAIN"
