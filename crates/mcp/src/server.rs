@@ -308,7 +308,8 @@ pub struct ReadValueParams {
 #[serde(deny_unknown_fields)]
 pub struct KeyParams {
     /// Supported names: `return`/`enter`, `escape`, `space`, `tab`,
-    /// `delete`/`backspace`, `up`, `down`, `left`, `right`.
+    /// `delete`/`backspace`, `up`, `down`, `left`, `right`. Alias: `key`.
+    #[serde(alias = "key")]
     pub name: String,
     /// Default true: reply with the settled screen (delta since your last
     /// look, or the full tree); false = bare action, fastest.
@@ -495,8 +496,9 @@ pub enum PhoneStep {
         after_ms: u64,
     },
     /// Send one device key (return, escape, space, tab, delete, up, down,
-    /// left, right).
+    /// left, right). `key` is accepted for `name`.
     Key {
+        #[serde(alias = "key")]
         name: String,
         /// Pause after this step, ms.
         #[serde(default)]
@@ -520,11 +522,11 @@ pub enum PhoneStep {
         #[serde(default)]
         after_ms: u64,
     },
-    /// Launch or foreground an app: exactly one of `bundle` (bundle id) or
-    /// `app` (name, resolved as phone_apps does; ambiguous or unknown names
-    /// are refused with candidates, nothing sent).
+    /// Launch or foreground an app: exactly one of `bundle` (bundle id;
+    /// `bundle_id` is accepted) or `app` (name, resolved as phone_apps does;
+    /// ambiguous or unknown names are refused with candidates, nothing sent).
     LaunchApp {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, alias = "bundle_id", skip_serializing_if = "Option::is_none")]
         bundle: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<String>,
@@ -620,6 +622,27 @@ pub enum PhoneStep {
     /// Tap the point an earlier `locate_image` step in this batch bound.
     TapAt {
         at: String,
+        /// Pause after this step, ms.
+        #[serde(default)]
+        after_ms: u64,
+    },
+    /// Replace an ordinary text field's whole value without typing it key by
+    /// key: `element`+`snapshot` from phone_elements (stale trees refuse);
+    /// `value` up to 1000 characters, "" clears. Password fields are refused
+    /// before anything is sent (phone_login or a private hold instead).
+    /// Batches only: flows and suites refuse it.
+    SetValue {
+        element: u64,
+        snapshot: String,
+        value: String,
+        /// Pause after this step, ms.
+        #[serde(default)]
+        after_ms: u64,
+    },
+    /// Tap only an explicit hide-keyboard control (never Done, Return or
+    /// Search, so nothing is submitted). No keyboard up is a no-op success; a
+    /// keyboard without such a control fails the step.
+    KeyboardDismissOnly {
         /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
@@ -1982,6 +2005,25 @@ impl PhoneHandler {
             Ok(request) => request,
             Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
+        // An older daemon ignores refuse_secure and would type into a password
+        // field, so a batch with set_value needs one that advertises it.
+        if batch_has_set_value(&request) {
+            match self.daemon.capabilities().await {
+                Ok(response) if response.json.as_ref().is_some_and(refuses_secure_set_value) => {}
+                Ok(response) if response.status.is_success() => {
+                    return not_sent_result("set_value_unsupported", SET_VALUE_UNSUPPORTED.to_string());
+                }
+                Ok(response) => {
+                    return not_sent_result("capabilities_unavailable", format!(
+                        "capabilities_unavailable: GET /agent/capabilities answered HTTP {} ({}), so the batch with set_value was not sent; retry once the daemon answers",
+                        response.status.as_u16(), response.preview()));
+                }
+                Err(error) => {
+                    return not_sent_result("capabilities_unavailable", format!(
+                        "capabilities_unavailable: GET /agent/capabilities failed ({error:#}), so the batch with set_value was not sent; retry once the daemon answers"));
+                }
+            }
+        }
         let ends_with_lock = request["steps"]
             .as_array()
             .and_then(|steps| {
@@ -4183,6 +4225,32 @@ fn valid_bind_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+const SET_VALUE_UNSUPPORTED: &str = "set_value_unsupported: this daemon does not confirm that set_value refuses \
+password fields, so the batch was not sent (outcome not_sent, retry_safe true). Update iphone-use, or tap the \
+field and use a type step.";
+
+/// `set_value` binds a phone_elements snapshot and is sent only after the
+/// daemon confirms it refuses password fields, which only phone_run_steps
+/// checks; a saved flow or suite cannot carry it.
+pub(crate) fn refuse_batch_only_step(step: &serde_json::Value) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        step.get("kind").and_then(serde_json::Value::as_str) != Some("set_value"),
+        "set_value binds a phone_elements snapshot and runs only in phone_run_steps; use tap_locator + type in flows"
+    );
+    Ok(())
+}
+
+fn batch_has_set_value(request: &serde_json::Value) -> bool {
+    request["steps"].as_array().is_some_and(|steps| {
+        steps.iter().any(|step| step["action"]["type"].as_str() == Some("set_value"))
+    })
+}
+
+/// Does `GET /agent/capabilities` promise that set_value honours refuse_secure?
+fn refuses_secure_set_value(capabilities: &serde_json::Value) -> bool {
+    capabilities["supported"]["set_value_refuse_secure"].as_bool() == Some(true)
+}
+
 pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::Value, String> {
     const MAX_STEPS: usize = 24;
     const MAX_AFTER_MS: u64 = 3_000;
@@ -4669,6 +4737,30 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                     request["duration_ms"] = serde_json::json!(duration);
                 }
                 action_step(request, after_ms)
+            }
+            PhoneStep::SetValue { element, snapshot, value, after_ms } => {
+                validate_after(after_ms)?;
+                if snapshot.trim().is_empty() || snapshot.chars().count() > 200 {
+                    return Err(format!(
+                        "steps[{index}] set_value needs the snapshot token from phone_elements; no action was sent"
+                    ));
+                }
+                if value.chars().count() > 1_000 {
+                    return Err(format!(
+                        "steps[{index}] set_value value exceeds 1000 characters; use type for longer text; no action was sent"
+                    ));
+                }
+                // The daemon refuses a password field before any write: MCP
+                // keeps passwords on phone_login and the private hold (#471).
+                action_step(
+                    serde_json::json!({"type":"set_value","element":element,"snapshot":snapshot,
+                        "value":value,"refuse_secure":true}),
+                    after_ms,
+                )
+            }
+            PhoneStep::KeyboardDismissOnly { after_ms } => {
+                validate_after(after_ms)?;
+                action_step(serde_json::json!({"type":"keyboard_dismiss_only"}), after_ms)
             }
             PhoneStep::WaitFor {
                 expect,
@@ -6744,6 +6836,90 @@ mod tests {
             .is_some_and(|fields| fields.contains(&serde_json::json!("index"))));
         let action = serde_json::to_value(schemars::schema_for!(PhoneElementLocator)).unwrap();
         assert!(action["properties"].get("index").is_none());
+    }
+
+    #[test]
+    fn set_value_and_keyboard_dismiss_only_are_batch_steps() {
+        let steps: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([
+            {"kind":"set_value","element":4,"snapshot":"snap-1","value":"東京 2026","after_ms":100},
+            {"kind":"keyboard_dismiss_only"}
+        ]))
+        .unwrap();
+        let request = phone_steps_request(steps).unwrap();
+        let set = &request["steps"][0]["action"];
+        assert_eq!(set["type"], "set_value");
+        assert_eq!(set["element"], 4);
+        assert_eq!(set["snapshot"], "snap-1");
+        assert_eq!(set["value"], "東京 2026");
+        // Always asks the daemon to refuse a password field (#471).
+        assert_eq!(set["refuse_secure"], true);
+        assert_eq!(request["steps"][0]["after_ms"], 100);
+        assert_eq!(request["steps"][1]["action"], serde_json::json!({"type":"keyboard_dismiss_only"}));
+        assert!(batch_has_set_value(&request));
+        // "" clears the field and is valid.
+        let clear: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([
+            {"kind":"set_value","element":0,"snapshot":"s","value":""}])).unwrap();
+        assert!(phone_steps_request(clear).is_ok());
+        for bad in [
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":" ","value":"x"}),
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x".repeat(1001)}),
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x","after_ms":3001}),
+        ] {
+            let steps: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([bad])).unwrap();
+            assert!(phone_steps_request(steps).unwrap_err().contains("no action was sent"));
+        }
+        // The caller cannot switch the refusal off or name a different target shape.
+        for bad in [
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x","refuse_secure":false}),
+            serde_json::json!({"kind":"set_value","element":-1,"snapshot":"s","value":"x"}),
+            serde_json::json!({"kind":"set_value","snapshot":"s","value":"x"}),
+            serde_json::json!({"kind":"keyboard_dismiss_only","name":"done"}),
+        ] {
+            assert!(serde_json::from_value::<Vec<PhoneStep>>(serde_json::json!([bad])).is_err());
+        }
+        let tap: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([{"kind":"keyboard_dismiss_only"}])).unwrap();
+        assert!(!batch_has_set_value(&phone_steps_request(tap).unwrap()));
+    }
+
+    #[test]
+    fn set_value_is_refused_outside_phone_run_steps() {
+        assert!(refuse_batch_only_step(&serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x"})).is_err());
+        assert!(refuse_batch_only_step(&serde_json::json!({"kind":"keyboard_dismiss_only"})).is_ok());
+        assert!(refuse_batch_only_step(&serde_json::json!({"kind":"tap_locator","locator":{"label":"Save"}})).is_ok());
+    }
+
+    #[test]
+    fn set_value_needs_a_daemon_that_advertises_the_secure_refusal() {
+        assert!(refuses_secure_set_value(&serde_json::json!({"supported":{"set_value_refuse_secure":true}})));
+        for old in [
+            serde_json::json!({"supported":{"batch_actions":["set_value"]}}),
+            serde_json::json!({"supported":{"set_value_refuse_secure":"true"}}),
+            serde_json::json!({}),
+        ] {
+            assert!(!refuses_secure_set_value(&old), "{old}");
+        }
+    }
+
+    #[test]
+    fn key_and_bundle_id_are_aliases_for_name_and_bundle() {
+        let steps: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([
+            {"kind":"key","key":"return"},
+            {"kind":"launch_app","bundle_id":"com.apple.Preferences"}
+        ]))
+        .unwrap();
+        let request = phone_steps_request(steps).unwrap();
+        assert_eq!(request["steps"][0]["action"], serde_json::json!({"type":"key","name":"return"}));
+        assert_eq!(request["steps"][1]["action"]["bundle"], "com.apple.Preferences");
+        let params: KeyParams = serde_json::from_value(serde_json::json!({"key":"tab"})).unwrap();
+        assert_eq!(params.name, "tab");
+        // Both spellings at once is ambiguous and refused.
+        for both in [
+            serde_json::json!([{"kind":"key","key":"return","name":"tab"}]),
+            serde_json::json!([{"kind":"launch_app","bundle":"a.b","bundle_id":"c.d"}]),
+        ] {
+            assert!(serde_json::from_value::<Vec<PhoneStep>>(both).is_err());
+        }
+        assert!(serde_json::from_value::<KeyParams>(serde_json::json!({"key":"tab","name":"up"})).is_err());
     }
 
     #[test]

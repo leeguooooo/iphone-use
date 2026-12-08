@@ -624,7 +624,8 @@ or `observation_failed` (the read itself broke); `stale: true` means the tree re
 the previous successful read rather than the current screen, and `sparse: true` marks an
 empty or container-only tree, which is never called stable.
 
-Keyboard dismissal, uninstall, and target configuration stay HTTP-only. Full schemas:
+Done/Return keyboard dismissal, uninstall, and target configuration stay HTTP-only;
+`phone_run_steps` has `keyboard_dismiss_only` (an explicit hide-keyboard control only). Full schemas:
 [`crates/mcp/README.md`](../crates/mcp/README.md).
 
 `IPHONE_USE_MCP_TOOLS` in the server's `env` narrows what the model sees: `all` (the

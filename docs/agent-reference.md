@@ -767,8 +767,11 @@ is no longer cached). The action result and the observation are separate facts:
   `secure_field_use_set_value`. In MCP, use `phone_login` for an existing-account
   login from the user's vault. For signup, change-password or other non-login
   password entry, call `phone_hold` with `secs=120, private=true`, let the user enter it,
-  and resume after the private hold ends. `set_value` is HTTP-only, not a
-  `phone_run_steps` kind or an MCP tool. HTTP clients can send `POST /agent/input`
+  and resume after the private hold ends. The MCP `phone_run_steps` `set_value`
+  step sends `refuse_secure:true`, so a password field answers
+  `secure_field_use_phone_login` (`not_sent`) before anything is written; MCP
+  sends that step only when `GET /agent/capabilities` reports
+  `supported.set_value_refuse_secure`. HTTP clients can send `POST /agent/input`
   with `type: "set_value"`, the field's element and snapshot. When a web view ignores the direct write and the field stays empty,
   `set_value` taps the field and types the value in itself; a field still empty
   after that answers `409 value_not_applied`. A password's text never reads back
@@ -804,6 +807,12 @@ is no longer cached). The action result and the observation are separate facts:
   document picker's search field takes keyboard focus in another process, so
   typing there is refused with `no_focused_field`; open folders with element
   taps instead.
+- When the runner cannot prove which app is in front while it looks for the
+  focused field (a floating assistant or other overlay), typing answers
+  `409 foreground_unproven` with `outcome: "not_sent"`, `retry_safe: true` and
+  the runner's reason in `runner_error`: no key was sent. Close the overlay or
+  bring the app fully to the foreground, read the screen, focus the field and
+  type again.
 - Send one action at a time to a phone. Parallel calls (several tool calls in one
   turn) queue on the same device runner in no fixed order, and each one's
   `observe` result can include the others' changes. Put several actions in one
@@ -1411,9 +1420,10 @@ update / publish / report`, and the device tools `phone_logs`, `phone_crashes`,
   `Authorization: Bearer <token>` (else 401); without it only a loopback
   address is accepted. Each HTTP session presents its own owner
   (`<owner>-<n>`).
-- Not in MCP: `set_value`, `keyboard`, element/page `scroll`, uninstall
+- Not in MCP: `keyboard` (Done/Return dismissal), element/page `scroll`, uninstall
   (except `phone_install_app fresh=true`), intents. `launch_app`, `open_url`, `alert`, `picker`, `perform`, `swipe`,
-  `drag`, `longpress`, `multi_longpress`, `pinch`, `back` exist only as `phone_run_steps` step kinds.
+  `drag`, `longpress`, `multi_longpress`, `pinch`, `back`, `set_value` (password fields refused),
+  `keyboard_dismiss_only` exist only as `phone_run_steps` step kinds.
 
 ## Task metrics, runs and advice
 

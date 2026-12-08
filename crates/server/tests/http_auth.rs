@@ -4489,6 +4489,19 @@ fn control_against_clear(
     body: serde_json::Value,
     fail_clear: bool,
 ) -> (StatusCode, serde_json::Value, Vec<String>) {
+    control_against_at(source, value_now, with_snapshot, body, fail_clear, false)
+}
+
+/// As [`control_against_clear`]; `batch` sends the action as the only step
+/// of `POST /agent/actions` instead of `/control`.
+fn control_against_at(
+    source: &'static str,
+    value_now: &'static str,
+    with_snapshot: bool,
+    body: serde_json::Value,
+    fail_clear: bool,
+    batch: bool,
+) -> (StatusCode, serde_json::Value, Vec<String>) {
     block(async move {
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = seen.clone();
@@ -4544,11 +4557,16 @@ fn control_against_clear(
                 serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["snapshot"].clone();
             body["snapshot"] = snapshot;
         }
+        let (uri, body) = if batch {
+            ("/agent/actions", serde_json::json!({"steps":[{"kind":"action","action":body}]}))
+        } else {
+            ("/control", body)
+        };
         let response = app
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/control")
+                    .uri(uri)
                     .header("x-phone-control", "1")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(body.to_string()))
@@ -4715,6 +4733,51 @@ fn set_value_on_a_password_field_falls_back_to_typing_after_a_tap() {
         !lines[keys.unwrap()..].iter().any(|line| line.contains("/clear ")),
         "a filled field is not cleared again: {lines:?}"
     );
+}
+
+#[test]
+fn set_value_with_refuse_secure_never_writes_a_password_field() {
+    // MCP's phone_run_steps set_value (#471) keeps passwords on phone_login
+    // and the private hold: the daemon refuses before clearing or typing.
+    for batch in [false, true] {
+        let (status, json, lines) = control_against_at(
+            ONE_WEB_PASSWORD_FIELD,
+            "",
+            true,
+            serde_json::json!({"type":"set_value","element":2,"value":"s3cr.t","refuse_secure":true,"ttl_ms":2000}),
+            false,
+            batch,
+        );
+        assert_eq!(status, StatusCode::CONFLICT, "batch={batch} {json}; requests={lines:?}");
+        let refusal = if batch { &json["failed_step"]["error"] } else { &json["error"] };
+        assert!(json.to_string().contains("secure_field_use_phone_login"), "batch={batch} {json}");
+        if !batch {
+            assert_eq!(refusal, "secure_field_use_phone_login");
+            assert_eq!(json["outcome"], "not_sent");
+        }
+        assert_eq!(json["retry_safe"], true, "batch={batch} {json}");
+        assert!(
+            !lines.iter().any(|line| line.starts_with("POST")
+                && (line.contains("/clear ") || line.contains("/value ") || line.contains("/wda/keys ") || line.contains("/actions "))),
+            "nothing reached the field: {lines:?}"
+        );
+        assert!(!json.to_string().contains("s3cr.t"), "{json}");
+    }
+}
+
+#[test]
+fn set_value_with_refuse_secure_still_writes_an_ordinary_field() {
+    for batch in [false, true] {
+        let (status, json, lines) = control_against_at(
+            ONE_TEXT_FIELD,
+            "090-1234-5678",
+            true,
+            serde_json::json!({"type":"set_value","element":1,"value":"09012345678","refuse_secure":true,"ttl_ms":2000}),
+            false,
+            batch,
+        );
+        assert_eq!(status, StatusCode::OK, "batch={batch} {json}; requests={lines:?}");
+    }
 }
 
 #[test]

@@ -6921,6 +6921,9 @@ async fn agent_capabilities(State(state): State<Arc<AppState>>, headers: HeaderM
             "structured_action_recovery": true,
             "action_trace": {"opt_in":true,"storage":"bounded_memory","screenshots":false},
             "wait_absent_after_present": true,
+            // set_value with refuse_secure:true refuses a password field
+            // before writing; MCP sends set_value steps only when this is true.
+            "set_value_refuse_secure": true,
             "home_layout": {"source":"springboardservices","read_only":false,"write_actions":["backup","preview","apply","restore"],"write_needs_confirm":true,
                 "physical_only":true,"target_required":true,"positions":"derived_from_icon_state_order"},
             "drag_path": {
@@ -8778,6 +8781,8 @@ async fn tap_snapshot_element(
 /// Text inputs that `set_value` may resolve by frame when the row carries no
 /// label and no identifier.
 const TEXT_INPUT_KINDS: [&str; 4] = ["TextField", "SecureTextField", "SearchField", "TextView"];
+const SET_VALUE_SECURE_REFUSED_HINT: &str = "the element is a password field, so nothing was written. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with secs=120 and private=true and let the user enter it, wait for the user to explicitly confirm completion, then call phone_hold with secs=0 before resuming screen reads. Do not tap password characters on the keyboard";
+
 async fn set_value_snapshot_element(
     w: &mut crate::runner::RunnerClient,
     value: &serde_json::Value,
@@ -8791,6 +8796,11 @@ async fn set_value_snapshot_element(
         .to_string();
     let (rows, index, reused) = fetch_snapshot_row_reusing(w, value).await?;
     let row = &rows[index];
+    // MCP's phone_run_steps asks for this: a password stays with phone_login
+    // or the private hold, so refuse before anything reaches the field (#471).
+    if row.kind == "SecureTextField" && value.get("refuse_secure").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err(SnapshotElementTapError::Refused("secure_field_use_phone_login", SET_VALUE_SECURE_REFUSED_HINT));
+    }
     let element_id = if snapshot_row_locator(row).is_some() {
         let element_id = resolve_snapshot_row_element(w, &rows, index).await?;
         if reused && !verify_reused_row(w, &element_id, row).await? {
@@ -11481,6 +11491,18 @@ async fn runner_control_with_client(
 /// focused while the text went nowhere (#391).
 fn input_target_refusal(error: &anyhow::Error) -> Option<RunnerControlOutcome> {
     let runner = crate::runner::runner_http_error(error)?;
+    // `GET /wda/input-target` only reads the tree and binds a token; the
+    // runner proves the foreground process before it looks for a field, so a
+    // 409 there comes before any key event (#514).
+    if runner.operation == "GET /wda/input-target"
+        && runner.status == reqwest::StatusCode::CONFLICT
+        && runner.code.as_deref() == Some("foreground_unproven")
+    {
+        return Some(RunnerControlOutcome::Refused(
+            "foreground_unproven",
+            "the app in front could not be proven while looking for the focused field, so nothing was typed; close any floating overlay or bring the app fully to the foreground, read the screen, focus the field, then type again",
+        ));
+    }
     if !runner.nothing_sent() {
         return None;
     }
@@ -11493,7 +11515,7 @@ fn input_target_refusal(error: &anyhow::Error) -> Option<RunnerControlOutcome> {
     } else if message.starts_with("input_target_secure_field_requires_human") {
         Some(RunnerControlOutcome::Refused(
             "secure_field_use_set_value",
-            "the focused field is a password field, so nothing was typed. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with secs=120 and private=true and let the user enter it, wait for the user to explicitly confirm completion, then call phone_hold with secs=0 before resuming screen reads. Timer expiry is not confirmation; if entry is still in progress, renew the private hold without reading the screen. set_value is HTTP-only (POST /agent/input with type=set_value, element and snapshot); it is not a phone_run_steps kind or an MCP tool. Do not tap password characters on the keyboard",
+            "the focused field is a password field, so nothing was typed. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with secs=120 and private=true and let the user enter it, wait for the user to explicitly confirm completion, then call phone_hold with secs=0 before resuming screen reads. Timer expiry is not confirmation; if entry is still in progress, renew the private hold without reading the screen. a phone_run_steps set_value step refuses password fields too; only HTTP POST /agent/input with type=set_value, element and snapshot writes one. Do not tap password characters on the keyboard",
         ))
     } else if message.starts_with("newline_requires_multiline_field") {
         Some(RunnerControlOutcome::Refused(
@@ -11502,6 +11524,27 @@ fn input_target_refusal(error: &anyhow::Error) -> Option<RunnerControlOutcome> {
         ))
     } else {
         None
+    }
+}
+
+/// A dispatch that failed before anything able to change the screen went out
+/// is `NotSent`, not `Failed` (#519). `mark` is the client's
+/// [`last_post`](crate::runner::RunnerClient::last_post) taken just before
+/// the action: every request that can touch the phone moves it (it is set
+/// before the request is sent), so an unchanged mark proves only session
+/// setup, settings and reads ran — the cold-runner failures seen right after a
+/// released phone is brought back (a slow `POST /session`, a
+/// `GET /window/size` that errors). Anything else is left as it was.
+fn failed_before_any_post(
+    outcome: RunnerControlOutcome,
+    w: &crate::runner::RunnerClient,
+    mark: Option<std::time::Instant>,
+) -> RunnerControlOutcome {
+    if outcome == RunnerControlOutcome::Failed && w.last_post() == mark {
+        tracing::warn!("runner control failed before anything was dispatched: reporting not_sent");
+        RunnerControlOutcome::NotSent
+    } else {
+        outcome
     }
 }
 
@@ -12731,7 +12774,8 @@ async fn direct_control(
         } else {
             None
         };
-        *recover(dispatch_marker.lock()) = Some(client.last_post());
+        let action_mark = client.last_post();
+        *recover(dispatch_marker.lock()) = Some(action_mark);
         let dispatch_allowed = || capture_scope.current(&state) && tokio::time::Instant::now() < deadline;
         let outcome = scoped_runner_action(&state, &capture_scope, deadline, runner_control_with_client(
             &mut client,
@@ -12741,6 +12785,7 @@ async fn direct_control(
             false,
             Some(&dispatch_allowed),
         )).await;
+        let outcome = failed_before_any_post(outcome, &client, action_mark);
         if outcome == RunnerControlOutcome::Applied {
             state.touch_activity();
             if is_lock_shortcut(&value) {
@@ -13645,6 +13690,9 @@ fn validate_agent_action_value(
                 return invalid(
                     "set_value needs element, snapshot, and a string value up to 1000 characters",
                 );
+            }
+            if action.get("refuse_secure").is_some_and(|v| !v.is_boolean()) {
+                return invalid("set_value refuse_secure must be true or false");
             }
         }
         "text" => {
@@ -15008,6 +15056,7 @@ async fn agent_actions_scoped(
                                 })
                             };
                         }
+                        let action_mark = w.last_post();
                         let outcome = direct_agent_action(
                             &mut w,
                             &state.runner_actionable,
@@ -15018,6 +15067,7 @@ async fn agent_actions_scoped(
                             capture_scope.text_scope(named_owner(&headers)).as_ref(),
                         )
                         .await;
+                        let outcome = failed_before_any_post(outcome, &w, action_mark);
                         if outcome == RunnerControlOutcome::NotSent && !capture_scope.current(&state)
                         {
                             return if w.last_post() != post_mark {
@@ -16344,15 +16394,22 @@ fn foreground_unproven(error: &anyhow::Error) -> bool {
         error.status == reqwest::StatusCode::CONFLICT && error.code.as_deref() == Some("foreground_unproven"))
 }
 
-fn foreground_read_refusal() -> Response {
-    json_response(StatusCode::CONFLICT, serde_json::json!({
+/// The runner names which foreground check failed (no proven process, an AX
+/// root from another process, or a fallback app that does not match) in a
+/// fixed message with no screen content; `runner_error` keeps it (#513).
+fn foreground_read_refusal(error: &anyhow::Error) -> Response {
+    let mut body = serde_json::json!({
         "ok":false,"elements":[],"error":"foreground_unproven","outcome":"not_sent","retry_safe":true,
         "hint":"The visible foreground process could not be proven, so no application tree was returned. Close the floating overlay or bring the intended app fully to the foreground, then read again. The runner was not restarted."
-    }))
+    });
+    if let Some(runner) = crate::runner::runner_http_error(error) {
+        body["runner_error"] = runner.to_json();
+    }
+    json_response(StatusCode::CONFLICT, body)
 }
 
 fn first_read_failed(state: &AppState, error: &anyhow::Error) -> Response {
-    if foreground_unproven(error) { return foreground_read_refusal(); }
+    if foreground_unproven(error) { return foreground_read_refusal(error); }
     tracing::warn!("list read failed before any swipe: {error:#}");
     mark_runner_read_path_unactionable(state);
     json_response(
@@ -17826,6 +17883,7 @@ async fn agent_input_inner(
                     })
                 };
             }
+            let action_mark = client.last_post();
             let outcome = direct_agent_action(
                 &mut client,
                 &state.runner_actionable,
@@ -17836,6 +17894,7 @@ async fn agent_input_inner(
                 capture_scope.text_scope(named_owner(&headers)).as_ref(),
             )
             .await;
+            let outcome = failed_before_any_post(outcome, &client, action_mark);
             if outcome == RunnerControlOutcome::NotSent && !capture_scope.current(&state) {
                 return if client.last_post() != post_mark {
                     RunnerControlOutcome::ScopeInterrupted
@@ -18080,8 +18139,13 @@ async fn agent_input_inner(
             hinted_control_response(StatusCode::CONFLICT, error, "no_effect", hint)
         }
         RunnerControlOutcome::Refused(error, hint) => {
+            let mut body = serde_json::json!({"ok": false, "error": error, "outcome": "not_sent", "retry_safe": true, "hint": hint});
+            // The runner's own reason for the refusal, as run_steps reports it (#514).
+            if let Some(runner_error) = detail.as_ref().and_then(|d| d.get("runner_error")) {
+                body["runner_error"] = runner_error.clone();
+            }
             let mut response = with_scroll_alert_detail(
-                hinted_control_response(StatusCode::CONFLICT, error, "not_sent", hint), detail.as_ref()).await;
+                with_security_headers((StatusCode::CONFLICT, axum::Json(body)).into_response()), detail.as_ref()).await;
             if matches!(error, "checkout_confirmation_required" | "checkout_screen_unproven" | "target_state_unproven") {
                 response.extensions_mut().insert(ValueReadFence {
                     state: state.clone(), scope: capture_scope.clone(), max_bytes: 16 * 1024,
@@ -19536,7 +19600,7 @@ async fn agent_elements_inner(
         };
         // Screen size lets callers normalize point-space rects. Failure is
         // non-fatal; the element tree itself is still useful.
-        let screen = w.window_size().await.ok();
+        let screen = w.screen_size_for_read().await.ok();
         // Best-effort: a system alert is reported as its own block because the
         // flattened tree misses or misrepresents it (see RunnerClient::alert_summary).
         let alert = probe_alert(&mut w).await;
@@ -19551,7 +19615,7 @@ async fn agent_elements_inner(
     }
     if let Some(bounds)=explicit_bounds {
         if !matches!(&result,Ok(Ok(_))) {
-            if matches!(&result,Ok(Err(error)) if foreground_unproven(error)) {return foreground_read_refusal();}
+            if let Ok(Err(error)) = &result { if foreground_unproven(error) {return foreground_read_refusal(error);} }
             return json_response(if result.is_err() {StatusCode::GATEWAY_TIMEOUT} else {StatusCode::BAD_GATEWAY},
                 serde_json::json!({"ok":false,"elements":[],"error":if result.is_err() {"bounded_read_timeout"} else {"bounded_read_failed"},
                     "read_mode":"bounded","partial":true,"read_limits":{"max_depth":bounds.max_depth,"max_nodes":bounds.max_nodes},
@@ -19560,7 +19624,7 @@ async fn agent_elements_inner(
     }
     let (rows, screen, alert, geometric, coverage) = match result {
         Ok(Ok(result)) => result,
-        Ok(Err(error)) if foreground_unproven(&error) => return foreground_read_refusal(),
+        Ok(Err(error)) if foreground_unproven(&error) => return foreground_read_refusal(&error),
         Ok(Err(error)) if error.downcast_ref::<NativeSourceDeadline>().is_some() => {
             // A completed native timeout is a slow app, not a dead Runner.
             // begin_element_read already revoked the reused tree; no recovery
@@ -20896,7 +20960,7 @@ fn refresh_capture_verdict(state: &Arc<AppState>, hub: &Arc<crate::video::VideoH
             let (rows, window, png) = {
                 let mut w = runner.lock().await;
                 let rows = w.elements().await.ok()?;
-                let window = w.window_size().await.ok()?;
+                let window = w.screen_size_for_read().await.ok()?;
                 // The check reads rows against pixels at any scale: a sized
                 // JPEG is plenty and a fraction of the full PNG on the wire.
                 let shot = crate::runner::ShotRequest::jpeg(Some(1024));
@@ -20944,7 +21008,7 @@ async fn redacted_capture_wireframe(
     }
     let read = {
         let mut w = runner.lock().await;
-        match (w.elements().await, w.window_size().await) {
+        match (w.elements().await, w.screen_size_for_read().await) {
             (Ok(rows), Ok(window)) => Some((rows, window)),
             _ => None,
         }
@@ -24540,7 +24604,7 @@ async fn agent_screenshot_unfenced(
     let read = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         let mut w = runner.lock().await;
         let rows = w.elements().await.ok()?;
-        let window = w.window_size().await.ok()?;
+        let window = w.screen_size_for_read().await.ok()?;
         Some((rows, window))
     })
     .await
@@ -27253,6 +27317,14 @@ mod tests {
             serde_json::json!({"type":"set_value","element":2,"snapshot":"abc","value":oversized})
         )
         .is_err());
+        assert!(validate_action(
+            serde_json::json!({"type":"set_value","element":2,"snapshot":"abc","value":"x","refuse_secure":true})
+        )
+        .is_ok());
+        assert!(validate_action(
+            serde_json::json!({"type":"set_value","element":2,"snapshot":"abc","value":"x","refuse_secure":"yes"})
+        )
+        .is_err());
     }
 
     #[test]
@@ -29953,6 +30025,151 @@ mod tests {
         });
     }
 
+    /// #519: right after a released phone is brought back, the runner can
+    /// fail session setup or the window-size read. Nothing that touches the
+    /// phone went out, so every route says `not_sent` and `retry_safe`
+    /// instead of `outcome_unknown`.
+    #[test]
+    fn a_failure_before_any_dispatch_is_not_sent_on_all_control_routes() {
+        block(async {
+            use tower::ServiceExt;
+            for (path, failing) in ["/control", "/agent/input", "/agent/actions"].into_iter()
+                .flat_map(|path| ["POST /session ", "/window/size"].into_iter().map(move |failing| (path, failing))) {
+                let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let seen = posts.clone();
+                let runner = MockRunner::start(move |request| {
+                    if request.contains(failing) {
+                        let body = r#"{"value":{"error":"unknown error","message":"runner still starting"}}"#;
+                        return format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    }
+                    if request.contains("/actions ") {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if request.contains("/window/size") {
+                        return r#"{"value":{"width":393,"height":852}}"#.into();
+                    }
+                    healthy_runner_responder(request)
+                });
+                let mut state = readiness_state_with_runner(runner.base());
+                Arc::get_mut(&mut state).unwrap().managed_runner = false;
+                state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
+                let action = serde_json::json!({"type":"tap","x":0.5,"y":0.5,"ttl_ms":2500});
+                let body = if path == "/agent/actions" {
+                    serde_json::json!({"steps":[{"kind":"action","action":action}]})
+                } else { action };
+                let response = router(state.clone()).oneshot(axum::http::Request::builder()
+                    .method("POST").uri(path).header("x-phone-control", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                assert_eq!(posts.load(std::sync::atomic::Ordering::Relaxed), 0, "{path} {failing}");
+                let (_, body) = read_json_response(response).await;
+                let body = body.unwrap();
+                assert_eq!(body["outcome"], "not_sent", "{path} {failing}: {body}");
+                assert_eq!(body["retry_safe"], true, "{path} {failing}: {body}");
+                if path == "/agent/actions" {
+                    assert_eq!(body["batch_outcome"], "nothing_applied", "{body}");
+                }
+            }
+        });
+    }
+
+    /// #519, decided on purpose: the mark is taken after the passcode-free
+    /// auto-unlock. An unlock that went out before the action failed in its
+    /// own setup does not make the action itself uncertain; replaying it on
+    /// the unlocked phone is what the caller asked for.
+    #[test]
+    fn an_auto_unlock_before_a_pre_dispatch_failure_still_reports_not_sent() {
+        block(async {
+            use tower::ServiceExt;
+            let unlocks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = unlocks.clone();
+            let runner = MockRunner::start(move |request| {
+                if request.contains("/wda/keepawake") {
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":false}}"#.into();
+                }
+                if request.contains("/wda/unlock") {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if request.contains("/window/size") {
+                    let body = r#"{"value":{"error":"unknown error","message":"runner still starting"}}"#;
+                    return format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+                healthy_runner_responder(request)
+            });
+            let mut state = readiness_state_with_runner(runner.base());
+            Arc::get_mut(&mut state).unwrap().managed_runner = false;
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {up:true,actionable:true,locked:Some(true)};
+            state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
+            let response = router(state.clone()).oneshot(axum::http::Request::builder()
+                .method("POST").uri("/agent/input").header("x-phone-control", "1")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"type":"tap","x":0.5,"y":0.5}"#)).unwrap()).await.unwrap();
+            assert_eq!(unlocks.load(std::sync::atomic::Ordering::Relaxed), 1, "the phone was unlocked first");
+            let (_, body) = read_json_response(response).await;
+            let body = body.unwrap();
+            assert_eq!(body["outcome"], "not_sent", "{body}");
+            assert_eq!(body["retry_safe"], true, "{body}");
+        });
+    }
+
+    /// #520: after a tree read whose Application frame is portrait (iOS 15,
+    /// landscape app), a normalized tap maps against the runner's oriented
+    /// 812×375 screen, so the right half of the screen is reachable.
+    #[test]
+    fn a_normalized_tap_after_a_portrait_tree_maps_to_the_landscape_screen() {
+        block(async {
+            let posted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = posted.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("/window/size") {
+                    return r#"{"value":{"width":812,"height":375}}"#.into();
+                }
+                if request.contains("/source") {
+                    return r#"{"value":{"type":"XCUIElementTypeApplication","label":"Game","rect":{"x":0,"y":0,"width":375,"height":812},"children":[]}}"#.into();
+                }
+                if request.contains("/actions ") {
+                    seen.lock().unwrap().push(request.split("\r\n\r\n").nth(1).unwrap_or_default().to_string());
+                    return r#"{"value":null}"#.into();
+                }
+                healthy_runner_responder(request)
+            });
+            let mut client = crate::runner::RunnerClient::new(runner.base()).unwrap();
+            client.window_size().await.unwrap();
+            client.elements().await.unwrap();
+            let actionable = std::sync::atomic::AtomicBool::new(true);
+            let mut detail = None;
+            let outcome = direct_agent_action(&mut client, &actionable,
+                &serde_json::json!({"type":"tap","x":0.72,"y":0.88}), &mut detail, far_deadline(), None, None).await;
+            assert_eq!(outcome, RunnerControlOutcome::Applied);
+            let posted = posted.lock().unwrap();
+            assert_eq!(posted.len(), 1);
+            let body: serde_json::Value = serde_json::from_str(&posted[0]).unwrap();
+            let point = &body["actions"][0]["actions"][0];
+            assert!((point["x"].as_f64().unwrap() - 0.72 * 812.0).abs() < 1e-9, "{point}");
+            assert!((point["y"].as_f64().unwrap() - 0.88 * 375.0).abs() < 1e-9, "{point}");
+            runner.shutdown();
+        });
+    }
+
+    /// The other side of #519: once the gesture itself was posted, a failure
+    /// stays `outcome_unknown` and must not be replayed.
+    #[test]
+    fn a_failure_after_the_gesture_was_posted_stays_unknown() {
+        block(async {
+            let (mut runner, posts) =
+                refusing_actions_runner("500 Internal Server Error", "unknown error", "synthesis failed");
+            let mut client = crate::runner::RunnerClient::new(runner.base()).unwrap();
+            let actionable = std::sync::atomic::AtomicBool::new(true);
+            let mut detail = None;
+            let mark = client.last_post();
+            let outcome = direct_agent_action(&mut client, &actionable,
+                &serde_json::json!({"type":"tap","x":0.5,"y":0.5}), &mut detail, far_deadline(), None, None).await;
+            assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(failed_before_any_post(outcome, &client, mark), RunnerControlOutcome::Failed);
+            runner.shutdown();
+        });
+    }
+
     #[test]
     fn unlock_ack_cannot_reverse_scope_revocation() {
         block(async {
@@ -32392,6 +32609,8 @@ mod tests {
             assert!(json["supported"]["batch_actions"]
                 .as_array()
                 .is_some_and(|batch| batch.iter().any(|a| a == "perform")));
+            // MCP sends set_value steps only to a daemon that promises this.
+            assert_eq!(json["supported"]["set_value_refuse_secure"], true);
         });
     }
 
@@ -33821,12 +34040,76 @@ mod tests {
         ));
         assert!(matches!(
             input_target_refusal(&runner("input_target_secure_field_requires_human; nothing was sent")),
-            Some(RunnerControlOutcome::Refused("secure_field_use_set_value", hint)) if hint.contains("HTTP-only") && hint.contains("phone_hold") && hint.contains("signup") && hint.contains("phone_login")
+            Some(RunnerControlOutcome::Refused("secure_field_use_set_value", hint)) if hint.contains("POST /agent/input") && hint.contains("phone_hold") && hint.contains("signup") && hint.contains("phone_login")
         ));
         // Other refusals keep the generic path; a refusal that may have sent is never renamed.
         assert!(input_target_refusal(&runner("input_target_tree_incomplete; nothing was sent")).is_none());
         assert!(input_target_refusal(&runner("input_target_ambiguous_or_missing")).is_none());
         assert!(input_target_refusal(&anyhow::anyhow!("connection reset")).is_none());
+    }
+
+    #[test]
+    fn an_unproven_foreground_at_input_target_is_a_not_sent_refusal() {
+        let runner = |operation: &str, status: reqwest::StatusCode, code: &str| {
+            anyhow::Error::new(crate::runner::RunnerHttpError::from_body(
+                operation,
+                status,
+                &serde_json::json!({"value":{"error":code,"message":"distributed hits do not prove the foreground app"}}).to_string(),
+            ))
+        };
+        assert!(matches!(
+            input_target_refusal(&runner("GET /wda/input-target", reqwest::StatusCode::CONFLICT, "foreground_unproven")),
+            Some(RunnerControlOutcome::Refused("foreground_unproven", _))
+        ));
+        // Only the read-only bind is known to precede any key event.
+        assert!(input_target_refusal(&runner("POST /wda/keys", reqwest::StatusCode::CONFLICT, "foreground_unproven")).is_none());
+        assert!(input_target_refusal(&runner("GET /wda/input-target", reqwest::StatusCode::INTERNAL_SERVER_ERROR, "foreground_unproven")).is_none());
+        assert!(input_target_refusal(&runner("GET /wda/input-target", reqwest::StatusCode::CONFLICT, "unknown error")).is_none());
+    }
+
+    #[test]
+    fn agent_text_with_an_unproven_foreground_sends_no_keys_and_keeps_the_session() {
+        block(async {
+            let keys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sessions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (seen_keys, seen_sessions) = (keys.clone(), sessions.clone());
+            let mut runner = MockRunner::start(move |request| {
+                if request.starts_with("POST /session ") {
+                    seen_sessions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return r#"{"value":{"sessionId":"SESSION","capabilities":{"ipu:guardedInput":true}}}"#.into();
+                }
+                if request.contains("/wda/input-target") {
+                    let body = r#"{"value":{"error":"foreground_unproven","message":"the visible foreground application could not be proven from distributed screen hits; no application tree was returned"}}"#;
+                    return format!("HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+                if request.contains("/wda/keys") || request.contains("/clear") {
+                    seen_keys.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return r#"{"value":null}"#.into();
+                }
+                healthy_runner_responder(request)
+            });
+            let mut client = crate::runner::RunnerClient::new(runner.base()).unwrap();
+            let actionable = std::sync::atomic::AtomicBool::new(true);
+            let mut detail = None;
+            let outcome = direct_agent_action(
+                &mut client,
+                &actionable,
+                &serde_json::json!({"type":"text","text":"hello"}),
+                &mut detail,
+                far_deadline(),
+                None,
+                None,
+            )
+            .await;
+            assert!(matches!(outcome, RunnerControlOutcome::Refused("foreground_unproven", _)), "{outcome:?}");
+            assert_eq!(keys.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(actionable.load(std::sync::atomic::Ordering::SeqCst), "a refused bind keeps the read path");
+            let error = &detail.as_ref().unwrap()["runner_error"];
+            assert_eq!(error["status"], 409);
+            assert_eq!(error["code"], "foreground_unproven");
+            assert_eq!(error["call"], "GET /wda/input-target");
+            runner.shutdown();
+        });
     }
 
     #[test]
