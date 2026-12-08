@@ -98,7 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -version
-          runtime=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; rs=[r for r in json.load(sys.stdin)["runtimes"] if r["platform"]=="iOS" and r["isAvailable"]]; rs.sort(key=lambda r: [int(x) for x in r["version"].split(".")]); print(rs[-1]["identifier"])')
+          runtime=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys,re; rs=[r for r in json.load(sys.stdin)["runtimes"] if r["platform"]=="iOS" and r["isAvailable"] and re.fullmatch(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+", r["identifier"])]; rs.sort(key=lambda r: [int(x) for x in r["version"].split(".")]); print(rs[-1]["identifier"])')
           devtype=$(xcrun simctl list devicetypes -j | python3 -c 'import json,sys,re; ds=[d["identifier"] for d in json.load(sys.stdin)["devicetypes"] if re.fullmatch(r"com\.apple\.CoreSimulator\.SimDeviceType\.iPhone-\d+", d["identifier"])]; ds.sort(key=lambda d: int(d.rsplit("-",1)[1])); print(ds[-1])')
           echo "runtime=$runtime devtype=$devtype"
           name="ipu-app-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
