@@ -126,6 +126,15 @@ pub struct RunnerClient {
     /// ~180 ms on a real phone — more than a third of a tap. A short TTL keeps
     /// a burst of gestures on one read and still notices a rotation.
     window: Option<((f64, f64), std::time::Instant)>,
+    /// The runner's own `GET /window/size` answer and when it was read: the
+    /// screen as the UI is oriented, the same size the runner checks touch
+    /// points against. A tree's Application frame may seed [`Self::window`]
+    /// only when it matches this (#520: on iOS 15 a landscape app's root
+    /// frame reads 375×812 while the oriented screen is 812×375).
+    window_read: Option<((f64, f64), std::time::Instant)>,
+    /// The last tree's Application frame, for reads that describe that tree
+    /// ([`Self::screen_size_for_read`]); never used to map a gesture.
+    tree_frame: Option<(f64, f64)>,
     /// When anything was last POSTed to runner (every gesture, key, value write,
     /// launch — and harmless lookups too: over-counting only skips a cache).
     posted_at: Option<std::time::Instant>,
@@ -400,6 +409,8 @@ impl RunnerClient {
             auth: std::sync::Arc::new(crate::runner_token::TokenSource::instance()),
             session: None,
             window: None,
+            window_read: None,
+            tree_frame: None,
             posted_at: None,
             no_alert_at: None,
             device_settle: None,
@@ -771,6 +782,7 @@ impl RunnerClient {
                 .context("POST /session body")?;
             self.session = Some(parse_session_id(&text)?);
             self.window = None;
+            self.window_read = None;
             self.no_alert_at = None;
             self.pending_input.clear();
             self.input_continuation = serde_json::from_str::<serde_json::Value>(&text).ok()
@@ -2021,15 +2033,24 @@ impl RunnerClient {
     }
 
     /// Authoritative cached runner dimensions, without a network request.
+    /// The best screen size known without a round trip, for reads and
+    /// records that describe a tree: the confirmed cache, else a fresh runner
+    /// answer, else the last tree's Application frame. Never used to map a
+    /// gesture ([`Self::window_size`] does that).
     pub fn cached_window_size(&self) -> Option<(f64, f64)> {
-        self.window.filter(|(_, at)| at.elapsed() < WINDOW_SIZE_TTL).map(|(size, _)| size)
+        let fresh = |read: &((f64, f64), std::time::Instant)| read.1.elapsed() < WINDOW_SIZE_TTL;
+        self.window
+            .filter(fresh)
+            .or(self.window_read.filter(fresh))
+            .map(|(size, _)| size)
+            .or(self.tree_frame)
     }
 
     /// Window size in runner points for mapping normalized coordinates.
     pub async fn window_size(&mut self) -> Result<(f64, f64)> {
-        // Every tree read refreshes this from the Application frame (see
-        // `elements`), so the TTL only matters between reads; a rotation shows
-        // up in the next read. Measured on real sessions: the 3 s TTL re-read
+        // A tree read keeps this only when its Application frame matches the
+        // runner's own answer (see `rows_from_tree`); a rotation or a frame
+        // that disagrees (#520) clears it, so the next gesture asks again. Measured on real sessions: the 3 s TTL re-read
         // the size on almost every request (~0.24 s each, 6.8 % of runner time).
         if let Some((size, at)) = self.window {
             if at.elapsed() < WINDOW_SIZE_TTL {
@@ -2037,8 +2058,22 @@ impl RunnerClient {
             }
         }
         let size = self.read_window_size().await?;
-        self.window = Some((size, std::time::Instant::now()));
+        let read = (size, std::time::Instant::now());
+        self.window = Some(read);
+        self.window_read = Some(read);
         Ok(size)
+    }
+
+    /// The screen size to report next to a tree just read, without a
+    /// network round trip when one is known: the runner's oriented size
+    /// (cached or recently read), else the tree's own Application frame, and
+    /// only when neither exists a `GET /window/size`. Reads keep working
+    /// without opening a session; gestures use [`Self::window_size`].
+    pub async fn screen_size_for_read(&mut self) -> Result<(f64, f64)> {
+        match self.cached_window_size() {
+            Some(size) => Ok(size),
+            None => self.window_size().await,
+        }
     }
 
     async fn read_window_size(&mut self) -> Result<(f64, f64)> {
@@ -2593,10 +2628,15 @@ impl RunnerClient {
         if lite {
             mark_rows_outside_root(tree, &mut rows);
         }
-        // The Application node's frame IS the window in points: keep the
+        // The Application node's frame is the window in points on current
+        // iOS: when it matches the runner's own oriented size, keep the
         // window-size cache fresh for free instead of a GET /window/size.
-        // Read it from the raw root (an unlabeled root is not emitted as a row).
+        // Read it from the raw root (an unlabeled root is not emitted as a
+        // row). A frame that differs — a rotation, or iOS 15 reporting a
+        // landscape app's root in portrait (#520) — clears the cache so the
+        // next gesture asks the runner, never maps against the tree's frame.
         self.window = None;
+        self.tree_frame = None;
         if tree.get("type").and_then(|t| t.as_str()) == Some("XCUIElementTypeApplication") {
             let field = |name: &str| {
                 tree.get("rect")
@@ -2607,7 +2647,10 @@ impl RunnerClient {
                 (field("x"), field("y"), field("width"), field("height"))
             {
                 if x == 0.0 && y == 0.0 && w > 0.0 && h > 0.0 {
-                    self.window = Some(((w, h), std::time::Instant::now()));
+                    self.tree_frame = Some((w, h));
+                    self.window = self.window_read.filter(|(size, at)| {
+                        *size == (w, h) && at.elapsed() < WINDOW_SIZE_TTL
+                    });
                 }
             }
         }
@@ -2842,6 +2885,9 @@ impl RunnerClient {
                 || path.ends_with("/url")
             {
                 self.probe.app_switched = true;
+                // Another app may be drawn in another orientation.
+                self.window = None;
+                self.window_read = None;
             }
             self.posted_at = Some(std::time::Instant::now());
             // Shows a screen that is about to change; free it now.
@@ -3029,6 +3075,7 @@ impl RunnerClient {
     pub fn invalidate_session(&mut self) {
         self.activity_rebound_rect=None;
         self.session = None;
+        self.window_read = None;
         self.value_read = false;
         self.element_subtree = false;
         self.element_evidence = false;
@@ -3047,6 +3094,7 @@ impl RunnerClient {
     /// Drop the cached window size, returning it: the next gesture reads the
     /// size the runner checks its points against again.
     pub fn forget_window_size(&mut self) -> Option<(f64, f64)> {
+        self.window_read = None;
         self.window.take().map(|(size, _)| size)
     }
 
@@ -4390,6 +4438,7 @@ mod tests {
     #[test]
     fn unlabeled_app_root_still_supplies_cached_viewport() {
         let mut client=RunnerClient::new("http://127.0.0.1:9").unwrap();
+        client.window_read=Some(((440.0,956.0),std::time::Instant::now()));
         let rows=client.rows_from_tree(&serde_json::json!({"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":440,"height":956},"children":[{"type":"XCUIElementTypeButton","label":"Done"}]}), false);
         assert!(!rows.iter().any(|row|row.kind=="Application"));
         assert_eq!(client.cached_window_size(),Some((440.0,956.0)));
@@ -5062,11 +5111,80 @@ mod tests {
         let mut client = RunnerClient::new(base).unwrap();
         client.full_visibility = true; // these cases test the size probe
         client.session = Some("SESSION".to_string());
+        // The runner already said 440×956; a tree that agrees keeps it.
+        client.window_read = Some(((440.0, 956.0), std::time::Instant::now()));
         block(async {
             client.elements().await.unwrap();
             assert_eq!(client.window_size().await.unwrap(), (440.0, 956.0));
         });
         server.join().unwrap();
+    }
+
+    /// #520: iOS 15 reports a landscape app's Application frame in portrait
+    /// (375×812) while the runner's oriented screen is 812×375. The tree
+    /// frame must not become the size normalized taps are mapped against.
+    #[test]
+    fn a_tree_frame_that_disagrees_with_the_runner_is_not_the_window_size() {
+        let (base, server) = mock_runner(4, |request| {
+            if request.contains("/window/size") {
+                return r#"{"value":{"width":812,"height":375}}"#.to_string();
+            }
+            assert!(request.contains("/source"), "unexpected: {request}");
+            r#"{"value":{"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":375,"height":812},"children":[]}}"#.to_string()
+        });
+        let mut client = RunnerClient::new(base).unwrap();
+        client.full_visibility = true;
+        client.session = Some("SESSION".to_string());
+        block(async {
+            assert_eq!(client.window_size().await.unwrap(), (812.0, 375.0));
+            client.elements().await.unwrap();
+            assert!(client.window.is_none(), "portrait tree frame must not seed the gesture size");
+            assert_eq!(client.cached_window_size(), Some((812.0, 375.0)), "reads prefer the runner's answer");
+            // Asks the runner again (the 4th request) and maps in landscape.
+            let (sw, sh) = client.window_size().await.unwrap();
+            assert_eq!((sw, sh), (812.0, 375.0));
+            assert_eq!((0.72 * sw, 0.88 * sh), (0.72 * 812.0, 330.0));
+        });
+        server.join().unwrap();
+    }
+
+    /// Without any runner answer yet, a tree frame is not trusted either.
+    #[test]
+    fn a_tree_frame_alone_does_not_seed_the_window_size() {
+        let mut client = RunnerClient::new("http://127.0.0.1:9").unwrap();
+        client.rows_from_tree(&serde_json::json!({"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":375,"height":812},"children":[]}), false);
+        assert!(client.window.is_none());
+        // Reads (bounded elements, activity records) still get the tree's frame.
+        assert_eq!(client.cached_window_size(), Some((375.0, 812.0)));
+    }
+
+    /// Reads report a size without a round trip: the runner's oriented answer
+    /// when one is fresh, else the tree's own frame (no session needed).
+    #[test]
+    fn a_read_reports_the_runner_size_first_and_the_tree_frame_otherwise() {
+        let mut client = RunnerClient::new("http://127.0.0.1:9").unwrap();
+        let portrait = serde_json::json!({"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":375,"height":812},"children":[]});
+        client.rows_from_tree(&portrait, false);
+        assert_eq!(block(client.screen_size_for_read()).unwrap(), (375.0, 812.0));
+        client.window_read = Some(((812.0, 375.0), std::time::Instant::now()));
+        client.rows_from_tree(&portrait, false);
+        assert_eq!(block(client.screen_size_for_read()).unwrap(), (812.0, 375.0));
+    }
+
+    /// Launching or switching apps may change orientation: forget the size.
+    #[test]
+    fn an_app_switch_forgets_the_window_size() {
+        let mut client = RunnerClient::new("http://127.0.0.1:9").unwrap();
+        let read = ((375.0, 812.0), std::time::Instant::now());
+        client.window = Some(read);
+        client.window_read = Some(read);
+        client.mark_post("http://127.0.0.1:9/session/S/wda/apps/launch");
+        assert!(client.window.is_none());
+        assert!(client.window_read.is_none());
+        client.window = Some(read);
+        client.window_read = Some(read);
+        client.mark_post("http://127.0.0.1:9/session/S/actions");
+        assert_eq!(client.window.map(|(size, _)| size), Some((375.0, 812.0)), "a tap keeps it");
     }
 
     fn tree_with_cells(cells: usize, off_screen_label: &str) -> String {

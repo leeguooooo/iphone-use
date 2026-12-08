@@ -19587,7 +19587,7 @@ async fn agent_elements_inner(
         };
         // Screen size lets callers normalize point-space rects. Failure is
         // non-fatal; the element tree itself is still useful.
-        let screen = w.window_size().await.ok();
+        let screen = w.screen_size_for_read().await.ok();
         // Best-effort: a system alert is reported as its own block because the
         // flattened tree misses or misrepresents it (see RunnerClient::alert_summary).
         let alert = probe_alert(&mut w).await;
@@ -20947,7 +20947,7 @@ fn refresh_capture_verdict(state: &Arc<AppState>, hub: &Arc<crate::video::VideoH
             let (rows, window, png) = {
                 let mut w = runner.lock().await;
                 let rows = w.elements().await.ok()?;
-                let window = w.window_size().await.ok()?;
+                let window = w.screen_size_for_read().await.ok()?;
                 // The check reads rows against pixels at any scale: a sized
                 // JPEG is plenty and a fraction of the full PNG on the wire.
                 let shot = crate::runner::ShotRequest::jpeg(Some(1024));
@@ -20995,7 +20995,7 @@ async fn redacted_capture_wireframe(
     }
     let read = {
         let mut w = runner.lock().await;
-        match (w.elements().await, w.window_size().await) {
+        match (w.elements().await, w.screen_size_for_read().await) {
             (Ok(rows), Ok(window)) => Some((rows, window)),
             _ => None,
         }
@@ -24591,7 +24591,7 @@ async fn agent_screenshot_unfenced(
     let read = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         let mut w = runner.lock().await;
         let rows = w.elements().await.ok()?;
-        let window = w.window_size().await.ok()?;
+        let window = w.screen_size_for_read().await.ok()?;
         Some((rows, window))
     })
     .await
@@ -30088,6 +30088,45 @@ mod tests {
             let body = body.unwrap();
             assert_eq!(body["outcome"], "not_sent", "{body}");
             assert_eq!(body["retry_safe"], true, "{body}");
+        });
+    }
+
+    /// #520: after a tree read whose Application frame is portrait (iOS 15,
+    /// landscape app), a normalized tap maps against the runner's oriented
+    /// 812×375 screen, so the right half of the screen is reachable.
+    #[test]
+    fn a_normalized_tap_after_a_portrait_tree_maps_to_the_landscape_screen() {
+        block(async {
+            let posted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = posted.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("/window/size") {
+                    return r#"{"value":{"width":812,"height":375}}"#.into();
+                }
+                if request.contains("/source") {
+                    return r#"{"value":{"type":"XCUIElementTypeApplication","label":"Game","rect":{"x":0,"y":0,"width":375,"height":812},"children":[]}}"#.into();
+                }
+                if request.contains("/actions ") {
+                    seen.lock().unwrap().push(request.split("\r\n\r\n").nth(1).unwrap_or_default().to_string());
+                    return r#"{"value":null}"#.into();
+                }
+                healthy_runner_responder(request)
+            });
+            let mut client = crate::runner::RunnerClient::new(runner.base()).unwrap();
+            client.window_size().await.unwrap();
+            client.elements().await.unwrap();
+            let actionable = std::sync::atomic::AtomicBool::new(true);
+            let mut detail = None;
+            let outcome = direct_agent_action(&mut client, &actionable,
+                &serde_json::json!({"type":"tap","x":0.72,"y":0.88}), &mut detail, far_deadline(), None, None).await;
+            assert_eq!(outcome, RunnerControlOutcome::Applied);
+            let posted = posted.lock().unwrap();
+            assert_eq!(posted.len(), 1);
+            let body: serde_json::Value = serde_json::from_str(&posted[0]).unwrap();
+            let point = &body["actions"][0]["actions"][0];
+            assert!((point["x"].as_f64().unwrap() - 0.72 * 812.0).abs() < 1e-9, "{point}");
+            assert!((point["y"].as_f64().unwrap() - 0.88 * 375.0).abs() < 1e-9, "{point}");
+            runner.shutdown();
         });
     }
 
