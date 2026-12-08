@@ -804,6 +804,12 @@ is no longer cached). The action result and the observation are separate facts:
   document picker's search field takes keyboard focus in another process, so
   typing there is refused with `no_focused_field`; open folders with element
   taps instead.
+- When the runner cannot prove which app is in front while it looks for the
+  focused field (a floating assistant or other overlay), typing answers
+  `409 foreground_unproven` with `outcome: "not_sent"`, `retry_safe: true` and
+  the runner's reason in `runner_error`: no key was sent. Close the overlay or
+  bring the app fully to the foreground, read the screen, focus the field and
+  type again.
 - Send one action at a time to a phone. Parallel calls (several tool calls in one
   turn) queue on the same device runner in no fixed order, and each one's
   `observe` result can include the others' changes. Put several actions in one

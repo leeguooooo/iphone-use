@@ -11481,6 +11481,18 @@ async fn runner_control_with_client(
 /// focused while the text went nowhere (#391).
 fn input_target_refusal(error: &anyhow::Error) -> Option<RunnerControlOutcome> {
     let runner = crate::runner::runner_http_error(error)?;
+    // `GET /wda/input-target` only reads the tree and binds a token; the
+    // runner proves the foreground process before it looks for a field, so a
+    // 409 there comes before any key event (#514).
+    if runner.operation == "GET /wda/input-target"
+        && runner.status == reqwest::StatusCode::CONFLICT
+        && runner.code.as_deref() == Some("foreground_unproven")
+    {
+        return Some(RunnerControlOutcome::Refused(
+            "foreground_unproven",
+            "the app in front could not be proven while looking for the focused field, so nothing was typed; close any floating overlay or bring the app fully to the foreground, read the screen, focus the field, then type again",
+        ));
+    }
     if !runner.nothing_sent() {
         return None;
     }
@@ -18080,8 +18092,13 @@ async fn agent_input_inner(
             hinted_control_response(StatusCode::CONFLICT, error, "no_effect", hint)
         }
         RunnerControlOutcome::Refused(error, hint) => {
+            let mut body = serde_json::json!({"ok": false, "error": error, "outcome": "not_sent", "retry_safe": true, "hint": hint});
+            // The runner's own reason for the refusal, as run_steps reports it (#514).
+            if let Some(runner_error) = detail.as_ref().and_then(|d| d.get("runner_error")) {
+                body["runner_error"] = runner_error.clone();
+            }
             let mut response = with_scroll_alert_detail(
-                hinted_control_response(StatusCode::CONFLICT, error, "not_sent", hint), detail.as_ref()).await;
+                with_security_headers((StatusCode::CONFLICT, axum::Json(body)).into_response()), detail.as_ref()).await;
             if matches!(error, "checkout_confirmation_required" | "checkout_screen_unproven" | "target_state_unproven") {
                 response.extensions_mut().insert(ValueReadFence {
                     state: state.clone(), scope: capture_scope.clone(), max_bytes: 16 * 1024,
@@ -33827,6 +33844,70 @@ mod tests {
         assert!(input_target_refusal(&runner("input_target_tree_incomplete; nothing was sent")).is_none());
         assert!(input_target_refusal(&runner("input_target_ambiguous_or_missing")).is_none());
         assert!(input_target_refusal(&anyhow::anyhow!("connection reset")).is_none());
+    }
+
+    #[test]
+    fn an_unproven_foreground_at_input_target_is_a_not_sent_refusal() {
+        let runner = |operation: &str, status: reqwest::StatusCode, code: &str| {
+            anyhow::Error::new(crate::runner::RunnerHttpError::from_body(
+                operation,
+                status,
+                &serde_json::json!({"value":{"error":code,"message":"distributed hits do not prove the foreground app"}}).to_string(),
+            ))
+        };
+        assert!(matches!(
+            input_target_refusal(&runner("GET /wda/input-target", reqwest::StatusCode::CONFLICT, "foreground_unproven")),
+            Some(RunnerControlOutcome::Refused("foreground_unproven", _))
+        ));
+        // Only the read-only bind is known to precede any key event.
+        assert!(input_target_refusal(&runner("POST /wda/keys", reqwest::StatusCode::CONFLICT, "foreground_unproven")).is_none());
+        assert!(input_target_refusal(&runner("GET /wda/input-target", reqwest::StatusCode::INTERNAL_SERVER_ERROR, "foreground_unproven")).is_none());
+        assert!(input_target_refusal(&runner("GET /wda/input-target", reqwest::StatusCode::CONFLICT, "unknown error")).is_none());
+    }
+
+    #[test]
+    fn agent_text_with_an_unproven_foreground_sends_no_keys_and_keeps_the_session() {
+        block(async {
+            let keys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sessions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (seen_keys, seen_sessions) = (keys.clone(), sessions.clone());
+            let mut runner = MockRunner::start(move |request| {
+                if request.starts_with("POST /session ") {
+                    seen_sessions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return r#"{"value":{"sessionId":"SESSION","capabilities":{"ipu:guardedInput":true}}}"#.into();
+                }
+                if request.contains("/wda/input-target") {
+                    let body = r#"{"value":{"error":"foreground_unproven","message":"the visible foreground application could not be proven from distributed screen hits; no application tree was returned"}}"#;
+                    return format!("HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+                if request.contains("/wda/keys") || request.contains("/clear") {
+                    seen_keys.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return r#"{"value":null}"#.into();
+                }
+                healthy_runner_responder(request)
+            });
+            let mut client = crate::runner::RunnerClient::new(runner.base()).unwrap();
+            let actionable = std::sync::atomic::AtomicBool::new(true);
+            let mut detail = None;
+            let outcome = direct_agent_action(
+                &mut client,
+                &actionable,
+                &serde_json::json!({"type":"text","text":"hello"}),
+                &mut detail,
+                far_deadline(),
+                None,
+                None,
+            )
+            .await;
+            assert!(matches!(outcome, RunnerControlOutcome::Refused("foreground_unproven", _)), "{outcome:?}");
+            assert_eq!(keys.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(actionable.load(std::sync::atomic::Ordering::SeqCst), "a refused bind keeps the read path");
+            let error = &detail.as_ref().unwrap()["runner_error"];
+            assert_eq!(error["status"], 409);
+            assert_eq!(error["code"], "foreground_unproven");
+            assert_eq!(error["call"], "GET /wda/input-target");
+            runner.shutdown();
+        });
     }
 
     #[test]
