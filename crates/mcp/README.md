@@ -156,7 +156,7 @@ IPHONE_USE_TOKEN="$TOKEN" "$MCP" flow run \
   examples/flows/search-spotlight.json --input 'query=咖啡'
 ```
 
-Flow v1 uses the same step objects as `phone_run_steps`:
+Flow v1 uses the same step objects as `phone_run_steps` (except the snapshot-bound `set_value`, which flows and suites refuse):
 
 ```json
 {

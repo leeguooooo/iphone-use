@@ -778,11 +778,20 @@ fn batch_set_value_reaches_only_a_daemon_that_refuses_password_fields() {
     let mut child=McpChild::start_with(&old.url,"full");
     let reply=child.call_tool(2,"phone_run_steps",serde_json::json!({"steps":[step.clone()],"observe":false}));
     assert_eq!(reply["result"]["isError"],true,"{reply}");
-    assert!(reply.to_string().contains("set_value_unsupported"),"{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["error"],"set_value_unsupported","{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["outcome"],"not_sent","{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["retry_safe"],true,"{reply}");
     let requests=old.requests.lock().unwrap();
     assert_eq!(requests.len(),1,"{requests:?}");
     assert!(requests[0].starts_with("GET /agent/capabilities"),"{requests:?}");
     drop(requests);
+    // An unreadable capabilities answer is not called an old daemon.
+    let down=ScriptedDaemon::start("503 Service Unavailable",br#"{"ok":false,"error":"busy"}"#.to_vec());
+    let mut child=McpChild::start_with(&down.url,"full");
+    let reply=child.call_tool(2,"phone_run_steps",serde_json::json!({"steps":[step.clone()],"observe":false}));
+    assert_eq!(reply["result"]["structuredContent"]["error"],"capabilities_unavailable","{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["retry_safe"],true,"{reply}");
+    assert_eq!(down.requests.lock().unwrap().len(),1);
     // A daemon that advertises the refusal gets the step with refuse_secure.
     let new=ScriptedDaemon::start("200 OK",br#"{"ok":true,"outcome":"applied","supported":{"set_value_refuse_secure":true}}"#.to_vec());
     let mut child=McpChild::start_with(&new.url,"full");

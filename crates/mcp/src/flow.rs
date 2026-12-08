@@ -465,6 +465,7 @@ fn to_phone_steps(steps: Vec<serde_json::Value>) -> Result<Vec<PhoneStep>> {
         .into_iter()
         .enumerate()
         .map(|(index, step)| {
+            crate::server::refuse_batch_only_step(&step).with_context(|| format!("validate steps[{index}]"))?;
             serde_json::from_value::<PhoneStep>(step)
                 .with_context(|| format!("validate steps[{index}]"))
         })
@@ -2050,7 +2051,18 @@ mod tests {
         assert!(!diagnostic.to_string().contains("PRIVATE_TEMPLATE"));
     }
 
-    #[test]
+#[test]
+    fn a_flow_cannot_carry_a_snapshot_bound_set_value() {
+        let steps = vec![
+            serde_json::json!({"kind":"keyboard_dismiss_only"}),
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x"}),
+        ];
+        let error = format!("{:#}", to_phone_steps(steps).unwrap_err());
+        assert!(error.contains("steps[1]") && error.contains("only in phone_run_steps"), "{error}");
+        assert!(to_phone_steps(vec![serde_json::json!({"kind":"keyboard_dismiss_only"})]).is_ok());
+    }
+
+        #[test]
     fn saved_canvas_flow_preserves_image_guard_before_coordinate_action() {
         use base64::Engine;
         let reference=base64::engine::general_purpose::STANDARD.encode(include_bytes!("../tests/fixtures/synthetic-canvas-reference.png"));
