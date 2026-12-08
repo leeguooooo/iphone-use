@@ -16356,15 +16356,22 @@ fn foreground_unproven(error: &anyhow::Error) -> bool {
         error.status == reqwest::StatusCode::CONFLICT && error.code.as_deref() == Some("foreground_unproven"))
 }
 
-fn foreground_read_refusal() -> Response {
-    json_response(StatusCode::CONFLICT, serde_json::json!({
+/// The runner names which foreground check failed (no proven process, an AX
+/// root from another process, or a fallback app that does not match) in a
+/// fixed message with no screen content; `runner_error` keeps it (#513).
+fn foreground_read_refusal(error: &anyhow::Error) -> Response {
+    let mut body = serde_json::json!({
         "ok":false,"elements":[],"error":"foreground_unproven","outcome":"not_sent","retry_safe":true,
         "hint":"The visible foreground process could not be proven, so no application tree was returned. Close the floating overlay or bring the intended app fully to the foreground, then read again. The runner was not restarted."
-    }))
+    });
+    if let Some(runner) = crate::runner::runner_http_error(error) {
+        body["runner_error"] = runner.to_json();
+    }
+    json_response(StatusCode::CONFLICT, body)
 }
 
 fn first_read_failed(state: &AppState, error: &anyhow::Error) -> Response {
-    if foreground_unproven(error) { return foreground_read_refusal(); }
+    if foreground_unproven(error) { return foreground_read_refusal(error); }
     tracing::warn!("list read failed before any swipe: {error:#}");
     mark_runner_read_path_unactionable(state);
     json_response(
@@ -19568,7 +19575,7 @@ async fn agent_elements_inner(
     }
     if let Some(bounds)=explicit_bounds {
         if !matches!(&result,Ok(Ok(_))) {
-            if matches!(&result,Ok(Err(error)) if foreground_unproven(error)) {return foreground_read_refusal();}
+            if let Ok(Err(error)) = &result { if foreground_unproven(error) {return foreground_read_refusal(error);} }
             return json_response(if result.is_err() {StatusCode::GATEWAY_TIMEOUT} else {StatusCode::BAD_GATEWAY},
                 serde_json::json!({"ok":false,"elements":[],"error":if result.is_err() {"bounded_read_timeout"} else {"bounded_read_failed"},
                     "read_mode":"bounded","partial":true,"read_limits":{"max_depth":bounds.max_depth,"max_nodes":bounds.max_nodes},
@@ -19577,7 +19584,7 @@ async fn agent_elements_inner(
     }
     let (rows, screen, alert, geometric, coverage) = match result {
         Ok(Ok(result)) => result,
-        Ok(Err(error)) if foreground_unproven(&error) => return foreground_read_refusal(),
+        Ok(Err(error)) if foreground_unproven(&error) => return foreground_read_refusal(&error),
         Ok(Err(error)) if error.downcast_ref::<NativeSourceDeadline>().is_some() => {
             // A completed native timeout is a slow app, not a dead Runner.
             // begin_element_read already revoked the reused tree; no recovery

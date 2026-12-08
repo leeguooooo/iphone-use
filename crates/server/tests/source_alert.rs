@@ -163,6 +163,10 @@ fn an_unproven_foreground_is_named_once_without_session_recovery_or_degradation(
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"],"foreground_unproven","{body}");
+        // Which foreground check failed is the runner's own reason (#513).
+        assert_eq!(body["runner_error"]["status"],409,"{body}");
+        assert_eq!(body["runner_error"]["code"],"foreground_unproven","{body}");
+        assert_eq!(body["runner_error"]["message"],"distributed hits do not prove the foreground app","{body}");
         assert_eq!(body["ok"],false);
         assert_eq!(body["elements"],serde_json::json!([]));
         assert!(state.runner_actionable.load(Ordering::Acquire));
@@ -201,6 +205,64 @@ fn a_native_source_deadline_stops_before_retry_alert_health_or_session_work() {
             assert_eq!(body["native_timeout"],true);assert_eq!(body["source_attempts"],1);
             assert_eq!(calls.lock().unwrap().len(),1);
             assert!(!state.runner_read_degraded.load(std::sync::atomic::Ordering::Acquire),"a native app timeout must not mark the Runner for recovery");
+        });
+    }
+}
+
+
+/// #514: typing whose read-only `GET /wda/input-target` cannot prove the
+/// foreground app sent no key, so it is a not-sent refusal that keeps the
+/// runner's 409 reason, not an unknown outcome that drops the session.
+#[test]
+fn typing_with_an_unproven_foreground_is_not_sent_and_keeps_the_reason() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    for (uri, body) in [
+        ("/agent/input", r#"{"type":"text","text":"hello"}"#),
+        ("/agent/actions", r#"{"steps":[{"kind":"action","action":{"type":"text","text":"hello"}}]}"#),
+    ] {
+        block(async {
+            let keys = Arc::new(AtomicUsize::new(0));
+            let sessions = Arc::new(AtomicUsize::new(0));
+            let (k, s) = (keys.clone(), sessions.clone());
+            let runner = mock_runner(move |request, _| {
+                if request.starts_with("POST /session ") {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    return Some((Duration::ZERO, r#"{"value":{"sessionId":"SESSION","capabilities":{"ipu:guardedInput":true}}}"#.into()));
+                }
+                if request.contains("/wda/input-target") {
+                    let body = r#"{"value":{"error":"foreground_unproven","message":"the visible foreground application could not be proven from distributed screen hits; no application tree was returned"}}"#;
+                    return Some((Duration::ZERO, format!(
+                        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())));
+                }
+                if request.contains("/wda/keys") || request.contains("/clear") {
+                    k.fetch_add(1, Ordering::Relaxed);
+                }
+                Some((Duration::ZERO, r#"{"value":null}"#.into()))
+            });
+            let state = build_state_with_runner(runner.url());
+            state.runner_actionable.store(true, Ordering::Release);
+            let app = server::http::router(state.clone());
+            let request = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("x-phone-control", "1")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");
+            assert_eq!(body["error"], "foreground_unproven", "{uri}: {body}");
+            assert_eq!(body["outcome"], "not_sent", "{uri}: {body}");
+            assert_eq!(body["retry_safe"], true, "{uri}: {body}");
+            assert_eq!(body["runner_error"]["status"], 409, "{uri}: {body}");
+            assert_eq!(body["runner_error"]["code"], "foreground_unproven", "{uri}: {body}");
+            assert_eq!(body["runner_error"]["call"], "GET /wda/input-target", "{uri}: {body}");
+            assert_eq!(keys.load(Ordering::Relaxed), 0, "{uri}: no key or clear was sent");
+            assert_eq!(sessions.load(Ordering::Relaxed), 1, "{uri}: the session was not rebuilt");
+            assert!(state.runner_actionable.load(Ordering::Acquire), "{uri}: the runner stays usable");
         });
     }
 }
