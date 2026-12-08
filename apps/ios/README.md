@@ -168,10 +168,15 @@ passcode) — and its edit form lists the passcode state, the Auto-Lock setting 
 advice (`lock_readiness` in `/agent/status`; set Auto-Lock to Never on automation phones).
 
 Sync (同步): pick a lead and followers; every gesture on the lead, Home and typed text go to all of
-them at once with the same normalized coordinates, each through its own daemon and owner lease
+them at once with the same normalized coordinates, each through its own daemon
 (`X-Phone-Owner: ios-remote`). Each tile shows its result (delivered / not sent / in use / unknown /
-failed). Nothing is replayed: `outcome_unknown` may have landed; a phone held by another owner
-(409 `phone_owned`, or `owner` on its status) is skipped.
+failed). Nothing is replayed: `outcome_unknown` may have landed; a phone refused with 409
+`phone_owned` (only during another session's private hold) is skipped.
+
+Agents and the viewer (#522): a gesture from the viewer takes no owner lease and an agent's lease
+never blocks it. The daemon makes the agent wait a few seconds after each gesture (`human_active`)
+and re-read the screen. While an agent holds the lease the viewer shows a small "Agent 正在操作"
+banner.
 
 Agent (`Sources/Agent*.swift`, contract in `docs/agent-task.md`): type a goal and a daemon carries
 it out — 本机 (this iPhone's own daemon at `http://127.0.0.1:8787`, paired with the usual

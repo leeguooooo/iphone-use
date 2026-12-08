@@ -136,7 +136,6 @@
 "已交还" = "Handed back";
 "空闲" = "Idle";
 "锁屏" = "Locked";
-"被「%@」占用" = "In use by “%@”";
 
 /* Sync */
 "同步" = "Sync";
@@ -198,8 +197,8 @@
 "和 Mac 的连接断了" = "Lost the connection to the Mac";
 "正在自动重连…" = "Reconnecting…";
 "重连中" = "Reconnecting";
-"正被「%@」使用" = "In use by “%@”";
-"另一个会话（AI 助手、网页或定时任务）正在操作这台手机。可以看画面；它停手后最多 %@ 就能操作。" = "Another session (an AI agent, the web page or a schedule) is driving this phone. You can watch; you can drive it at most %@ after it stops.";
+"Agent 正在操作" = "Agent is operating";
+"「%@」正在操作这台手机。你的手势照常执行，agent 会先停几秒。" = "“%@” is operating this phone. Your gestures still go through; the agent pauses for a few seconds.";
 "正在释放设备…" = "Releasing the phone…";
 "一会儿就好，之后可以再连接。" = "One moment; you can connect again afterwards.";
 "释放中" = "Releasing";

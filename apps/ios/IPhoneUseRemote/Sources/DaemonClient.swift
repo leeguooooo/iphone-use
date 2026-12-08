@@ -46,6 +46,16 @@ struct PhoneStatus: Decodable, Equatable, Sendable {
         return owner != DaemonClient.ownerName
     }
 
+    /// An agent, not a person's viewer (this app, a `/phone` browser), holds
+    /// the lease. Gestures from here still go through (#522): the daemon makes
+    /// the agent wait a few seconds after each one, so this is only shown.
+    var agentOperating: Bool {
+        guard ownedByOther, let owner else { return false }
+        let browser = owner.hasPrefix("web-") && owner.count == 16
+            && owner.dropFirst(4).allSatisfy { $0.isHexDigit && !$0.isUppercase }
+        return !browser
+    }
+
     enum CodingKeys: String, CodingKey {
         case deviceState = "device_state"
         case drivable, released, reconnecting, releasing

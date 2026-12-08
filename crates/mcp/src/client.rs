@@ -540,9 +540,7 @@ impl DaemonClient {
             .header("x-phone-control", "1")
             .header(header::CONTENT_TYPE, "application/json")
             .body(serde_json::json!({ "secs": secs, "private": private }).to_string());
-        let resp = req.send().await?;
-        let resp = check_status(resp).await?;
-        Ok(resp.text().await?)
+        send_control(req).await?.into_text()
     }
 
     /// `POST /agent/prewarm {"reason":…}` — ask the daemon to start bringing
@@ -664,7 +662,7 @@ impl DaemonClient {
             .header(header::CONTENT_TYPE, "application/json")
             .timeout(Duration::from_secs(60))
             .body(body.to_string());
-        read_response(request.send().await?).await
+        send_control(request).await
     }
 
     /// `POST /agent/input` with the daemon's structured result kept.
@@ -711,7 +709,7 @@ impl DaemonClient {
         } else if !typing.is_zero() {
             req = req.timeout(REQUEST_TIMEOUT + typing);
         }
-        let response = read_response(req.send().await?).await?;
+        let response = send_control(req).await?;
         self.remember_snapshot(response.json.as_ref());
         Ok(response)
     }
@@ -724,7 +722,7 @@ impl DaemonClient {
             .header("x-phone-control", "1")
             .header(header::CONTENT_TYPE, "application/json")
             .body(action.to_string());
-        read_response(req.send().await?).await
+        send_control(req).await
     }
 
     /// `POST /agent/actions`, keeping the response rather than raising it.
@@ -764,7 +762,7 @@ impl DaemonClient {
         if flow_run {
             req = req.header("x-phone-flow-run", "1");
         }
-        let response = read_response(req.send().await?).await?;
+        let response = send_control(req).await?;
         // An observed batch ends on a new screen: the next observed tap
         // diffs against it, not against the screen before the batch.
         self.remember_snapshot(response.json.as_ref());
@@ -819,6 +817,9 @@ impl DaemonClient {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(body.to_string());
         }
+        if mutation {
+            return send_control(req).await;
+        }
         read_response(req.send().await?).await
     }
 
@@ -842,7 +843,7 @@ impl DaemonClient {
             .header("x-phone-control", "1")
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.to_string());
-        let response = read_response(req.send().await?).await?;
+        let response = send_control(req).await?;
         self.remember_snapshot(response.json.as_ref());
         Ok(response)
     }
@@ -1023,9 +1024,7 @@ impl DaemonClient {
             .header("x-phone-control", "1")
             .header(header::CONTENT_TYPE, "application/json")
             .body(r#"{"mode":"agent"}"#);
-        let resp = req.send().await?;
-        let resp = check_status(resp).await?;
-        Ok(resp.text().await?)
+        send_control(req).await?.into_text()
     }
 
 
@@ -1066,7 +1065,7 @@ impl DaemonClient {
             // the ordinary 30s is how a caller stops knowing what happened.
             req = req.timeout(OBSERVE_TIMEOUT);
         }
-        let response = read_response(req.send().await?).await?;
+        let response = send_control(req).await?;
         self.remember_snapshot(response.json.as_ref());
         Ok(response)
     }
@@ -1207,6 +1206,41 @@ impl DaemonResponse {
     /// hashing what they actually saw, or recognising the legacy plain-text
     /// acknowledgement. Use [`Self::preview`] for anything shown to a person
     /// or a model.
+    /// How long to wait before resending a call the daemon refused because a
+    /// person is operating the phone (`human_active`, nothing sent).
+    pub fn human_active_wait(&self) -> Option<Duration> {
+        if self.error_code() != Some("human_active") || self.retry_safe() != Some(true) {
+            return None;
+        }
+        let ms = self.json.as_ref().and_then(|json| json.get("retry_after_ms"))
+            .and_then(serde_json::Value::as_u64).unwrap_or(1_000);
+        Some(Duration::from_millis(ms))
+    }
+
+    /// The refusal after waiting a person out in vain, saying so plainly.
+    fn with_person_operating(mut self, waited: Duration) -> Self {
+        if let Some(json) = self.json.as_mut().and_then(serde_json::Value::as_object_mut) {
+            json.insert("waited_ms".into(), serde_json::json!(waited.as_millis() as u64));
+            json.insert("hint".into(), serde_json::json!(format!(
+                "a person is operating the phone through a remote viewer; still busy after waiting {} s. Nothing was sent. Try again later, then re-read the screen.",
+                waited.as_secs())));
+            self.body = serde_json::Value::Object(json.clone()).to_string();
+        }
+        self
+    }
+
+    /// A 2xx body as text, else the daemon's answer as an error (like
+    /// `check_status`).
+    fn into_text(self) -> anyhow::Result<String> {
+        if self.status.is_success() {
+            return Ok(self.body);
+        }
+        let mut chars = self.body.trim().chars();
+        let mut body: String = chars.by_ref().take(MAX_ERROR_BODY_CHARS).collect();
+        if chars.next().is_some() { body.push('…'); }
+        Err(DaemonHttpError { status: self.status, body }.into())
+    }
+
     pub fn body(&self) -> &str {
         &self.body
     }
@@ -1338,6 +1372,40 @@ impl std::fmt::Display for DaemonHttpError {
     }
 }
 impl std::error::Error for DaemonHttpError {}
+
+/// The longest single wait on a `human_active` refusal, and the whole budget
+/// a control call spends waiting out a person (#522).
+const HUMAN_ACTIVE_WAIT_CAP: Duration = Duration::from_secs(5);
+const HUMAN_ACTIVE_WAIT_TOTAL: Duration = Duration::from_secs(15);
+
+/// Send one control request. While a person is operating the phone through a
+/// remote viewer the daemon answers `409 human_active` with `retry_safe:true`
+/// (nothing was sent); wait `retry_after_ms` and send it again, within
+/// [`HUMAN_ACTIVE_WAIT_TOTAL`]. Any other answer is returned as it came.
+async fn send_control(request: reqwest::RequestBuilder) -> anyhow::Result<DaemonResponse> {
+    send_waiting_out_person(request, HUMAN_ACTIVE_WAIT_CAP, HUMAN_ACTIVE_WAIT_TOTAL).await
+}
+
+async fn send_waiting_out_person(
+    mut request: reqwest::RequestBuilder,
+    cap: Duration,
+    total: Duration,
+) -> anyhow::Result<DaemonResponse> {
+    let mut waited = Duration::ZERO;
+    loop {
+        let again = request.try_clone();
+        let response = read_response(request.send().await?).await?;
+        let Some(wait) = response.human_active_wait() else { return Ok(response) };
+        let Some(again) = again else { return Ok(response) };
+        if waited >= total {
+            return Ok(response.with_person_operating(waited));
+        }
+        let wait = wait.max(Duration::from_millis(50)).min(cap).min(total - waited);
+        tokio::time::sleep(wait).await;
+        waited += wait;
+        request = again;
+    }
+}
 
 /// Turn a non-2xx status into an `anyhow::Error` that includes the status code
 /// and response body (useful for surfacing daemon error messages to the MCP
@@ -2273,6 +2341,69 @@ pub(crate) mod tests {
 
     /// One scripted response: status, an optional body (`None` closes the
     /// connection with the request already sent), and a delay before answering.
+    const HUMAN_ACTIVE: &str = r#"{"ok":false,"error":"human_active","outcome":"not_sent","retry_safe":true,"retry_after_ms":30}"#;
+
+    /// #522: a control call a person's gesture turned away (nothing sent) is
+    /// sent again once the person's window has passed.
+    #[tokio::test]
+    async fn a_human_active_refusal_is_waited_out_and_resent() {
+        let ok = r#"{"ok":true}"#;
+        let (url, task, requests) = mock_daemon_script(&[
+            ("409 Conflict", Some(HUMAN_ACTIVE), Duration::ZERO),
+            ("200 OK", Some(ok), Duration::ZERO),
+        ]);
+        let started = std::time::Instant::now();
+        let response = DaemonClient::new(url, None)
+            .input_value(&serde_json::json!({"type":"tap","x":0.5,"y":0.5}))
+            .await
+            .unwrap();
+        task.join().unwrap();
+        assert!(response.confirms_action(), "{}", response.body());
+        assert!(started.elapsed() >= Duration::from_millis(30), "it waited retry_after_ms");
+        let sent: Vec<String> = requests.try_iter().collect();
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|request| request.starts_with("POST /agent/input ")
+            && request.ends_with(r#"{"type":"tap","x":0.5,"y":0.5}"#)), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_person_who_keeps_driving_ends_the_wait_with_a_plain_refusal() {
+        let (url, task, requests) = mock_daemon_script(&[
+            ("409 Conflict", Some(HUMAN_ACTIVE), Duration::ZERO),
+            ("409 Conflict", Some(HUMAN_ACTIVE), Duration::ZERO),
+            ("409 Conflict", Some(HUMAN_ACTIVE), Duration::ZERO),
+        ]);
+        let client = DaemonClient::new(url, None);
+        let request = client.auth(client.http().post(client.url("/agent/input")))
+            .header("x-phone-control", "1")
+            .body(r#"{"type":"home"}"#);
+        let response = send_waiting_out_person(request, Duration::from_millis(20), Duration::from_millis(40))
+            .await
+            .unwrap();
+        task.join().unwrap();
+        assert_eq!(requests.try_iter().count(), 3, "two waits of 20 ms, then it gives up");
+        assert_eq!(response.error_code(), Some("human_active"));
+        assert_eq!(response.outcome(), Some("not_sent"));
+        let json = response.json.as_ref().unwrap();
+        assert_eq!(json["waited_ms"], 40);
+        assert!(json["hint"].as_str().unwrap().contains("a person is operating the phone"), "{json}");
+        assert!(response.body().contains("a person is operating the phone"));
+    }
+
+    /// A batch the person stopped part-way is not retry-safe: never resent.
+    #[tokio::test]
+    async fn a_partly_applied_batch_stopped_by_a_person_is_not_resent() {
+        let partial = r#"{"ok":false,"error":"human_active","outcome":"not_sent","batch_outcome":"partially_applied","applied_actions":1,"failed_step":2,"retry_safe":false,"retry_after_ms":30}"#;
+        let (url, task, requests) = mock_daemon_script(&[("409 Conflict", Some(partial), Duration::ZERO)]);
+        let response = DaemonClient::new(url, None)
+            .actions_outcome(&serde_json::json!({"steps":[]}))
+            .await
+            .unwrap();
+        task.join().unwrap();
+        assert_eq!(requests.try_iter().count(), 1);
+        assert_eq!(response.body(), partial);
+    }
+
     type ScriptedResponse<'a> = (&'a str, Option<&'a str>, Duration);
 
     /// A scripted daemon that always terminates.

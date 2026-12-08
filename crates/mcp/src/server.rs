@@ -2121,7 +2121,8 @@ impl PhoneHandler {
     #[tool(
         annotations(read_only_hint = true, open_world_hint = true),
         description = "Read the phone's state without taking control: owner (another session's owner means do not \
-        drive; control calls get phone_owned), device_state, screen_state, runner, locked, drivable, \
+        drive; control calls get phone_owned), human_active (a person is driving through a viewer; \
+        control calls wait it out), device_state, screen_state, runner, locked, drivable, \
         released, hint, next_step, recovery, setup_blocked_on/phase/message, lock_readiness \
         (will_lock_needs_person: a person must unlock after a pause; relay the hint), \
         keep_runner_alive. Act only on drivable=true; otherwise relay next_step and stop. Never ask \

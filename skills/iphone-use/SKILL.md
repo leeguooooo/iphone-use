@@ -273,7 +273,9 @@ reference: *Flows*.
    `value` either way.
 5. **One session per phone.** Send `X-Phone-Owner`. On `409 phone_owned`, wait;
    never take over unless the user says the other session is abandoned. Release
-   your lease when done.
+   your lease when done. `409 human_active` means a person is driving through a
+   remote viewer: nothing was sent; wait `retry_after_ms`, re-read, continue.
+   Reads never take the lease.
 6. **Log in only through `phone_login` / `iphone-use auth login --bwu`.** It
    fills the user's own vault entry inside the daemon. Never ask for, type or
    repeat a password or code yourself; never sign up, change a password or pay.

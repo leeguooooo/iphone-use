@@ -419,6 +419,7 @@ const DAEMON_ERROR_CODES: &[&str] = &[
     "expectation_timeout",
     "single_read_timeout",
     "force_press_unsupported",
+    "human_active",
     "intent_args_too_large",
     "intent_bridge_unavailable",
     "intent_dispatch_failed",

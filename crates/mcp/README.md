@@ -118,7 +118,10 @@ that connect to a URL rather than spawn a process, or run on another machine.
 - **Sessions.** Each MCP session has its own handler and presents its own
   phone owner, `<owner>-<n>` (`IPHONE_USE_OWNER`, else `mcp-<pid>`), so two
   connected agents never share one lease: the second is refused with
-  `phone_owned` while the first drives.
+  `phone_owned` while the first drives. A person's remote viewer (the iOS
+  app, the `/phone` page) takes no lease; for a few seconds after each of
+  their gestures control calls answer `human_active` (nothing sent), which
+  the client waits out and resends for up to about 15 s.
 - `IPHONE_USE_URL`, `IPHONE_USE_TOKEN`, `IPHONE_USE_MCP_TOOLS` and
   `IPHONE_USE_MCP_STRUCTURED` apply as for stdio. Ctrl-C stops the server.
 

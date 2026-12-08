@@ -416,12 +416,13 @@ struct ConnectionPresentation: Equatable {
                          symbol: "hourglass", tone: .busy, placement: .cover, progress: true)
         }
 
-        if s.ownedByOther {
+        if s.agentOperating {
+            // Informational only (#522): a gesture from here still goes through
+            // and makes the agent pause.
             let who = s.owner ?? "?"
-            let wait = appDurationText(seconds: max(1, s.ownerLeaseRemainingSecs))
-            return .init(title: String(localized: "正被「\(who)」使用"),
-                         detail: String(localized: "另一个会话（AI 助手、网页或定时任务）正在操作这台手机。可以看画面；它停手后最多 \(wait) 就能操作。"),
-                         short: String(localized: "被「\(who)」占用"), symbol: "person.badge.key", tone: .attention,
+            return .init(title: String(localized: "Agent 正在操作"),
+                         detail: String(localized: "「\(who)」正在操作这台手机。你的手势照常执行，agent 会先停几秒。"),
+                         short: String(localized: "Agent 正在操作"), symbol: "cpu", tone: .busy,
                          placement: .banner)
         }
         if s.humanHandoff {
