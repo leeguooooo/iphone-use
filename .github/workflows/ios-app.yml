@@ -55,8 +55,8 @@ jobs:
     # DeviceSession.swift / LocalControlAcceptance.swift), so this job uses the
     # newest hosted image and whatever Xcode it ships, unlike the other macOS
     # jobs which pin Xcode 16.2.
-    # Stays GitHub-hosted: the self-hosted build Mac has no iOS simulator runtime installed.
-    runs-on: macos-26
+    # The build Mac has the iOS 27.2 simulator runtime (installed 2026-12-08); forks stay on hosted runners.
+    runs-on: ${{ (vars.USE_HOSTED_RUNNERS == 'true' || github.repository_owner != 'leeguooooo' || github.event.pull_request.head.repo.fork) && 'macos-26' || fromJSON('["self-hosted","build"]') }}
     timeout-minutes: 40
     env:
       CARGO_TERM_COLOR: always
@@ -98,7 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -version
-          runtime=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; rs=[r for r in json.load(sys.stdin)["runtimes"] if r["platform"]=="iOS" and r["isAvailable"]]; rs.sort(key=lambda r: [int(x) for x in r["version"].split(".")]); print(rs[-1]["identifier"])')
+          runtime=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys,re; rs=[r for r in json.load(sys.stdin)["runtimes"] if r["platform"]=="iOS" and r["isAvailable"] and re.fullmatch(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+", r["identifier"])]; rs.sort(key=lambda r: [int(x) for x in r["version"].split(".")]); print(rs[-1]["identifier"])')
           devtype=$(xcrun simctl list devicetypes -j | python3 -c 'import json,sys,re; ds=[d["identifier"] for d in json.load(sys.stdin)["devicetypes"] if re.fullmatch(r"com\.apple\.CoreSimulator\.SimDeviceType\.iPhone-\d+", d["identifier"])]; ds.sort(key=lambda d: int(d.rsplit("-",1)[1])); print(ds[-1])')
           echo "runtime=$runtime devtype=$devtype"
           name="ipu-app-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -123,8 +123,15 @@ jobs:
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
             2>&1 | tee "$RUNNER_TEMP/xcodebuild-test.log"
 
+      # The self-hosted build Mac keeps its simulators between jobs; delete only the one this job made.
+      - name: Delete the test simulator
+        if: ${{ always() && steps.simulator.outputs.udid != '' }}
+        run: xcrun simctl delete "${{ steps.simulator.outputs.udid }}" || true
+
       - name: Preserve the test log and result bundle
         if: always()
+        # Artifact storage can be over quota; a failed upload must not fail the tests.
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ios-app-unit-tests
