@@ -6921,6 +6921,9 @@ async fn agent_capabilities(State(state): State<Arc<AppState>>, headers: HeaderM
             "structured_action_recovery": true,
             "action_trace": {"opt_in":true,"storage":"bounded_memory","screenshots":false},
             "wait_absent_after_present": true,
+            // set_value with refuse_secure:true refuses a password field
+            // before writing; MCP sends set_value steps only when this is true.
+            "set_value_refuse_secure": true,
             "home_layout": {"source":"springboardservices","read_only":false,"write_actions":["backup","preview","apply","restore"],"write_needs_confirm":true,
                 "physical_only":true,"target_required":true,"positions":"derived_from_icon_state_order"},
             "drag_path": {
@@ -8778,6 +8781,8 @@ async fn tap_snapshot_element(
 /// Text inputs that `set_value` may resolve by frame when the row carries no
 /// label and no identifier.
 const TEXT_INPUT_KINDS: [&str; 4] = ["TextField", "SecureTextField", "SearchField", "TextView"];
+const SET_VALUE_SECURE_REFUSED_HINT: &str = "the element is a password field, so nothing was written. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with secs=120 and private=true and let the user enter it, wait for the user to explicitly confirm completion, then call phone_hold with secs=0 before resuming screen reads. Do not tap password characters on the keyboard";
+
 async fn set_value_snapshot_element(
     w: &mut crate::runner::RunnerClient,
     value: &serde_json::Value,
@@ -8791,6 +8796,11 @@ async fn set_value_snapshot_element(
         .to_string();
     let (rows, index, reused) = fetch_snapshot_row_reusing(w, value).await?;
     let row = &rows[index];
+    // MCP's phone_run_steps asks for this: a password stays with phone_login
+    // or the private hold, so refuse before anything reaches the field (#471).
+    if row.kind == "SecureTextField" && value.get("refuse_secure").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err(SnapshotElementTapError::Refused("secure_field_use_phone_login", SET_VALUE_SECURE_REFUSED_HINT));
+    }
     let element_id = if snapshot_row_locator(row).is_some() {
         let element_id = resolve_snapshot_row_element(w, &rows, index).await?;
         if reused && !verify_reused_row(w, &element_id, row).await? {
@@ -11505,7 +11515,7 @@ fn input_target_refusal(error: &anyhow::Error) -> Option<RunnerControlOutcome> {
     } else if message.starts_with("input_target_secure_field_requires_human") {
         Some(RunnerControlOutcome::Refused(
             "secure_field_use_set_value",
-            "the focused field is a password field, so nothing was typed. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with secs=120 and private=true and let the user enter it, wait for the user to explicitly confirm completion, then call phone_hold with secs=0 before resuming screen reads. Timer expiry is not confirmation; if entry is still in progress, renew the private hold without reading the screen. set_value is HTTP-only (POST /agent/input with type=set_value, element and snapshot); it is not a phone_run_steps kind or an MCP tool. Do not tap password characters on the keyboard",
+            "the focused field is a password field, so nothing was typed. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with secs=120 and private=true and let the user enter it, wait for the user to explicitly confirm completion, then call phone_hold with secs=0 before resuming screen reads. Timer expiry is not confirmation; if entry is still in progress, renew the private hold without reading the screen. a phone_run_steps set_value step refuses password fields too; only HTTP POST /agent/input with type=set_value, element and snapshot writes one. Do not tap password characters on the keyboard",
         ))
     } else if message.starts_with("newline_requires_multiline_field") {
         Some(RunnerControlOutcome::Refused(
@@ -13680,6 +13690,9 @@ fn validate_agent_action_value(
                 return invalid(
                     "set_value needs element, snapshot, and a string value up to 1000 characters",
                 );
+            }
+            if action.get("refuse_secure").is_some_and(|v| !v.is_boolean()) {
+                return invalid("set_value refuse_secure must be true or false");
             }
         }
         "text" => {
@@ -27304,6 +27317,14 @@ mod tests {
             serde_json::json!({"type":"set_value","element":2,"snapshot":"abc","value":oversized})
         )
         .is_err());
+        assert!(validate_action(
+            serde_json::json!({"type":"set_value","element":2,"snapshot":"abc","value":"x","refuse_secure":true})
+        )
+        .is_ok());
+        assert!(validate_action(
+            serde_json::json!({"type":"set_value","element":2,"snapshot":"abc","value":"x","refuse_secure":"yes"})
+        )
+        .is_err());
     }
 
     #[test]
@@ -32588,6 +32609,8 @@ mod tests {
             assert!(json["supported"]["batch_actions"]
                 .as_array()
                 .is_some_and(|batch| batch.iter().any(|a| a == "perform")));
+            // MCP sends set_value steps only to a daemon that promises this.
+            assert_eq!(json["supported"]["set_value_refuse_secure"], true);
         });
     }
 
@@ -34017,7 +34040,7 @@ mod tests {
         ));
         assert!(matches!(
             input_target_refusal(&runner("input_target_secure_field_requires_human; nothing was sent")),
-            Some(RunnerControlOutcome::Refused("secure_field_use_set_value", hint)) if hint.contains("HTTP-only") && hint.contains("phone_hold") && hint.contains("signup") && hint.contains("phone_login")
+            Some(RunnerControlOutcome::Refused("secure_field_use_set_value", hint)) if hint.contains("POST /agent/input") && hint.contains("phone_hold") && hint.contains("signup") && hint.contains("phone_login")
         ));
         // Other refusals keep the generic path; a refusal that may have sent is never renamed.
         assert!(input_target_refusal(&runner("input_target_tree_incomplete; nothing was sent")).is_none());
