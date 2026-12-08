@@ -142,9 +142,11 @@ fn agent_control_waits_out_the_human_window_then_goes_through() {
         assert_eq!(inputs.load(Ordering::SeqCst), sent, "nothing reached the phone");
         assert_eq!(status(&app).await["owner"], "claude-1", "the refusal kept the agent's lease");
 
-        // The person's own browser replaying a flow is that person: no wait.
-        assert_eq!(send(&app, post("/agent/actions", "web-0123456789ab", batch)).await.0, StatusCode::CONFLICT,
-            "still another session's lease, so phone_owned, not human_active");
+        // A person's own browser replaying a flow is that person: never
+        // human_active. Here another session holds the lease: phone_owned.
+        let (code, _, body) = send(&app, post("/agent/actions", "web-0123456789ab", batch.clone())).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "phone_owned", "{body}");
 
         end_human_window(&state);
         let after = status(&app).await;
@@ -153,6 +155,23 @@ fn agent_control_waits_out_the_human_window_then_goes_through() {
         let (code, _, body) = send(&app, agent_tap("claude-1")).await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(inputs.load(Ordering::SeqCst), sent + 1);
+    });
+}
+
+#[test]
+fn a_viewers_own_flow_replay_does_not_wait_out_its_gesture() {
+    block(async {
+        let inputs = Arc::new(AtomicUsize::new(0));
+        let mock = runner(inputs.clone());
+        let state = build_state_with_runner(mock.url());
+        let app = server::http::router(state.clone());
+
+        assert_eq!(send(&app, gesture("web-0123456789ab")).await.0, StatusCode::OK);
+        assert_eq!(status(&app).await["human_active"], true);
+        let batch = serde_json::json!({"steps":[{"kind":"action","action":{"type":"tap","x":0.5,"y":0.5}}]});
+        let (code, _, body) = send(&app, post("/agent/actions", "web-0123456789ab", batch)).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(inputs.load(Ordering::SeqCst), 2);
     });
 }
 
@@ -228,13 +247,17 @@ fn a_person_stops_a_running_batch_before_its_next_step() {
         let batch = post("/agent/actions", "claude-1",
             serde_json::json!({"steps":[tap, {"kind":"pause","ms":800}, tap]}));
         let person = async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Once the first tap has landed, during the pause.
+            while inputs.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             send(&app, gesture("ios-remote")).await
         };
         let ((code, headers, body), (person_code, _, person_body)) = tokio::join!(send(&app, batch), person);
         assert_eq!(code, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"], "human_active");
-        assert_eq!(body["failed_step"], 2);
+        // Stopped before the pause or the second tap, never after it.
+        assert!(matches!(body["failed_step"].as_u64(), Some(1 | 2)), "{body}");
         assert_eq!(body["applied_actions"], 1);
         assert_eq!(body["outcome"], "not_sent");
         assert_eq!(body["batch_outcome"], "partially_applied");
@@ -274,6 +297,9 @@ fn a_second_session_reads_while_another_owns_without_disturbing_it() {
         assert_eq!(watched["owner"], "claude-1");
         assert_eq!(watched["control_lease"]["owner_epoch"], before["control_lease"]["owner_epoch"]);
 
+        assert!(state.human_stale_snapshots.lock().unwrap().is_empty());
+        assert!(state.element_snapshots.lock().unwrap().iter().any(|(id, _)| *id == snapshot),
+            "the observer's read kept the owner's snapshot");
         let (code, _, body) = send(&app, post("/agent/input", "claude-1",
             serde_json::json!({"type":"tap","element":index,"snapshot":snapshot}))).await;
         assert_eq!(code, StatusCode::OK, "the owner's snapshot survived the observer: {body}");

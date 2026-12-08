@@ -198,6 +198,7 @@
 "正在自动重连…" = "Reconnecting…";
 "重连中" = "Reconnecting";
 "Agent 正在操作" = "Agent is operating";
+"Agent「%@」正在操作" = "Agent “%@” is operating";
 "「%@」正在操作这台手机。你的手势照常执行，agent 会先停几秒。" = "“%@” is operating this phone. Your gestures still go through; the agent pauses for a few seconds.";
 "正在释放设备…" = "Releasing the phone…";
 "一会儿就好，之后可以再连接。" = "One moment; you can connect again afterwards.";

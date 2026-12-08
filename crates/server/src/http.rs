@@ -971,11 +971,13 @@ impl HumanGesture {
 impl Drop for HumanGesture {
     fn drop(&mut self) {
         note_human_input(&self.0);
-        let mut ring = recover(self.0.element_snapshots.lock());
-        let mut owners = recover(self.0.owner_snapshots.lock());
+        // One lock at a time: other paths take owner_snapshots before
+        // element_snapshots, so never hold both here.
+        let owned: Vec<String> = recover(self.0.owner_snapshots.lock()).drain().map(|(_, id)| id).collect();
+        let served: Vec<String> = recover(self.0.element_snapshots.lock()).drain(..).map(|(id, _)| id).collect();
         let mut stale = recover(self.0.human_stale_snapshots.lock());
         if stale.len() > HUMAN_STALE_SNAPSHOTS_CAP { stale.clear(); }
-        stale.extend(ring.drain(..).map(|(id, _)| id).chain(owners.drain().map(|(_, id)| id)));
+        stale.extend(owned.into_iter().chain(served));
     }
 }
 
@@ -6938,7 +6940,7 @@ fn record_action_trace(
         .map(|lease| lease.name.as_str());
     // Install/uninstall ACKs may have no runner delivery receipt. Unless a
     // refusal proves otherwise, unknown delivery still needs the current owner.
-    let dispatched = result["error"] != "phone_owned"
+    let dispatched = !matches!(result["error"].as_str(), Some("phone_owned" | "human_active"))
         && result.pointer("/action_evidence/delivery/status").and_then(serde_json::Value::as_str) != Some("not_sent");
     let private = (dispatched && current_owner != Some(owner.as_str()))
         || private_until.is_some_and(|until| until > now)

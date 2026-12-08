@@ -420,7 +420,7 @@ struct ConnectionPresentation: Equatable {
             // Informational only (#522): a gesture from here still goes through
             // and makes the agent pause.
             let who = s.owner ?? "?"
-            return .init(title: String(localized: "Agent 正在操作"),
+            return .init(title: String(localized: "Agent「\(who)」正在操作"),
                          detail: String(localized: "「\(who)」正在操作这台手机。你的手势照常执行，agent 会先停几秒。"),
                          short: String(localized: "Agent 正在操作"), symbol: "cpu", tone: .busy,
                          placement: .banner)
