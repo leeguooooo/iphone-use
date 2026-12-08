@@ -1391,18 +1391,20 @@ async fn send_waiting_out_person(
     cap: Duration,
     total: Duration,
 ) -> anyhow::Result<DaemonResponse> {
-    let mut waited = Duration::ZERO;
+    // Monotonic elapsed time, refusals' round trips included: the budget is
+    // wall time, not the sum of the sleeps. A request already sent is never
+    // cancelled to keep it; the budget only decides whether to send again.
+    let started = tokio::time::Instant::now();
     loop {
         let again = request.try_clone();
         let response = read_response(request.send().await?).await?;
         let Some(wait) = response.human_active_wait() else { return Ok(response) };
         let Some(again) = again else { return Ok(response) };
-        if waited >= total {
-            return Ok(response.with_person_operating(waited));
+        let left = total.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Ok(response.with_person_operating(started.elapsed()));
         }
-        let wait = wait.max(Duration::from_millis(50)).min(cap).min(total - waited);
-        tokio::time::sleep(wait).await;
-        waited += wait;
+        tokio::time::sleep(wait.max(Duration::from_millis(50)).min(cap).min(left)).await;
         request = again;
     }
 }
@@ -2368,24 +2370,30 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_person_who_keeps_driving_ends_the_wait_with_a_plain_refusal() {
+        // Each refusal takes 60 ms to arrive: the 100 ms budget is spent on
+        // round trips as well as sleeps, so only one resend fits.
+        let slow = Duration::from_millis(60);
         let (url, task, requests) = mock_daemon_script(&[
-            ("409 Conflict", Some(HUMAN_ACTIVE), Duration::ZERO),
-            ("409 Conflict", Some(HUMAN_ACTIVE), Duration::ZERO),
-            ("409 Conflict", Some(HUMAN_ACTIVE), Duration::ZERO),
+            ("409 Conflict", Some(HUMAN_ACTIVE), slow),
+            ("409 Conflict", Some(HUMAN_ACTIVE), slow),
         ]);
         let client = DaemonClient::new(url, None);
         let request = client.auth(client.http().post(client.url("/agent/input")))
             .header("x-phone-control", "1")
             .body(r#"{"type":"home"}"#);
-        let response = send_waiting_out_person(request, Duration::from_millis(20), Duration::from_millis(40))
+        let started = std::time::Instant::now();
+        let response = send_waiting_out_person(request, Duration::from_millis(20), Duration::from_millis(100))
             .await
             .unwrap();
+        let elapsed = started.elapsed();
         task.join().unwrap();
-        assert_eq!(requests.try_iter().count(), 3, "two waits of 20 ms, then it gives up");
+        assert_eq!(requests.try_iter().count(), 2, "the budget counts elapsed time, not sleeps");
+        assert!(elapsed < Duration::from_millis(1_000), "{elapsed:?}");
         assert_eq!(response.error_code(), Some("human_active"));
         assert_eq!(response.outcome(), Some("not_sent"));
         let json = response.json.as_ref().unwrap();
-        assert_eq!(json["waited_ms"], 40);
+        let waited = json["waited_ms"].as_u64().unwrap();
+        assert!((100..1_000).contains(&waited), "{json}");
         assert!(json["hint"].as_str().unwrap().contains("a person is operating the phone"), "{json}");
         assert!(response.body().contains("a person is operating the phone"));
     }

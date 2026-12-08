@@ -71,7 +71,8 @@ fn fixture_app_state(password: Option<&str>) -> Arc<AppState> {
         owner_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         last_human_input: std::sync::Arc::new(std::sync::Mutex::new(None)),
         human_active_window: std::time::Duration::from_millis(srv::http::DEFAULT_HUMAN_ACTIVE_MS),
-        human_stale_snapshots: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        human_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        snapshot_generations: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         owner_lease_secs: 300,
         // Never launchd: a test that reconnects swaps in its own fake.
         runner_bootstrap: |_, _, _| false,

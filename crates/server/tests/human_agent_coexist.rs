@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use support::{block, build_state_with_runner, mock_runner, MockRunner};
 use tower::ServiceExt;
 
-const TREE: &str = r#"{"value":{"type":"XCUIElementTypeApplication","label":"App","rect":{"x":0,"y":0,"width":390,"height":844},"children":[{"type":"XCUIElementTypeButton","label":"OK","rect":{"x":20,"y":100,"width":80,"height":44},"children":[]}]}}"#;
+const TREE: &str = r#"{"value":{"type":"XCUIElementTypeApplication","label":"App","rect":{"x":0,"y":0,"width":390,"height":844},"children":[{"type":"XCUIElementTypeButton","label":"OK","rect":{"x":20,"y":100,"width":80,"height":44},"children":[]},{"type":"XCUIElementTypeButton","label":"Dup","rect":{"x":20,"y":200,"width":80,"height":44},"children":[]},{"type":"XCUIElementTypeButton","label":"Dup","rect":{"x":20,"y":300,"width":80,"height":44},"children":[]}]}}"#;
 
 /// A runner that answers every read, and counts every input it receives.
 fn runner(inputs: Arc<AtomicUsize>) -> MockRunner {
@@ -28,10 +28,16 @@ fn runner(inputs: Arc<AtomicUsize>) -> MockRunner {
             TREE
         } else if request.contains("/alert/text") {
             r#"{"value":{"error":"no such alert","message":"no alert"}}"#
+        } else if request.starts_with("POST ") && request.contains("/elements ") && request.contains("Dup") {
+            r#"{"value":[{"ELEMENT":"D1"},{"ELEMENT":"D2"}]}"#
         } else if request.starts_with("POST ") && request.contains("/elements ") {
             r#"{"value":[{"ELEMENT":"OK"}]}"#
         } else if request.contains("/element/OK/rect") {
             r#"{"value":{"x":20,"y":100,"width":80,"height":44}}"#
+        } else if request.contains("/element/D1/rect") {
+            r#"{"value":{"x":20,"y":200,"width":80,"height":44}}"#
+        } else if request.contains("/element/D2/rect") {
+            r#"{"value":{"x":20,"y":300,"width":80,"height":44}}"#
         } else {
             if request.starts_with("POST ") && (request.contains("/actions ") || request.contains("/click ") || request.contains("/tap")) {
                 inputs.fetch_add(1, Ordering::SeqCst);
@@ -297,11 +303,133 @@ fn a_second_session_reads_while_another_owns_without_disturbing_it() {
         assert_eq!(watched["owner"], "claude-1");
         assert_eq!(watched["control_lease"]["owner_epoch"], before["control_lease"]["owner_epoch"]);
 
-        assert!(state.human_stale_snapshots.lock().unwrap().is_empty());
         assert!(state.element_snapshots.lock().unwrap().iter().any(|(id, _)| *id == snapshot),
             "the observer's read kept the owner's snapshot");
         let (code, _, body) = send(&app, post("/agent/input", "claude-1",
             serde_json::json!({"type":"tap","element":index,"snapshot":snapshot}))).await;
         assert_eq!(code, StatusCode::OK, "the owner's snapshot survived the observer: {body}");
+    });
+}
+
+#[test]
+fn another_sessions_read_does_not_refresh_a_stale_snapshot() {
+    block(async {
+        let inputs = Arc::new(AtomicUsize::new(0));
+        let mock = runner(inputs.clone());
+        let state = build_state_with_runner(mock.url());
+        let app = server::http::router(state.clone());
+
+        let (_, _, elements) = send(&app, get("/agent/elements", "claude-1")).await;
+        let snapshot = elements["snapshot"].as_str().unwrap().to_string();
+        let index = elements["elements"].as_array().unwrap().iter()
+            .position(|row| row["label"] == "OK").unwrap();
+        assert_eq!(send(&app, gesture("ios-remote")).await.0, StatusCode::OK);
+        // A watcher reads the very same tree: same content, same token.
+        let (_, _, watched) = send(&app, get("/agent/elements", "watcher")).await;
+        assert_eq!(watched["snapshot"], snapshot.as_str());
+        end_human_window(&state);
+
+        let tap = || post("/agent/input", "claude-1",
+            serde_json::json!({"type":"tap","element":index,"snapshot":snapshot}));
+        let (code, _, body) = send(&app, tap()).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "stale_element_snapshot");
+        send(&app, get("/agent/elements", "claude-1")).await;
+        assert_eq!(send(&app, tap()).await.0, StatusCode::OK, "its own read makes it current");
+    });
+}
+
+#[test]
+fn an_ambiguity_answers_snapshot_goes_stale_after_a_gesture() {
+    block(async {
+        let inputs = Arc::new(AtomicUsize::new(0));
+        let mock = runner(inputs.clone());
+        let state = build_state_with_runner(mock.url());
+        let app = server::http::router(state.clone());
+
+        let (code, _, body) = send(&app, post("/agent/input", "claude-1",
+            serde_json::json!({"type":"tap","label":"Dup"}))).await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "ambiguous_element_label");
+        let snapshot = body["snapshot"].as_str().expect("candidates carry a snapshot").to_string();
+        let index = body["matches"][0]["index"].as_u64().unwrap();
+        let tap = || post("/agent/input", "claude-1",
+            serde_json::json!({"type":"tap","element":index,"snapshot":snapshot}));
+
+        assert_eq!(send(&app, gesture("ios-remote")).await.0, StatusCode::OK);
+        end_human_window(&state);
+        let sent = inputs.load(Ordering::SeqCst);
+        let (code, _, body) = send(&app, tap()).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "stale_element_snapshot");
+        assert_eq!(inputs.load(Ordering::SeqCst), sent);
+    });
+}
+
+#[test]
+fn an_ambiguity_answers_snapshot_still_taps_without_a_gesture() {
+    block(async {
+        let inputs = Arc::new(AtomicUsize::new(0));
+        let mock = runner(inputs.clone());
+        let state = build_state_with_runner(mock.url());
+        let app = server::http::router(state.clone());
+        // A gesture long ago: the generation is past zero, the window over.
+        assert_eq!(send(&app, gesture("ios-remote")).await.0, StatusCode::OK);
+        end_human_window(&state);
+
+        let (_, _, body) = send(&app, post("/agent/input", "claude-1",
+            serde_json::json!({"type":"tap","label":"Dup"}))).await;
+        assert_eq!(body["error"], "ambiguous_element_label", "{body}");
+        let snapshot = body["snapshot"].as_str().unwrap().to_string();
+        let index = body["matches"][0]["index"].as_u64().unwrap();
+        let (code, _, body) = send(&app, post("/agent/input", "claude-1",
+            serde_json::json!({"type":"tap","element":index,"snapshot":snapshot}))).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+    });
+}
+
+/// A read that started before a gesture ended carries the older generation,
+/// even though it registers its snapshot afterwards.
+#[test]
+fn a_read_in_flight_across_a_gesture_hands_out_a_stale_snapshot() {
+    block(async {
+        let inputs = Arc::new(AtomicUsize::new(0));
+        let slow_first_source = Arc::new(AtomicUsize::new(0));
+        let counted = inputs.clone();
+        let mock = mock_runner(move |request, _| {
+            let delay = if request.contains("/source") && slow_first_source.fetch_add(1, Ordering::SeqCst) == 0 {
+                Duration::from_millis(400)
+            } else { Duration::ZERO };
+            let body = if request.starts_with("POST /session ") { r#"{"value":{"sessionId":"S"}}"# }
+                else if request.contains("/window/size") { r#"{"value":{"width":390,"height":844}}"# }
+                else if request.contains("/source") { TREE }
+                else if request.contains("/alert/text") { r#"{"value":{"error":"no such alert","message":"no alert"}}"# }
+                else if request.starts_with("POST ") && request.contains("/elements ") { r#"{"value":[{"ELEMENT":"OK"}]}"# }
+                else if request.contains("/element/OK/rect") { r#"{"value":{"x":20,"y":100,"width":80,"height":44}}"# }
+                else {
+                    if request.starts_with("POST ") && request.contains("/click") { counted.fetch_add(1, Ordering::SeqCst); }
+                    r#"{"value":null}"#
+                };
+            Some((delay, body.to_string()))
+        });
+        let state = build_state_with_runner(mock.url());
+        let app = server::http::router(state.clone());
+
+        let read = send(&app, get("/agent/elements", "claude-1"));
+        let gesture_ends = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            // What a viewer gesture does when it ends.
+            state.human_generation.fetch_add(1, Ordering::AcqRel);
+        };
+        let ((code, _, elements), ()) = tokio::join!(read, gesture_ends);
+        assert_eq!(code, StatusCode::OK, "{elements}");
+        let snapshot = elements["snapshot"].as_str().unwrap().to_string();
+        let index = elements["elements"].as_array().unwrap().iter()
+            .position(|row| row["label"] == "OK").unwrap();
+        let (code, _, body) = send(&app, post("/agent/input", "claude-1",
+            serde_json::json!({"type":"tap","element":index,"snapshot":snapshot}))).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "stale_element_snapshot");
+        assert_eq!(inputs.load(Ordering::SeqCst), 0);
     });
 }

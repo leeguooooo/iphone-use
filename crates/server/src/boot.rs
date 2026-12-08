@@ -90,7 +90,8 @@ pub fn app_state(inputs: StateInputs<'_>) -> Arc<AppState> {
         owner_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         last_human_input: Arc::new(Mutex::new(None)),
         human_active_window: crate::http::human_active_window_from_env(),
-        human_stale_snapshots: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        human_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        snapshot_generations: Arc::new(Mutex::new(std::collections::HashMap::new())),
         owner_lease_secs: inputs.cfg.owner_lease_secs,
         runner_bootstrap: crate::http::write_and_bootstrap_runner_agent,
     })

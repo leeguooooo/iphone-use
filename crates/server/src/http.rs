@@ -582,10 +582,14 @@ pub struct AppState {
     /// How long agent control waits out a person's last gesture
     /// (`IPHONE_USE_HUMAN_ACTIVE_MS`, default 3 s).
     pub human_active_window: std::time::Duration,
-    /// Element snapshot tokens served before the last viewer gesture and not
-    /// served again since: an agent's input naming one is refused
-    /// `stale_element_snapshot` (#522), even when the tree looks the same.
-    pub human_stale_snapshots: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Bumped when each viewer gesture ends (#522). A snapshot carries the
+    /// generation its request started under; an agent's input naming one from
+    /// an older generation is refused `stale_element_snapshot`.
+    pub human_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// `(caller, snapshot token) -> generation` for every snapshot this daemon
+    /// handed out. Keyed by caller: tokens are content hashes, so another
+    /// session reading the same tree must not refresh this caller's token.
+    pub snapshot_generations: Arc<Mutex<std::collections::HashMap<(String, String), u64>>>,
     /// How a reconnect brings the managed supervisor up: `(setup_sh, log,
     /// udid) -> started`. Blocking. The daemon uses
     /// [`write_and_bootstrap_runner_agent`]; tests substitute a fake so a
@@ -971,23 +975,62 @@ impl HumanGesture {
 impl Drop for HumanGesture {
     fn drop(&mut self) {
         note_human_input(&self.0);
-        // One lock at a time: other paths take owner_snapshots before
-        // element_snapshots, so never hold both here.
-        let owned: Vec<String> = recover(self.0.owner_snapshots.lock()).drain().map(|(_, id)| id).collect();
-        let served: Vec<String> = recover(self.0.element_snapshots.lock()).drain(..).map(|(id, _)| id).collect();
-        let mut stale = recover(self.0.human_stale_snapshots.lock());
-        if stale.len() > HUMAN_STALE_SNAPSHOTS_CAP { stale.clear(); }
-        stale.extend(owned.into_iter().chain(served));
+        self.0.human_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
-/// Bound on [`AppState::human_stale_snapshots`]; past it the set starts over.
-const HUMAN_STALE_SNAPSHOTS_CAP: usize = 256;
+/// Bound on [`AppState::snapshot_generations`]. When full, entries already
+/// stale go first, then everything: a dropped entry only makes its holder
+/// read again, never revives a stale one.
+const SNAPSHOT_GENERATIONS_CAP: usize = 1024;
 
-/// An agent's action names a snapshot a person's gesture made stale.
-fn names_human_stale_snapshot(state: &AppState, action: &serde_json::Value) -> bool {
-    action.get("snapshot").and_then(serde_json::Value::as_str)
-        .is_some_and(|id| recover(state.human_stale_snapshots.lock()).contains(id))
+/// Who asked and under which human generation the request STARTED, for every
+/// snapshot it hands out (set per request by [`snapshot_issue_layer`]).
+#[derive(Clone)]
+struct SnapshotIssue { caller: String, generation: u64 }
+
+tokio::task_local! {
+    static SNAPSHOT_ISSUE: SnapshotIssue;
+}
+
+/// Capture the human generation before the handler reads anything, so a tree
+/// read before a gesture can never be registered as newer than it.
+async fn snapshot_issue_layer(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let issue = SnapshotIssue {
+        caller: named_owner(request.headers()).unwrap_or_default().to_string(),
+        generation: state.human_generation.load(std::sync::atomic::Ordering::Acquire),
+    };
+    SNAPSHOT_ISSUE.scope(issue, next.run(request)).await
+}
+
+/// Record that the current request handed out `snapshot`. Outside a request
+/// scope (a spawned task) it counts as generation 0: stale after any gesture.
+fn note_issued_snapshot(state: &AppState, snapshot: &str) {
+    let issue = SNAPSHOT_ISSUE.try_with(SnapshotIssue::clone)
+        .unwrap_or(SnapshotIssue { caller: String::new(), generation: 0 });
+    let current = state.human_generation.load(std::sync::atomic::Ordering::Acquire);
+    let mut issued = recover(state.snapshot_generations.lock());
+    if issued.len() >= SNAPSHOT_GENERATIONS_CAP {
+        issued.retain(|_, generation| *generation >= current);
+        if issued.len() >= SNAPSHOT_GENERATIONS_CAP { issued.clear(); }
+    }
+    let entry = issued.entry((issue.caller, snapshot.to_string())).or_insert(issue.generation);
+    *entry = (*entry).max(issue.generation);
+}
+
+/// An agent's action names a snapshot this caller got before the latest
+/// viewer gesture (or one never handed to it since a gesture happened).
+fn names_human_stale_snapshot(state: &AppState, headers: &HeaderMap, action: &serde_json::Value) -> bool {
+    let Some(snapshot) = action.get("snapshot").and_then(serde_json::Value::as_str) else { return false };
+    let current = state.human_generation.load(std::sync::atomic::Ordering::Acquire);
+    if current == 0 { return false; }
+    let caller = named_owner(headers).unwrap_or_default().to_string();
+    recover(state.snapshot_generations.lock()).get(&(caller, snapshot.to_string()))
+        .is_none_or(|issued| *issued < current)
 }
 
 /// `human_active`, `human_active_ms_left` and `last_human_input_ms_ago` for status.
@@ -1419,6 +1462,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/pair", get(pair_page).post(pair_submit))
         .route("/schedules", get(crate::schedules::page));
     let api = api_routes()
+        .layer(axum::middleware::from_fn_with_state(state.clone(), snapshot_issue_layer))
         .layer(axum::middleware::from_fn(crate::timing::layer))
         .layer(axum::middleware::from_fn(privacy_read_body_layer));
     let base = state.base_path.clone();
@@ -8081,7 +8125,7 @@ fn remember_element_snapshot(
     snapshot: &str,
     rows: &Arc<Vec<crate::runner::ElementRow>>,
 ) {
-    recover(state.human_stale_snapshots.lock()).remove(snapshot);
+    note_issued_snapshot(state, snapshot);
     let mut cache = recover(state.element_snapshots.lock());
     if let Some(position) = cache.iter().position(|(id, _)| id == snapshot) {
         cache.remove(position);
@@ -11917,7 +11961,11 @@ fn element_not_found_response() -> Response {
 /// `ambiguous_element_label`, optionally carrying the candidates the daemon
 /// already resolved (`{"snapshot","matches":[{index,kind,rect,...}]}`) so the
 /// agent can pick one and send `element`+`snapshot` without another read.
-fn ambiguous_element_response(detail: Option<&serde_json::Value>) -> Response {
+fn ambiguous_element_response(state: &AppState, detail: Option<&serde_json::Value>) -> Response {
+    // Its `snapshot` is a reference like any read's: a later gesture makes it stale.
+    if let Some(snapshot) = detail.and_then(|detail| detail.get("snapshot")).and_then(serde_json::Value::as_str) {
+        note_issued_snapshot(state, snapshot);
+    }
     let Some(detail) = detail else {
         return element_resolution_response(
             r#"{"ok":false,"error":"ambiguous_element_label","outcome":"not_sent","retry_safe":true,"hint":"refresh /agent/elements, disambiguate by identifier/kind/state, then send element plus snapshot"}"#,
@@ -13017,7 +13065,7 @@ async fn direct_control(
         return element_not_found_response();
     }
     if outcome == RunnerControlOutcome::AmbiguousElement {
-        return ambiguous_element_response(detail.as_ref());
+        return ambiguous_element_response(&state, detail.as_ref());
     }
     if outcome == RunnerControlOutcome::InvalidElementTarget {
         return invalid_element_target_response();
@@ -15139,7 +15187,7 @@ async fn agent_actions_scoped(
             body["hint"] = serde_json::json!("A person started operating the phone through a remote viewer; the batch stopped before failed_step and sent nothing from it. Re-read the screen before continuing, and never replay steps already applied.");
             return with_retry_after(agent_actions_json(StatusCode::CONFLICT, body), wait);
         }
-        if human_fence.is_some() && matches!(step, AgentActionStep::Action { action, .. } if names_human_stale_snapshot(&state, action)) {
+        if human_fence.is_some() && matches!(step, AgentActionStep::Action { action, .. } if names_human_stale_snapshot(&state, &headers, action)) {
             return agent_actions_failure(StatusCode::CONFLICT, index, completed, applied_actions,
                 "stale_element_snapshot", "not_sent", applied_actions == 0, &step_results, None);
         }
@@ -17754,7 +17802,7 @@ async fn agent_input_inner(
     }
     // A snapshot read before a person's viewer gesture is stale (#522).
     if !is_human_viewer(named_owner(&headers)) && serde_json::from_str::<serde_json::Value>(&body)
-        .is_ok_and(|action| names_human_stale_snapshot(&state, &action)) {
+        .is_ok_and(|action| names_human_stale_snapshot(&state, &headers, &action)) {
         return stale_element_snapshot_response();
     }
     let capture_scope = ScreenReadScope::capture(&state);
@@ -18309,7 +18357,7 @@ async fn agent_input_inner(
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         ),
         RunnerControlOutcome::ElementNotFound => element_not_found_response(),
-        RunnerControlOutcome::AmbiguousElement => ambiguous_element_response(detail.as_ref()),
+        RunnerControlOutcome::AmbiguousElement => ambiguous_element_response(&state, detail.as_ref()),
         RunnerControlOutcome::InvalidElementTarget => invalid_element_target_response(),
         RunnerControlOutcome::InvalidValue(hint) => hinted_control_response(
             StatusCode::UNPROCESSABLE_ENTITY, "invalid_value", "not_sent", hint,
