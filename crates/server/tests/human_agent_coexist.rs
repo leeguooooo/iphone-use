@@ -433,3 +433,42 @@ fn a_read_in_flight_across_a_gesture_hands_out_a_stale_snapshot() {
         assert_eq!(inputs.load(Ordering::SeqCst), 0);
     });
 }
+
+/// Once a gesture has happened, every surface that hands out a snapshot still
+/// hands out one this caller can act on.
+#[test]
+fn snapshots_handed_out_after_a_gesture_stay_usable() {
+    block(async {
+        let inputs = Arc::new(AtomicUsize::new(0));
+        let mock = runner(inputs.clone());
+        let state = build_state_with_runner(mock.url());
+        let app = server::http::router(state.clone());
+        assert_eq!(send(&app, gesture("ios-remote")).await.0, StatusCode::OK);
+        end_human_window(&state);
+
+        let (_, _, elements) = send(&app, get("/agent/elements", "claude-1")).await;
+        let index = elements["elements"].as_array().unwrap().iter()
+            .position(|row| row["label"] == "OK").unwrap();
+        let tap = |snapshot: &str| post("/agent/input", "claude-1",
+            serde_json::json!({"type":"tap","element":index,"snapshot":snapshot}));
+
+        // An observed single action.
+        let (code, _, observed) = send(&app, post("/agent/input?return=delta", "claude-1",
+            serde_json::json!({"type":"tap","label":"OK"}))).await;
+        assert_eq!(code, StatusCode::OK, "{observed}");
+        let snapshot = observed["snapshot"].as_str().expect("observed input carries a snapshot").to_string();
+        let (code, _, body) = send(&app, tap(&snapshot)).await;
+        assert_eq!(code, StatusCode::OK, "observed input: {body}");
+
+        // An observed batch.
+        let (code, _, batch) = send(&app, post("/agent/actions", "claude-1",
+            serde_json::json!({"steps":[{"kind":"action","action":{"type":"tap","label":"OK"}}],"observe":true}))).await;
+        assert_eq!(code, StatusCode::OK, "{batch}");
+        let snapshot = batch["snapshot"].as_str().expect("observed batch carries a snapshot").to_string();
+        let (code, _, body) = send(&app, tap(&snapshot)).await;
+        assert_eq!(code, StatusCode::OK, "observed batch: {body}");
+        let (code, _, body) = send(&app, post("/agent/actions", "claude-1",
+            serde_json::json!({"steps":[{"kind":"action","action":{"type":"tap","element":index,"snapshot":snapshot}}]}))).await;
+        assert_eq!(code, StatusCode::OK, "batch step: {body}");
+    });
+}
