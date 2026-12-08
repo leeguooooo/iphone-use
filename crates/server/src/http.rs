@@ -11517,6 +11517,27 @@ fn input_target_refusal(error: &anyhow::Error) -> Option<RunnerControlOutcome> {
     }
 }
 
+/// A dispatch that failed before anything able to change the screen went out
+/// is `NotSent`, not `Failed` (#519). `mark` is the client's
+/// [`last_post`](crate::runner::RunnerClient::last_post) taken just before
+/// the action: every request that can touch the phone moves it (it is set
+/// before the request is sent), so an unchanged mark proves only session
+/// setup, settings and reads ran — the cold-runner failures seen right after a
+/// released phone is brought back (a slow `POST /session`, a
+/// `GET /window/size` that errors). Anything else is left as it was.
+fn failed_before_any_post(
+    outcome: RunnerControlOutcome,
+    w: &crate::runner::RunnerClient,
+    mark: Option<std::time::Instant>,
+) -> RunnerControlOutcome {
+    if outcome == RunnerControlOutcome::Failed && w.last_post() == mark {
+        tracing::warn!("runner control failed before anything was dispatched: reporting not_sent");
+        RunnerControlOutcome::NotSent
+    } else {
+        outcome
+    }
+}
+
 fn runner_failure_outcome(
     w: &mut crate::runner::RunnerClient,
     actionable: &std::sync::atomic::AtomicBool,
@@ -12743,7 +12764,8 @@ async fn direct_control(
         } else {
             None
         };
-        *recover(dispatch_marker.lock()) = Some(client.last_post());
+        let action_mark = client.last_post();
+        *recover(dispatch_marker.lock()) = Some(action_mark);
         let dispatch_allowed = || capture_scope.current(&state) && tokio::time::Instant::now() < deadline;
         let outcome = scoped_runner_action(&state, &capture_scope, deadline, runner_control_with_client(
             &mut client,
@@ -12753,6 +12775,7 @@ async fn direct_control(
             false,
             Some(&dispatch_allowed),
         )).await;
+        let outcome = failed_before_any_post(outcome, &client, action_mark);
         if outcome == RunnerControlOutcome::Applied {
             state.touch_activity();
             if is_lock_shortcut(&value) {
@@ -15020,6 +15043,7 @@ async fn agent_actions_scoped(
                                 })
                             };
                         }
+                        let action_mark = w.last_post();
                         let outcome = direct_agent_action(
                             &mut w,
                             &state.runner_actionable,
@@ -15030,6 +15054,7 @@ async fn agent_actions_scoped(
                             capture_scope.text_scope(named_owner(&headers)).as_ref(),
                         )
                         .await;
+                        let outcome = failed_before_any_post(outcome, &w, action_mark);
                         if outcome == RunnerControlOutcome::NotSent && !capture_scope.current(&state)
                         {
                             return if w.last_post() != post_mark {
@@ -17845,6 +17870,7 @@ async fn agent_input_inner(
                     })
                 };
             }
+            let action_mark = client.last_post();
             let outcome = direct_agent_action(
                 &mut client,
                 &state.runner_actionable,
@@ -17855,6 +17881,7 @@ async fn agent_input_inner(
                 capture_scope.text_scope(named_owner(&headers)).as_ref(),
             )
             .await;
+            let outcome = failed_before_any_post(outcome, &client, action_mark);
             if outcome == RunnerControlOutcome::NotSent && !capture_scope.current(&state) {
                 return if client.last_post() != post_mark {
                     RunnerControlOutcome::ScopeInterrupted
@@ -29974,6 +30001,112 @@ mod tests {
                 assert_eq!(body["outcome"], "not_sent");
                 assert!(state.runner_actionable.load(std::sync::atomic::Ordering::Acquire));
             }
+        });
+    }
+
+    /// #519: right after a released phone is brought back, the runner can
+    /// fail session setup or the window-size read. Nothing that touches the
+    /// phone went out, so every route says `not_sent` and `retry_safe`
+    /// instead of `outcome_unknown`.
+    #[test]
+    fn a_failure_before_any_dispatch_is_not_sent_on_all_control_routes() {
+        block(async {
+            use tower::ServiceExt;
+            for (path, failing) in ["/control", "/agent/input", "/agent/actions"].into_iter()
+                .flat_map(|path| ["POST /session ", "/window/size"].into_iter().map(move |failing| (path, failing))) {
+                let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let seen = posts.clone();
+                let runner = MockRunner::start(move |request| {
+                    if request.contains(failing) {
+                        let body = r#"{"value":{"error":"unknown error","message":"runner still starting"}}"#;
+                        return format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    }
+                    if request.contains("/actions ") {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if request.contains("/window/size") {
+                        return r#"{"value":{"width":393,"height":852}}"#.into();
+                    }
+                    healthy_runner_responder(request)
+                });
+                let mut state = readiness_state_with_runner(runner.base());
+                Arc::get_mut(&mut state).unwrap().managed_runner = false;
+                state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
+                let action = serde_json::json!({"type":"tap","x":0.5,"y":0.5,"ttl_ms":2500});
+                let body = if path == "/agent/actions" {
+                    serde_json::json!({"steps":[{"kind":"action","action":action}]})
+                } else { action };
+                let response = router(state.clone()).oneshot(axum::http::Request::builder()
+                    .method("POST").uri(path).header("x-phone-control", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                assert_eq!(posts.load(std::sync::atomic::Ordering::Relaxed), 0, "{path} {failing}");
+                let (_, body) = read_json_response(response).await;
+                let body = body.unwrap();
+                assert_eq!(body["outcome"], "not_sent", "{path} {failing}: {body}");
+                assert_eq!(body["retry_safe"], true, "{path} {failing}: {body}");
+                if path == "/agent/actions" {
+                    assert_eq!(body["batch_outcome"], "nothing_applied", "{body}");
+                }
+            }
+        });
+    }
+
+    /// #519, decided on purpose: the mark is taken after the passcode-free
+    /// auto-unlock. An unlock that went out before the action failed in its
+    /// own setup does not make the action itself uncertain; replaying it on
+    /// the unlocked phone is what the caller asked for.
+    #[test]
+    fn an_auto_unlock_before_a_pre_dispatch_failure_still_reports_not_sent() {
+        block(async {
+            use tower::ServiceExt;
+            let unlocks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = unlocks.clone();
+            let runner = MockRunner::start(move |request| {
+                if request.contains("/wda/keepawake") {
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":false}}"#.into();
+                }
+                if request.contains("/wda/unlock") {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if request.contains("/window/size") {
+                    let body = r#"{"value":{"error":"unknown error","message":"runner still starting"}}"#;
+                    return format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+                healthy_runner_responder(request)
+            });
+            let mut state = readiness_state_with_runner(runner.base());
+            Arc::get_mut(&mut state).unwrap().managed_runner = false;
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {up:true,actionable:true,locked:Some(true)};
+            state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
+            let response = router(state.clone()).oneshot(axum::http::Request::builder()
+                .method("POST").uri("/agent/input").header("x-phone-control", "1")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"type":"tap","x":0.5,"y":0.5}"#)).unwrap()).await.unwrap();
+            assert_eq!(unlocks.load(std::sync::atomic::Ordering::Relaxed), 1, "the phone was unlocked first");
+            let (_, body) = read_json_response(response).await;
+            let body = body.unwrap();
+            assert_eq!(body["outcome"], "not_sent", "{body}");
+            assert_eq!(body["retry_safe"], true, "{body}");
+        });
+    }
+
+    /// The other side of #519: once the gesture itself was posted, a failure
+    /// stays `outcome_unknown` and must not be replayed.
+    #[test]
+    fn a_failure_after_the_gesture_was_posted_stays_unknown() {
+        block(async {
+            let (mut runner, posts) =
+                refusing_actions_runner("500 Internal Server Error", "unknown error", "synthesis failed");
+            let mut client = crate::runner::RunnerClient::new(runner.base()).unwrap();
+            let actionable = std::sync::atomic::AtomicBool::new(true);
+            let mut detail = None;
+            let mark = client.last_post();
+            let outcome = direct_agent_action(&mut client, &actionable,
+                &serde_json::json!({"type":"tap","x":0.5,"y":0.5}), &mut detail, far_deadline(), None, None).await;
+            assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(failed_before_any_post(outcome, &client, mark), RunnerControlOutcome::Failed);
+            runner.shutdown();
         });
     }
 
