@@ -4110,6 +4110,10 @@ fn legacy_ios_value(managed: bool, state_dir: &std::path::Path) -> serde_json::V
             // Off the cable only the plain LAN relay reaches an iOS 15/16
             // runner (no CoreDevice tunnel), so both are needed.
             "unplug_ok": record.launch_transport == "wifi" && record.lan_relay,
+            // Started over USB, it keeps running with Wi-Fi off. Losing the
+            // path it was started over ends it; the supervisor then restarts
+            // it over the other path (about 15 s) instead of parking.
+            "wifi_off_ok": record.launch_transport == "usb",
         }),
         None => serde_json::Value::Null,
     }
@@ -28777,6 +28781,7 @@ mod tests {
         assert_eq!(json["ios"], "16.5");
         assert_eq!(json["wifi_ready"], true);
         assert_eq!(json["unplug_ok"], true);
+        assert_eq!(json["wifi_off_ok"], false);
         assert_eq!(json["launch_transport"], "wifi");
         assert_eq!(legacy_ios_json(false, dir.path()), "null");
         for blocker in ["ddi_needs_reboot", "phone_storage_full", "legacy_needs_usb"] {

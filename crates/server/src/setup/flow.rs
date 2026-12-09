@@ -3354,19 +3354,41 @@ impl Setup {
         {
             return self.locked_retry();
         }
+        // An iOS 15/16 runner ends with the connection that launched it, so
+        // turning Wi-Fi off (or pulling the cable) ends it while the phone
+        // stays here over the other path. That is a network change, not the
+        // person ending the session: start again over the path that is up.
+        let path_switch = if cause == "runner" {
+            self.legacy_ios.as_ref().and_then(|legacy| {
+                legacy_path_switch(
+                    legacy.host.is_some(),
+                    legacy_reachable_over_wifi(&self.ctx),
+                    self.legacy_on_usb(),
+                )
+            })
+        } else {
+            None
+        };
         // The person held both volume keys: iOS revoked UI automation (the
         // runner lives on, refused), or the runner process ended with the
         // phone here and unlocked. Leave the phone to them; the next request
         // brings the runner back.
-        if let Some(reason) = runner_end_reason(
-            cause,
-            runner::log_shows_automation_revoked(&self.ctx.run_log, log_mark),
-            runner::log_shows_connection_invalidated(&self.ctx.run_log, log_mark),
-            runner::log_shows_runner_crash(&self.ctx.run_log, log_mark),
-        ) {
-            return self.park_on_phone(reason);
+        if path_switch.is_none() {
+            if let Some(reason) = runner_end_reason(
+                cause,
+                runner::log_shows_automation_revoked(&self.ctx.run_log, log_mark),
+                runner::log_shows_connection_invalidated(&self.ctx.run_log, log_mark),
+                runner::log_shows_runner_crash(&self.ctx.run_log, log_mark),
+            ) {
+                return self.park_on_phone(reason);
+            }
         }
         match cause {
+            _ if path_switch.is_some() => {
+                let message = path_switch.unwrap_or_default();
+                warn(message);
+                self.phase("building", "", message);
+            }
             "unreachable" => {
                 warn(&format!(
                     "the device runner missed /status {failures} of the last {} probes while the runner and both relays stayed alive — rebuilding",
@@ -3427,6 +3449,22 @@ impl Setup {
             Role::Runner,
         );
         Err(Exit(1))
+    }
+}
+
+/// An iOS 15/16 runner lives exactly as long as the connection that launched
+/// it. When that path is gone and the other one is up, the runner ended
+/// because the network changed: say which way it restarts. `None` leaves the
+/// end to [`runner_end_reason`] (both paths up: something else ended it).
+fn legacy_path_switch(launched_over_wifi: bool, wifi_up: bool, on_usb: bool) -> Option<&'static str> {
+    match (launched_over_wifi, wifi_up, on_usb) {
+        (true, false, true) => Some(
+            "the Wi-Fi the device runner was started over went away (Wi-Fi off or another network) and the runner ended with it; restarting it over USB",
+        ),
+        (false, true, false) => Some(
+            "the cable the device runner was started over was pulled and the runner ended with it; restarting it over Wi-Fi",
+        ),
+        _ => None,
     }
 }
 
@@ -3984,6 +4022,12 @@ mod tests {
     fn session_end_evidence_never_enables_automatic_rebuild() {
         use crate::phone_exit::Reason;
         assert_eq!(runner_end_reason("revoked", false, true, false), Some(Reason::Exited));
+        // a lost launch path restarts over the other one instead of parking
+        assert!(legacy_path_switch(true, false, true).unwrap().contains("over USB"));
+        assert!(legacy_path_switch(false, true, false).unwrap().contains("over Wi-Fi"));
+        assert_eq!(legacy_path_switch(true, true, true), None, "Wi-Fi still up: not a network change");
+        assert_eq!(legacy_path_switch(false, true, true), None, "cable still in: not a network change");
+        assert_eq!(legacy_path_switch(true, false, false), None, "both gone: absent, handled before");
         assert_eq!(runner_end_reason("runner", true, true, false), Some(Reason::Exited));
         assert_eq!(runner_end_reason("runner", false, false, false), Some(Reason::Exited));
         assert_eq!(runner_end_reason("runner", false, true, false), Some(Reason::SessionInvalidated));
@@ -5396,7 +5440,7 @@ impl Setup {
                 legacy.ios
             ),
             Some(legacy) => format!(
-                "device runner ready (iOS {}, started over USB): keep the cable in — the runner stops when it is pulled",
+                "device runner ready (iOS {}, started over USB): Wi-Fi can go off; pulling the cable ends this runner and it restarts over Wi-Fi on its own while the iPhone stays on this network",
                 legacy.ios
             ),
             None => "device runner and launchd supervisor verified".to_string(),

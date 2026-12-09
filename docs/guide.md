@@ -976,7 +976,10 @@ turns that LAN relay on by default once the runner proves it refuses unsigned re
 a runner older than request signing still needs `IPU_RUNNER_ALLOW_LAN=1`. The LAN path is
 signed, not encrypted: someone watching the Wi-Fi can see the screen, but cannot drive
 the phone. `legacy_ios.unplug_ok` in `/agent/status` says whether the cable can be
-pulled.
+pulled and `legacy_ios.wifi_off_ok` whether Wi-Fi can go off without a restart. When the
+path the runner was started over goes away (Wi-Fi off, or the cable pulled) and the other
+one is up, the runner ends with it and the supervisor starts it again over the other path
+in about 15 s.
 On an iPhone X (iOS 16.5) a setup that rebuilt the runner took 141 s (80 s of it the
 build; DDI check 3.7 s, install 12.9 s and launch 7.5 s, all over Wi-Fi); a warm restart
 of an iPhone 12 mini (iOS 15.4.1) takes about 12 s.
