@@ -472,3 +472,29 @@ fn snapshots_handed_out_after_a_gesture_stay_usable() {
         assert_eq!(code, StatusCode::OK, "batch step: {body}");
     });
 }
+
+#[test]
+fn a_refused_viewer_request_does_not_pause_agents() {
+    block(async {
+        let inputs = Arc::new(AtomicUsize::new(0));
+        let mock = runner(inputs.clone());
+        let state = build_state_with_runner(mock.url());
+        let app = server::http::router(state.clone());
+
+        assert_eq!(send(&app, agent_tap("claude-1")).await.0, StatusCode::OK);
+        let sent = inputs.load(Ordering::SeqCst);
+        // Seen on a real phone: a gesture refused before dispatch (here a
+        // deadline the daemon will not accept) still paused the agent.
+        for body in [serde_json::json!({"type":"tap","x":0.5,"y":0.5,"ttl_ms":600000}),
+            serde_json::json!({"type":"tap","x":0.5,"y":0.5})] {
+            let (code, _, refused) = send(&app, post("/control", "web-0123456789ab", body)).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{refused}");
+        }
+        assert_eq!(inputs.load(Ordering::SeqCst), sent, "the refused gestures sent nothing");
+        let now = status(&app).await;
+        assert_eq!(now["human_active"], false, "{now}");
+        assert_eq!(now["last_human_input_ms_ago"], serde_json::Value::Null, "{now}");
+        let (code, _, body) = send(&app, agent_tap("claude-1")).await;
+        assert_eq!(code, StatusCode::OK, "the agent is not paused: {body}");
+    });
+}

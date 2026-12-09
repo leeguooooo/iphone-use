@@ -12868,14 +12868,11 @@ async fn direct_control(
     // opens the human-active window agents wait out instead. A private hold
     // keeps the old rule: only its holder drives.
     let human = is_human_viewer(named_owner(&headers)) && !screen_private_now(&state.private_until);
-    let _human_gesture = if human {
-        Some(HumanGesture::begin(&state))
-    } else {
+    if !human {
         if let Err(refused) = claim_phone_owner(&state, &headers) {
             return refused;
         }
-        None
-    };
+    }
     let mut capture_scope = ScreenReadScope::capture(&state);
     // An agent's lease starting or ending mid-gesture does not revoke it.
     capture_scope.any_owner = human;
@@ -12954,6 +12951,10 @@ async fn direct_control(
     if tokio::time::Instant::now() >= deadline {
         return runner_deadline_response(false);
     }
+    // Only a gesture that passed every check above counts as the person
+    // operating: a malformed, expired or refused request sent nothing, so it
+    // must not pause agents or drop their snapshots.
+    let _human_gesture = human.then(|| HumanGesture::begin(&state));
     let _priority = state.begin_runner_control();
     let dispatched = Arc::new(std::sync::Mutex::new(None::<Option<std::time::Instant>>));
     let dispatch_marker = dispatched.clone();
