@@ -46,7 +46,8 @@ final class ToastPlacementUITests: XCTestCase {
         let screen = app.otherElements["remote-screen"]
         XCTAssertTrue(screen.waitForExistence(timeout: 15), "the remote screen did not appear")
         try await Task.sleep(nanoseconds: UInt64(2) * 1_000_000_000)
-        _ = try await request("mock/scenario", method: "POST", body: #"{"name":"owned"}"#)
+        // A private hold is what still refuses a viewer gesture (#522).
+        _ = try await request("mock/scenario", method: "POST", body: #"{"name":"private"}"#)
 
         let toast = app.descendants(matching: .any)["toast"].firstMatch
         let deadline = Date().addingTimeInterval(20)

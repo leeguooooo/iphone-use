@@ -575,6 +575,21 @@ pub struct AppState {
     pub owner_lease_secs: u64,
     /// Ownership incarnation, including release and same-name reacquisition.
     pub owner_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// When a person last gestured through a remote viewer (#522). Viewer
+    /// gestures never take the owner lease; for [`AppState::human_active_window`]
+    /// after one, agent control answers `409 human_active` instead.
+    pub last_human_input: Arc<Mutex<Option<Instant>>>,
+    /// How long agent control waits out a person's last gesture
+    /// (`IPHONE_USE_HUMAN_ACTIVE_MS`, default 3 s).
+    pub human_active_window: std::time::Duration,
+    /// Bumped when each viewer gesture ends (#522). A snapshot carries the
+    /// generation its request started under; an agent's input naming one from
+    /// an older generation is refused `stale_element_snapshot`.
+    pub human_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// `(caller, snapshot token) -> generation` for every snapshot this daemon
+    /// handed out. Keyed by caller: tokens are content hashes, so another
+    /// session reading the same tree must not refresh this caller's token.
+    pub snapshot_generations: Arc<Mutex<std::collections::HashMap<(String, String), u64>>>,
     /// How a reconnect brings the managed supervisor up: `(setup_sh, log,
     /// udid) -> started`. Blocking. The daemon uses
     /// [`write_and_bootstrap_runner_agent`]; tests substitute a fake so a
@@ -791,14 +806,31 @@ fn claim_phone_owner(state: &AppState, headers: &HeaderMap) -> Result<bool, Resp
     let incoming = registered_owner_process(headers)?;
     let lease = std::time::Duration::from_secs(state.owner_lease_secs);
     let now = Instant::now();
+    // A person gestured a moment ago (#522): agent control waits. Viewers
+    // themselves (a web flow replay, say) are that person and never wait.
+    let human_wait = Some(human_active_left(state))
+        .filter(|left| !left.is_zero() && !is_human_viewer(named_owner(headers)));
     let mut traces = recover(state.action_traces.lock());
     let mut slot = recover(state.owner.lock());
     let previous = slot.clone();
-    let reaped = !screen_private_now(&state.private_until) && slot.as_ref().is_some_and(owner_process_stale);
-    if reaped { *slot = None; }
-    let identity_collision = slot.as_ref().is_some_and(|owner|
+    let stale_reapable = |slot: &Option<PhoneOwner>|
+        !screen_private_now(&state.private_until) && slot.as_ref().is_some_and(owner_process_stale);
+    let collides = |slot: &Option<PhoneOwner>| slot.as_ref().is_some_and(|owner|
         now.saturating_duration_since(owner.last_seen) < lease && matches!(claim, OwnerClaim::Named(name) if name == owner.name)
             && owner.process.is_some() && incoming.is_some() && owner.process != incoming);
+    if let Some(wait) = human_wait {
+        // Decide on a copy, so the refusal changes nothing: no lease taken or
+        // renewed, no epoch bump. A session the lease refuses anyway still
+        // hears phone_owned (agent vs agent is unchanged).
+        let mut probe = previous.clone();
+        if stale_reapable(&probe) { probe = None; }
+        if !collides(&probe) && arbitrate_owner(&mut probe, claim, now, lease).is_ok() {
+            return Err(human_active_response(wait));
+        }
+    }
+    let reaped = stale_reapable(&slot);
+    if reaped { *slot = None; }
+    let identity_collision = collides(&slot);
     let identity_takeover = matches!(claim, OwnerClaim::Takeover(_))
         && previous.as_ref().is_some_and(|owner| owner.process != incoming);
     let outcome = if identity_collision {
@@ -865,6 +897,148 @@ fn claim_phone_owner(state: &AppState, headers: &HeaderMap) -> Result<bool, Resp
 
 /// The owner name the iOS app's remote viewer sends (`DaemonClient.ownerName`).
 const HUMAN_VIEWER_OWNER: &str = "ios-remote";
+
+/// Default for [`AppState::human_active_window`].
+pub const DEFAULT_HUMAN_ACTIVE_MS: u64 = 3_000;
+
+/// `IPHONE_USE_HUMAN_ACTIVE_MS` (0..=60000), else [`DEFAULT_HUMAN_ACTIVE_MS`].
+pub fn human_active_window_from_env() -> std::time::Duration {
+    let ms = std::env::var("IPHONE_USE_HUMAN_ACTIVE_MS").ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|ms| *ms <= 60_000)
+        .unwrap_or(DEFAULT_HUMAN_ACTIVE_MS);
+    std::time::Duration::from_millis(ms)
+}
+
+/// A person's remote viewer (#522): the iOS app (`ios-remote`) or a browser
+/// on `/phone` (`web-` + 12 hex, `WEB_OWNER` in web/index.html). Names are
+/// self-declared like every owner name; this grants no authority the
+/// takeover header does not already give.
+fn is_human_viewer(owner: Option<&str>) -> bool {
+    match owner {
+        Some(HUMAN_VIEWER_OWNER) => true,
+        Some(name) => name.strip_prefix("web-").is_some_and(|id|
+            id.len() == 12 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+        None => false,
+    }
+}
+
+/// Time left in the human-active window (zero when no person is driving).
+fn human_active_left(state: &AppState) -> std::time::Duration {
+    recover(state.last_human_input.lock())
+        .map(|at| state.human_active_window.saturating_sub(at.elapsed()))
+        .unwrap_or_default()
+}
+
+/// A person gestured at or after `since`: the window left (at least 1 ms).
+fn human_input_since(state: &AppState, since: Instant) -> Option<std::time::Duration> {
+    recover(state.last_human_input.lock()).filter(|at| *at >= since).map(|at|
+        state.human_active_window.saturating_sub(at.elapsed()).max(std::time::Duration::from_millis(1)))
+}
+
+fn note_human_input(state: &AppState) {
+    *recover(state.last_human_input.lock()) = Some(Instant::now());
+}
+
+/// The `human_active` refusal: nothing was sent; retry after the window.
+fn human_active_body(wait: std::time::Duration) -> serde_json::Value {
+    serde_json::json!({"ok":false,"error":"human_active","outcome":"not_sent","retry_safe":true,
+        "retry_after_ms":wait.as_millis().max(1) as u64,
+        "hint":"A person is operating the phone through a remote viewer. Nothing was sent; wait retry_after_ms and try again, then re-read the screen (element snapshots taken before the person's gesture are stale)."})
+}
+
+fn with_retry_after(mut response: Response, wait: std::time::Duration) -> Response {
+    let secs = wait.as_millis().div_ceil(1000).max(1);
+    if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+fn human_active_response(wait: std::time::Duration) -> Response {
+    with_retry_after(json_response(StatusCode::CONFLICT, human_active_body(wait)), wait)
+}
+
+/// One person's gesture in flight. Ending it (on every return path) restarts
+/// the human-active window and drops agents' element snapshots: the screen
+/// moved under them, so a snapshot-bound tap must be refused as stale. Done at
+/// the end, not the start, so the gesture's own `{element, snapshot}` tap
+/// still resolves.
+struct HumanGesture(Arc<AppState>);
+impl HumanGesture {
+    fn begin(state: &Arc<AppState>) -> Self {
+        note_human_input(state);
+        crate::prewarm::note_driven();
+        Self(state.clone())
+    }
+}
+impl Drop for HumanGesture {
+    fn drop(&mut self) {
+        note_human_input(&self.0);
+        self.0.human_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Bound on [`AppState::snapshot_generations`]. When full, entries already
+/// stale go first, then everything: a dropped entry only makes its holder
+/// read again, never revives a stale one.
+const SNAPSHOT_GENERATIONS_CAP: usize = 1024;
+
+/// Who asked and under which human generation the request STARTED, for every
+/// snapshot it hands out (set per request by [`snapshot_issue_layer`]).
+#[derive(Clone)]
+struct SnapshotIssue { caller: String, generation: u64 }
+
+tokio::task_local! {
+    static SNAPSHOT_ISSUE: SnapshotIssue;
+}
+
+/// Capture the human generation before the handler reads anything, so a tree
+/// read before a gesture can never be registered as newer than it.
+async fn snapshot_issue_layer(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let issue = SnapshotIssue {
+        caller: named_owner(request.headers()).unwrap_or_default().to_string(),
+        generation: state.human_generation.load(std::sync::atomic::Ordering::Acquire),
+    };
+    SNAPSHOT_ISSUE.scope(issue, next.run(request)).await
+}
+
+/// Record that the current request handed out `snapshot`. Outside a request
+/// scope (a spawned task) it counts as generation 0: stale after any gesture.
+fn note_issued_snapshot(state: &AppState, snapshot: &str) {
+    let issue = SNAPSHOT_ISSUE.try_with(SnapshotIssue::clone)
+        .unwrap_or(SnapshotIssue { caller: String::new(), generation: 0 });
+    let current = state.human_generation.load(std::sync::atomic::Ordering::Acquire);
+    let mut issued = recover(state.snapshot_generations.lock());
+    if issued.len() >= SNAPSHOT_GENERATIONS_CAP {
+        issued.retain(|_, generation| *generation >= current);
+        if issued.len() >= SNAPSHOT_GENERATIONS_CAP { issued.clear(); }
+    }
+    let entry = issued.entry((issue.caller, snapshot.to_string())).or_insert(issue.generation);
+    *entry = (*entry).max(issue.generation);
+}
+
+/// An agent's action names a snapshot this caller got before the latest
+/// viewer gesture (or one never handed to it since a gesture happened).
+fn names_human_stale_snapshot(state: &AppState, headers: &HeaderMap, action: &serde_json::Value) -> bool {
+    let Some(snapshot) = action.get("snapshot").and_then(serde_json::Value::as_str) else { return false };
+    let current = state.human_generation.load(std::sync::atomic::Ordering::Acquire);
+    if current == 0 { return false; }
+    let caller = named_owner(headers).unwrap_or_default().to_string();
+    recover(state.snapshot_generations.lock()).get(&(caller, snapshot.to_string()))
+        .is_none_or(|issued| *issued < current)
+}
+
+/// `human_active`, `human_active_ms_left` and `last_human_input_ms_ago` for status.
+fn human_activity_status(state: &AppState) -> (bool, u64, Option<u64>) {
+    let last = *recover(state.last_human_input.lock());
+    let left = last.map(|at| state.human_active_window.saturating_sub(at.elapsed())).unwrap_or_default();
+    (!left.is_zero(), left.as_millis() as u64, last.map(|at| at.elapsed().as_millis() as u64))
+}
 
 /// Give up a lease held by the app's remote viewer or its startup launch, and
 /// only those: another agent's lease still wins.
@@ -1288,6 +1462,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/pair", get(pair_page).post(pair_submit))
         .route("/schedules", get(crate::schedules::page));
     let api = api_routes()
+        .layer(axum::middleware::from_fn_with_state(state.clone(), snapshot_issue_layer))
         .layer(axum::middleware::from_fn(crate::timing::layer))
         .layer(axum::middleware::from_fn(privacy_read_body_layer));
     let base = state.base_path.clone();
@@ -3685,6 +3860,7 @@ async fn agent_status(
     let remote = files.remote.clone();
     let (status_owner, status_owner_remaining, status_owner_epoch) = owner_status_versioned(&state);
     let control_lease = control_lease_status(&state, status_owner.as_deref(), status_owner_epoch);
+    let (human_active, human_active_ms_left, last_human_input_ms_ago) = human_activity_status(&state);
     // One field per row: `serde_json::json!` with this many keys hits the
     // macro recursion limit, and a map keeps the key order sorted anyway.
     let mut fields = serde_json::Map::new();
@@ -3696,6 +3872,9 @@ async fn agent_status(
         ("owner", serde_json::json!(status_owner)),
         ("owner_lease_remaining_secs", serde_json::json!(status_owner_remaining)),
         ("control_lease", serde_json::json!(control_lease)),
+        ("human_active", serde_json::json!(human_active)),
+        ("human_active_ms_left", serde_json::json!(human_active_ms_left)),
+        ("last_human_input_ms_ago", serde_json::json!(last_human_input_ms_ago)),
         ("target_configured", serde_json::json!(status_udid.is_some())),
         ("managed_runner", serde_json::json!(state.managed_runner)),
         ("managed_runner_pending", serde_json::json!(state.managed_runner_pending)),
@@ -6805,7 +6984,7 @@ fn record_action_trace(
         .map(|lease| lease.name.as_str());
     // Install/uninstall ACKs may have no runner delivery receipt. Unless a
     // refusal proves otherwise, unknown delivery still needs the current owner.
-    let dispatched = result["error"] != "phone_owned"
+    let dispatched = !matches!(result["error"].as_str(), Some("phone_owned" | "human_active"))
         && result.pointer("/action_evidence/delivery/status").and_then(serde_json::Value::as_str) != Some("not_sent");
     let private = (dispatched && current_owner != Some(owner.as_str()))
         || private_until.is_some_and(|until| until > now)
@@ -7188,14 +7367,21 @@ async fn agent_mode_inner(
     if !has_phone_control_header(&headers) {
         return missing_phone_control_header_response();
     }
-    if let Err(refused) = claim_phone_owner(&state, &headers) {
-        return refused;
-    }
     let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
     let mode = parsed
         .as_ref()
         .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(String::from))
         .unwrap_or_default();
+    // A person's viewer bringing the phone up (#522) takes no lease, or the
+    // app connecting would lock agents out for the whole lease. Handing the
+    // phone to a person still answers to an agent's live lease.
+    let viewer = is_human_viewer(named_owner(&headers)) && !screen_private_now(&state.private_until);
+    let agent_holds = || owner_status(&state).0.is_some_and(|owner| !is_human_viewer(Some(&owner)));
+    if !viewer || (mode == "human" && agent_holds()) {
+        if let Err(refused) = claim_phone_owner(&state, &headers) {
+            return refused;
+        }
+    }
     if mode == "mirror" {
         return with_security_headers(
             Response::builder()
@@ -7939,6 +8125,7 @@ fn remember_element_snapshot(
     snapshot: &str,
     rows: &Arc<Vec<crate::runner::ElementRow>>,
 ) {
+    note_issued_snapshot(state, snapshot);
     let mut cache = recover(state.element_snapshots.lock());
     if let Some(position) = cache.iter().position(|(id, _)| id == snapshot) {
         cache.remove(position);
@@ -11774,7 +11961,11 @@ fn element_not_found_response() -> Response {
 /// `ambiguous_element_label`, optionally carrying the candidates the daemon
 /// already resolved (`{"snapshot","matches":[{index,kind,rect,...}]}`) so the
 /// agent can pick one and send `element`+`snapshot` without another read.
-fn ambiguous_element_response(detail: Option<&serde_json::Value>) -> Response {
+fn ambiguous_element_response(state: &AppState, detail: Option<&serde_json::Value>) -> Response {
+    // Its `snapshot` is a reference like any read's: a later gesture makes it stale.
+    if let Some(snapshot) = detail.and_then(|detail| detail.get("snapshot")).and_then(serde_json::Value::as_str) {
+        note_issued_snapshot(state, snapshot);
+    }
     let Some(detail) = detail else {
         return element_resolution_response(
             r#"{"ok":false,"error":"ambiguous_element_label","outcome":"not_sent","retry_safe":true,"hint":"refresh /agent/elements, disambiguate by identifier/kind/state, then send element plus snapshot"}"#,
@@ -12672,10 +12863,19 @@ async fn direct_control(
     if !has_phone_control_header(&headers) {
         return missing_phone_control_header_response();
     }
-    if let Err(refused) = claim_phone_owner(&state, &headers) {
-        return refused;
+    // A person's viewer gesture (#522) always goes through: it neither takes
+    // nor renews the owner lease and an agent's lease never refuses it. It
+    // opens the human-active window agents wait out instead. A private hold
+    // keeps the old rule: only its holder drives.
+    let human = is_human_viewer(named_owner(&headers)) && !screen_private_now(&state.private_until);
+    if !human {
+        if let Err(refused) = claim_phone_owner(&state, &headers) {
+            return refused;
+        }
     }
-    let capture_scope = ScreenReadScope::capture(&state);
+    let mut capture_scope = ScreenReadScope::capture(&state);
+    // An agent's lease starting or ending mid-gesture does not revoke it.
+    capture_scope.any_owner = human;
     if state.managed_runner_pending {
         return target_not_configured_response();
     }
@@ -12751,6 +12951,10 @@ async fn direct_control(
     if tokio::time::Instant::now() >= deadline {
         return runner_deadline_response(false);
     }
+    // Only a gesture that passed every check above counts as the person
+    // operating: a malformed, expired or refused request sent nothing, so it
+    // must not pause agents or drop their snapshots.
+    let _human_gesture = human.then(|| HumanGesture::begin(&state));
     let _priority = state.begin_runner_control();
     let dispatched = Arc::new(std::sync::Mutex::new(None::<Option<std::time::Instant>>));
     let dispatch_marker = dispatched.clone();
@@ -12862,7 +13066,7 @@ async fn direct_control(
         return element_not_found_response();
     }
     if outcome == RunnerControlOutcome::AmbiguousElement {
-        return ambiguous_element_response(detail.as_ref());
+        return ambiguous_element_response(&state, detail.as_ref());
     }
     if outcome == RunnerControlOutcome::InvalidElementTarget {
         return invalid_element_target_response();
@@ -14788,6 +14992,8 @@ async fn agent_actions_generation(
         [AgentActionStep::WaitFor { timeout_ms: 0, .. } | AgentActionStep::AssertImage { .. }]
     );
     let observes_screen = batch_needs_private_scope(&request);
+    // A person's gesture from here on stops the batch before its next step.
+    let human_fence = (!is_human_viewer(named_owner(&headers))).then(Instant::now);
     match claim_phone_owner(&state, &headers) {
         Err(refused) => return refused,
         Ok(true) if !single_read_only && !request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if is_input_continuation(action))) => prewarm_on_new_lease(&state, &headers),
@@ -14815,6 +15021,7 @@ async fn agent_actions_generation(
         request,
         privacy_generation,
         capture_scope.clone(),
+        human_fence,
     )
     .await;
     response.extensions_mut().insert(ActionRequestScope(capture_scope.clone()));
@@ -14829,7 +15036,7 @@ async fn agent_actions_generation(
 
 async fn agent_actions_scoped(
     state: Arc<AppState>, headers: HeaderMap, body: String, mut request: AgentActionsRequest,
-    privacy_generation: u64, capture_scope: ScreenReadScope,
+    privacy_generation: u64, capture_scope: ScreenReadScope, human_fence: Option<Instant>,
 ) -> Response {
     let observes_screen = batch_needs_private_scope(&request);
     if batch_privacy_revoked(&state, observes_screen, privacy_generation, &capture_scope) {
@@ -14972,6 +15179,19 @@ async fn agent_actions_scoped(
     }
     let mut bindings: std::collections::HashMap<String, (f64, f64)> = std::collections::HashMap::new();
     for (index, step) in request.steps.iter().enumerate() {
+        // A person took over through a viewer (#522): stop before this step,
+        // like any other mid-batch refusal; nothing of it was sent.
+        if let Some(wait) = human_fence.and_then(|since| human_input_since(&state, since)) {
+            let mut body = agent_actions_failure_body(index, completed, applied_actions, "human_active",
+                "not_sent", applied_actions == 0, &step_results, None);
+            body["retry_after_ms"] = serde_json::json!(wait.as_millis().max(1) as u64);
+            body["hint"] = serde_json::json!("A person started operating the phone through a remote viewer; the batch stopped before failed_step and sent nothing from it. Re-read the screen before continuing, and never replay steps already applied.");
+            return with_retry_after(agent_actions_json(StatusCode::CONFLICT, body), wait);
+        }
+        if human_fence.is_some() && matches!(step, AgentActionStep::Action { action, .. } if names_human_stale_snapshot(&state, &headers, action)) {
+            return agent_actions_failure(StatusCode::CONFLICT, index, completed, applied_actions,
+                "stale_element_snapshot", "not_sent", applied_actions == 0, &step_results, None);
+        }
         if batch_privacy_revoked(&state, observes_screen, privacy_generation, &capture_scope) {
             return private_batch_refusal_with_steps(index, completed, applied_actions, &step_results);
         }
@@ -15799,7 +16019,9 @@ async fn agent_actions_scoped(
 }
 
 #[derive(Clone)]
-struct ScreenReadScope { epoch: u64, privacy_epoch: u64, lifecycle_stamp: Option<u64>, owner: Option<String> }
+struct ScreenReadScope { epoch: u64, privacy_epoch: u64, lifecycle_stamp: Option<u64>, owner: Option<String>,
+    /// A person's viewer gesture (#522): the owner lease is not its authority.
+    any_owner: bool }
 impl ScreenReadScope {
     fn text_scope(&self, caller: Option<&str>) -> Option<crate::input_continuation::Scope> {
         let owner = caller.filter(|caller| self.owner.as_deref() == Some(*caller))?;
@@ -15816,10 +16038,11 @@ impl ScreenReadScope {
             privacy_epoch: state.privacy_epoch.load(std::sync::atomic::Ordering::Acquire),
             owner: owner.as_ref().filter(|owner| now.saturating_duration_since(owner.last_seen) < lease)
                 .map(|owner| owner.name.clone()),
+            any_owner: false,
         }
     }
     fn current(&self, state: &AppState) -> bool {
-        let owner_matches = {
+        let owner_matches = self.any_owner || {
             let owner = recover(state.owner.lock());
             let now = Instant::now();
             let lease = std::time::Duration::from_secs(state.owner_lease_secs);
@@ -17578,6 +17801,11 @@ async fn agent_input_inner(
     if let Err(refused) = authorize_device_mutation(&state, &headers) {
         return refused;
     }
+    // A snapshot read before a person's viewer gesture is stale (#522).
+    if !is_human_viewer(named_owner(&headers)) && serde_json::from_str::<serde_json::Value>(&body)
+        .is_ok_and(|action| names_human_stale_snapshot(&state, &headers, &action)) {
+        return stale_element_snapshot_response();
+    }
     let capture_scope = ScreenReadScope::capture(&state);
     // App install via CoreDevice (`agent_install`): checked on every
     // platform, installed on macOS.
@@ -18130,7 +18358,7 @@ async fn agent_input_inner(
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         ),
         RunnerControlOutcome::ElementNotFound => element_not_found_response(),
-        RunnerControlOutcome::AmbiguousElement => ambiguous_element_response(detail.as_ref()),
+        RunnerControlOutcome::AmbiguousElement => ambiguous_element_response(&state, detail.as_ref()),
         RunnerControlOutcome::InvalidElementTarget => invalid_element_target_response(),
         RunnerControlOutcome::InvalidValue(hint) => hinted_control_response(
             StatusCode::UNPROCESSABLE_ENTITY, "invalid_value", "not_sent", hint,

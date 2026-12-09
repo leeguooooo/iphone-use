@@ -1652,8 +1652,8 @@ const I18N_EN = {
   '收起': 'Less',
   '按 ⌘V 把剪贴板粘贴到手机': 'Press ⌘V to paste the clipboard on the phone',
   '按 Ctrl+V 把剪贴板粘贴到手机': 'Press Ctrl+V to paste the clipboard on the phone',
-  '{owner} 正在操作{suffix}': '{owner} is driving{suffix}',
-  '{owner} 持有这台手机的操作租约；在它松手或租约到期前，这里的点按会被拒绝（不会执行）。': '{owner} holds this phone’s control lease; until it lets go or the lease expires, taps from here are refused (not run).',
+  'Agent {owner} 正在操作{suffix}': 'Agent {owner} is operating{suffix}',
+  'Agent {owner} 正在操作这台手机。你的点按照常执行，执行后 agent 会先停几秒、重新看屏幕。': 'Agent {owner} is operating this phone. Your taps still go through; the agent then pauses for a few seconds and re-reads the screen.',
   'Wi-Fi 隧道': 'Wi-Fi tunnel',
   '外部': 'External',
   '局域网': 'LAN',
@@ -1729,10 +1729,11 @@ const DIRECT_CONTROL_MAX_QUEUE = 4;
 const DIRECT_CONTROL_MAX_AGE_MS = 2000;
 const RECONNECT_REQUEST_TIMEOUT_MS = 15000;
 const RECONNECT_COOLDOWN_MS = 3000;
-// Who this browser is to the daemon's owner lease (X-Phone-Owner, see
-// crates/server/src/http.rs claim_phone_owner): one id per browser profile,
-// generated once, so this page's taps renew its own lease like the iOS app's
-// ("ios-remote") do, and the owner badge knows when the holder is this page.
+// Who this browser is to the daemon (X-Phone-Owner): one id per browser
+// profile, generated once. The daemon reads the `web-` + 12 hex shape as a
+// person's viewer (crates/server/src/http.rs is_human_viewer, #522): its /control
+// taps take no owner lease and an agent's lease never refuses them; a flow run
+// from this page (/agent/actions) still takes the lease under this name.
 // The daemon accepts 1–64 printable ASCII characters without quotes.
 const WEB_OWNER = (() => {
   const KEY = 'iphone_use_owner';
@@ -6029,15 +6030,17 @@ function noteOwnerRefusal(result) {
 }
 function syncOwnerBadge(status) {
   let owner = typeof status?.owner === 'string' ? status.owner.trim() : '';
-  // This page's own lease (its taps renew it) is not another session.
-  if (owner === WEB_OWNER) owner = '';
+  // A person's viewer (this page, another browser, the iOS app) is not an
+  // agent: viewer taps take no lease and an agent's lease never blocks them
+  // (#522). The badge only says an agent is driving too.
+  if (owner === WEB_OWNER || owner === 'ios-remote' || /^web-[0-9a-f]{12}$/.test(owner)) owner = '';
   ownerBadge.hidden = !owner;
   if (!owner) return;
   const left = Number(status.owner_lease_remaining_secs);
   const suffix = Number.isFinite(left) && left > 0
     ? ` · ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : '';
-  setTextIfChanged(ownerBadge, t('{owner} 正在操作{suffix}', { owner, suffix }));
-  ownerBadge.title = t('{owner} 持有这台手机的操作租约；在它松手或租约到期前，这里的点按会被拒绝（不会执行）。', { owner });
+  setTextIfChanged(ownerBadge, t('Agent {owner} 正在操作{suffix}', { owner, suffix }));
+  ownerBadge.title = t('Agent {owner} 正在操作这台手机。你的点按照常执行，执行后 agent 会先停几秒、重新看屏幕。', { owner });
 }
 
 /* ── Metrics: what the picture and the controls cost right now ───── */

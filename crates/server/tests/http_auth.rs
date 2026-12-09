@@ -692,7 +692,10 @@ fn agent_status_requires_bearer_when_password_set() {
         assert!(json.contains(r#""recovery_owner":"external""#), "{json}");
         assert!(json.contains(r#""reconnecting":false"#), "{json}");
         // The iPhone Mirroring fields went with the backend (v0.9).
-        for gone in ["phone_target", "mirror_state", "human_active", "human_view"] {
+        // `human_active` came back in #522 with a new meaning (a person
+        // driving through a remote viewer), as a bool.
+        assert!(json.contains(r#""human_active":false"#), "{json}");
+        for gone in ["phone_target", "mirror_state", "human_view"] {
             assert!(!json.contains(&format!("\"{gone}\"")), "{json}");
         }
     });

@@ -989,7 +989,8 @@ final class DeviceSession: ObservableObject, Identifiable {
     /// before anything is sent; nil when it can.
     func preflight() -> DeliveryOutcome? {
         guard client != nil, phase == .connected, let status else { return .notSent(reason: "not_connected") }
-        if status.ownedByOther { return .owned(by: status.owner) }
+        // An agent's lease does not block a person's gesture (#522); a private
+        // hold still answers 409 phone_owned from the daemon.
         if !status.drivable { return .notSent(reason: "not_drivable") }
         return nil
     }

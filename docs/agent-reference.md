@@ -206,6 +206,27 @@ A different supplied process identity cannot refresh or release a same-named
 lease. Release also checks the captured owner epoch before clearing it, so an
 old request cannot erase a successor's lease.
 
+**A person driving too.** A person's remote viewer (the iOS app, owner
+`ios-remote`; a `/phone` browser, owner `web-` plus 12 hex) never takes or
+renews the lease, and your lease never blocks it. For a short window after
+each of their gestures (`IPHONE_USE_HUMAN_ACTIVE_MS`, default 3000) your
+control calls answer `409 human_active` with `outcome:"not_sent"`,
+`retry_safe:true`, `retry_after_ms` and `Retry-After`: nothing was sent and
+your lease is unchanged. MCP waits these out (up to about 15 s) and resends; a
+plain HTTP client sleeps `retry_after_ms` and resends. A batch that is running
+when the person starts stops before its next step with the same error and the
+usual `failed_step`/`applied_actions`/`retry_safe`: never replay applied steps.
+The gesture also makes every element snapshot read before it stale: a
+snapshot-bound tap answers `stale_element_snapshot`; read `/agent/elements`
+again. Status shows `human_active`, `human_active_ms_left` and
+`last_human_input_ms_ago`. Between two agents nothing changes: one lease,
+`phone_owned` for the other.
+
+**Watching is read-only.** Status, `/agent/elements`, screenshots and the
+live view never take the lease, so a second session can watch while another
+drives. Its reads do not renew, revoke or change the owner's lease or element
+snapshots; only control calls are refused `phone_owned`.
+
 **Hold.** For a human-in-the-loop pause inside a task (operator types a PIN,
 approves a prompt, fetches a code): `POST /agent/hold {"secs":600}` / MCP
 `phone_hold(secs)` (max 14400; 0 clears). Clear it when the pause ends. A hold

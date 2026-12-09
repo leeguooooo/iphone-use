@@ -230,6 +230,15 @@ final class ConnectionPresentationTests: XCTestCase {
         XCTAssertTrue(p.title.contains("agent-7"))
     }
 
+    func testAStalledPictureWinsOverTheAgentBanner() {
+        let agent = #"{"drivable":true,"owner":"agent-7","owner_lease_remaining_secs":40}"#
+        let stalled = present(.connected, agent) { $0.lastFrameAt = self.t0.addingTimeInterval(-10) }
+        XCTAssertEqual(stalled.symbol, "pause.rectangle")
+        XCTAssertTrue(stalled.stale)
+        let loading = present(.connected, agent, video: false) { $0.videoWaitSince = self.t0.addingTimeInterval(-20) }
+        XCTAssertEqual(loading.primary, .reloadVideo)
+    }
+
     func testLockedAndHandedBack() {
         XCTAssertEqual(present(.connected, #"{"runner_locked":true,"runner":true}"#).symbol, "lock")
         XCTAssertEqual(present(.connected, #"{"released":true,"human_handoff":true}"#).primary, .wakePhone)

@@ -8,7 +8,8 @@ stream video and send gestures, without a phone, a Mac service or runner:
   GET  /agent/status                 -> a scripted status (see SCENARIOS)
   GET  /agent/h264                   -> a recorded H.264 stream, replayed in a loop
   POST /agent/h264/keyframe          -> next message sent is a keyframe
-  POST /control, POST /agent/mode    -> 200, and the action is printed (JSON line)
+  POST /control, POST /agent/mode    -> 200, and the action is printed (JSON line);
+                                        /control is 409 phone_owned in "private"
   GET  /agent/screenshot             -> one frame as JPEG
   POST /mock/scenario {"name": ...}  -> switch scenario while the app runs
   GET  /mock/actions                 -> every action received so far (JSON list)
@@ -70,7 +71,12 @@ SCENARIOS = {
                  "setup_blocked_on": "needs_passcode_on_phone",
                  "next_step": {"zh": "手机设了锁屏密码：这次启动需要有人在手机上输入密码，允许 UI 自动化。之后保持连接就不会再问。",
                                "en": "This iPhone has a passcode: this start needs someone at the phone to enter it and allow UI Automation. After that, staying connected means it will not ask again."}},
+    # An agent holds the lease: gestures still go through (#522); the app
+    # only shows "Agent 正在操作".
     "owned": {"owner": "agent-loop", "owner_lease_remaining_secs": 240},
+    # An agent's private hold (a person signing in): the one case the daemon
+    # still refuses a viewer gesture with 409 phone_owned.
+    "private": {"owner": "agent-loop", "owner_lease_remaining_secs": 240, "screen_private_secs": 120},
     # A known phone off usbmuxd since a restart (Before First Unlock).
     "restart-locked": {"drivable": False, "device_state": "blocked", "recovery_owner": "daemon",
                        "setup_blocked_on": "locked_after_restart",
@@ -347,6 +353,10 @@ def handler(mock):
                 return self.send(200, b'{"ok":true}')
             if path.startswith(("/agent/task", "/agent/flow", "/agent/schedules")):
                 return self.agent_post(path, raw)
+            if path == "/control" and mock.scenario == "private":
+                return self.json(409, {"ok": False, "error": "phone_owned", "owner": "agent-loop",
+                                       "owner_lease_remaining_secs": 240, "screen_private_secs": 120,
+                                       "outcome": "not_sent", "retry_safe": True})
             if path in ("/control", "/agent/mode"):
                 try:
                     action = json.loads(raw or b"{}")

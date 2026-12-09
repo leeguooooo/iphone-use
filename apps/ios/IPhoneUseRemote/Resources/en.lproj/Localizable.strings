@@ -136,13 +136,12 @@
 "已交还" = "Handed back";
 "空闲" = "Idle";
 "锁屏" = "Locked";
-"被「%@」占用" = "In use by “%@”";
 
 /* Sync */
 "同步" = "Sync";
 "同步操作" = "Sync control";
 "选择手机（至少两台）" = "Choose phones (at least two)";
-"在主控手机上的每个手势和输入的文字，会按相同的相对位置同时发到所有选中的手机，各自显示送达结果。没送达的不会自动重发，结果未知的也不会。被其它会话占用的手机会被跳过。长按或右滑可以换主控。" = "Every gesture and every text you send on the lead phone goes to all the chosen phones at once, at the same relative position, and each shows whether it arrived. Nothing is resent automatically, including when the result is unknown. Phones another session is driving are skipped. Long-press or swipe right to change the lead.";
+"在主控手机上的每个手势和输入的文字，会按相同的相对位置同时发到所有选中的手机，各自显示送达结果。没送达的不会自动重发，结果未知的也不会。有 agent 在操作的手机也会照常收到，那边的 agent 会先停几秒。长按或右滑可以换主控。" = "Every gesture and every text you send on the lead phone goes to all the chosen phones at once, at the same relative position, and each shows whether it arrived. Nothing is resent automatically, including when the result is unknown. Phones an agent is driving get it too, and their agent pauses for a few seconds. Long-press or swipe right to change the lead.";
 "主控" = "Lead";
 "设为主控" = "Make lead";
 "开始" = "Start";
@@ -198,8 +197,9 @@
 "和 Mac 的连接断了" = "Lost the connection to the Mac";
 "正在自动重连…" = "Reconnecting…";
 "重连中" = "Reconnecting";
-"正被「%@」使用" = "In use by “%@”";
-"另一个会话（AI 助手、网页或定时任务）正在操作这台手机。可以看画面；它停手后最多 %@ 就能操作。" = "Another session (an AI agent, the web page or a schedule) is driving this phone. You can watch; you can drive it at most %@ after it stops.";
+"Agent 正在操作" = "Agent is operating";
+"Agent「%@」正在操作" = "Agent “%@” is operating";
+"「%@」正在操作这台手机。你的手势照常执行，agent 会先停几秒。" = "“%@” is operating this phone. Your gestures still go through; the agent pauses for a few seconds.";
 "正在释放设备…" = "Releasing the phone…";
 "一会儿就好，之后可以再连接。" = "One moment; you can connect again afterwards.";
 "释放中" = "Releasing";
