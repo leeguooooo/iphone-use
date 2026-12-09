@@ -366,12 +366,18 @@ cached in `~/.iphone-use/ddi/`), and mounts it (proving testmanagerd starts),
 installs and launches the runner with `iphone-use-legacy-launch` (crates/legacy-launch,
 on the MIT `idevice` crate). From there it is the usual runner on the usual ports
 and relays. `GET /agent/status` adds `legacy_ios`: `{ios, wifi_ready, lan_ip,
-launch_transport, unplug_ok}` (else `null`).
+launch_transport, unplug_ok, wifi_off_ok}` (else `null`).
 
 The runner lives as long as the launcher's testmanagerd session. Setup launches
 over Wi-Fi (lockdown at the phone's LAN address, heartbeat held) whenever that
 answers, so `unplug_ok: true` means the cable can be pulled and restarts also go
-over Wi-Fi; `launch_transport: "usb"` means pulling the cable ends the runner.
+over Wi-Fi; `launch_transport: "usb"` means pulling the cable ends the runner, and
+`wifi_off_ok: true` that Wi-Fi can go off. Losing the path the runner was started over
+(Wi-Fi off after a Wi-Fi start, the cable pulled after a USB start) ends it while the
+phone stays reachable the other way; the supervisor then starts it again over that
+path on its own (about 15 s, `device_state: reconnecting`; requests in between are
+refused `not_sent`) instead of treating it as the person ending the session. Check
+`unplug_ok` / `wifi_off_ok` before a step that drops one of them on purpose.
 This Wi-Fi start is what `IPU_RUNNER_TRANSPORT=auto` (the default) means for iOS 15/16,
 which has no CoreDevice tunnel: lockdown's TLS session with this Mac's pair record,
 not a plain LAN relay. `IPU_RUNNER_TRANSPORT=usb` turns it off (cable only). Controlling
