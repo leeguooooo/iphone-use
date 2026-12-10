@@ -5522,8 +5522,8 @@ impl Setup {
             // what lets the next start go over the network; it needs one
             // trusted connection and survives reboots.
             let args = ["enable-wifi".to_string(), "--udid".into(), self.ctx.udid.clone()];
-            let (out, code) = legacy_ios::run_launcher(&launcher, &args, Duration::from_secs(20));
-            if code != Some(0) {
+            let (out, exit) = legacy_ios::run_launcher(&launcher, &args, Duration::from_secs(20));
+            if !exit.success() {
                 warn(&format!(
                     "could not turn on Wi-Fi lockdown for this iPhone ({}); it starts over USB",
                     legacy_ios::last_error(&out)
@@ -5815,6 +5815,9 @@ impl Setup {
         let lan_status = host
             .as_deref()
             .map(|ip| format!("http://{ip}:{RUNNER_DEVICE_PORT}/status"));
+        // Again: the install can take minutes, and a cable plugged in
+        // meanwhile lets the readiness loop below read the session over USB.
+        let on_usb = on_usb || self.legacy_on_usb();
         let started = 'launch: {
             'attempts: for attempt in 0..2 {
                 let _ = std::fs::write(&self.ctx.run_log, b"");
