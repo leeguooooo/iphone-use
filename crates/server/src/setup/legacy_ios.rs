@@ -386,8 +386,28 @@ pub fn install(launcher: &Path, udid: &str, host: Option<&str>, app: &Path) -> R
     if code == Some(0) {
         Ok(())
     } else {
-        Err(last_error(&out))
+        Err(launcher_failure(&out, code))
     }
+}
+
+/// Every `error:` line the launcher printed (the underlying cause usually
+/// comes before the summary line), else its last line, plus how it ended.
+/// A launcher killed by a signal prints no `error:` line at all.
+pub fn launcher_failure(output: &str, code: Option<i32>) -> String {
+    let errors: Vec<&str> = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("error: "))
+        .collect();
+    let detail = if errors.is_empty() {
+        format!("no error reported; last output: {}", last_error(output))
+    } else {
+        errors.join("; ")
+    };
+    let ended = match code {
+        Some(code) => format!("launcher exit {code}"),
+        None => "launcher killed by a signal or the time limit".to_string(),
+    };
+    format!("{detail} ({ended})")
 }
 
 /// The launcher's last `error:` line, else its last line.
@@ -967,6 +987,19 @@ test -f "$0.ready"
         std::fs::write(launcher.with_extension("ready"), "").unwrap();
         assert_eq!(select_launch_host(&launcher, "IX", available_wifi.clone(), true), available_wifi);
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected.repeat(2));
+    }
+
+    #[test]
+    fn launcher_failure_keeps_every_error_and_the_exit() {
+        let wifi = "+2.31s heartbeat up (interval 10s)\nerror: AFC file descriptor dropped (PublicStaging/x)\nerror: install /a.app: device socket io failed\n";
+        assert_eq!(
+            launcher_failure(wifi, Some(1)),
+            "AFC file descriptor dropped (PublicStaging/x); install /a.app: device socket io failed (launcher exit 1)"
+        );
+        assert_eq!(
+            launcher_failure("+2.99s heartbeat up (interval 10s)\n", None),
+            "no error reported; last output: +2.99s heartbeat up (interval 10s) (launcher killed by a signal or the time limit)"
+        );
     }
 
     #[test]

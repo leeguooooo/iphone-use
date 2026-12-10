@@ -5763,6 +5763,7 @@ impl Setup {
         let bundle = self.ctx.bundle_id.clone();
         let installed_file = legacy_ios::legacy_dir(&self.ctx).join("installed");
         let installed_key = format!("{udid}|{assembled_key}");
+        let on_usb = self.legacy_on_usb();
         if std::fs::read_to_string(&installed_file)
             .map(|k| k.trim().to_string())
             .ok()
@@ -5771,7 +5772,12 @@ impl Setup {
         {
             info("Installing the runner on the iPhone");
             let started = Instant::now();
-            if let Err(error) = legacy_ios::install(&launcher, &udid, host.as_deref(), &app) {
+            // The upload is ~40 MB of AFC traffic. Over a slow or lossy Wi-Fi
+            // link it dies mid-file ("device socket io failed"), so with the
+            // cable attached install over USB; the launch below still goes
+            // over Wi-Fi and survives the cable being pulled.
+            let install_host = if on_usb { None } else { host.as_deref() };
+            if let Err(error) = legacy_ios::install(&launcher, &udid, install_host, &app) {
                 self.phase(
                     "building-fail",
                     "runner",
@@ -5781,7 +5787,8 @@ impl Setup {
             }
             let _ = std::fs::write(&installed_file, format!("{installed_key}\n"));
             ok(&format!(
-                "Installed the runner ({:.1}s)",
+                "Installed the runner over {} ({:.1}s)",
+                if install_host.is_some() { "Wi-Fi" } else { "USB" },
                 started.elapsed().as_secs_f64()
             ));
         }
@@ -5790,7 +5797,6 @@ impl Setup {
         let lan_status = host
             .as_deref()
             .map(|ip| format!("http://{ip}:{RUNNER_DEVICE_PORT}/status"));
-        let on_usb = self.legacy_on_usb();
         let started = 'launch: {
             'attempts: for attempt in 0..2 {
                 let _ = std::fs::write(&self.ctx.run_log, b"");
