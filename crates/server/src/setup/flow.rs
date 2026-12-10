@@ -5595,9 +5595,8 @@ impl Setup {
                 ));
                 // Mounted over USB: the launch still needs testmanagerd to
                 // answer over Wi-Fi. The probe now sees the image and starts it.
-                if mount_host.is_none() && host.is_some() {
-                    let wifi = legacy_ios::select_launch_host(&launcher, &self.ctx.udid, host.clone(), on_usb);
-                    if wifi.is_none() {
+                if let (None, Some(ip)) = (mount_host, host.as_deref()) {
+                    if !legacy_ios::wifi_services_answer(&launcher, &self.ctx.udid, ip) {
                         warn(&format!(
                             "iOS {ios}: developer services do not answer over Wi-Fi; starting over USB instead (keep the cable in)"
                         ));

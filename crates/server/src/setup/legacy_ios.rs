@@ -357,6 +357,15 @@ pub fn select_launch_host(
     })
 }
 
+/// After a mount over USB: true when testmanagerd also starts over Wi-Fi at
+/// `host` (an `InvalidService` answer counts as not answering).
+pub fn wifi_services_answer(launcher: &Path, udid: &str, host: &str) -> bool {
+    let mut args = vec!["probe-mounter".to_string()];
+    args.extend(target_args(udid, Some(host)));
+    args.push("--require-services".to_string());
+    run_launcher(launcher, &args, Duration::from_secs(15)).1 == Some(0)
+}
+
 /// Mount the Developer Disk Image unless one is, and prove testmanagerd
 /// starts (one unmount and remount when it does not).
 pub fn mount(launcher: &Path, udid: &str, host: Option<&str>, dmg: &Path, sig: &Path) -> Mount {
@@ -405,7 +414,7 @@ pub fn launcher_failure(output: &str, code: Option<i32>) -> String {
     };
     let ended = match code {
         Some(code) => format!("launcher exit {code}"),
-        None => "launcher killed by a signal or the time limit".to_string(),
+        None => "launcher gave no exit code: killed, timed out, or never started".to_string(),
     };
     format!("{detail} ({ended})")
 }
@@ -998,7 +1007,7 @@ test -f "$0.ready"
         );
         assert_eq!(
             launcher_failure("+2.99s heartbeat up (interval 10s)\n", None),
-            "no error reported; last output: +2.99s heartbeat up (interval 10s) (launcher killed by a signal or the time limit)"
+            "no error reported; last output: +2.99s heartbeat up (interval 10s) (launcher gave no exit code: killed, timed out, or never started)"
         );
     }
 
