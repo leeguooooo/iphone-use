@@ -330,13 +330,20 @@ static id IPURCachedForeground = nil;
 static int IPURCachedForegroundPID = 0;
 // Across requests: a hosted (WebContent) pid once proven to belong to an app.
 // Used only while that app is still an active candidate; a fresh proof runs
-// whenever the cached owner does not win the vote on its own.
+// whenever the cached owner does not win the vote on its own. A pid can be
+// reused once its process ends, so the memory is dropped when the set of
+// active apps changes and goes stale after IPURHostedOwnerSeconds.
 static NSMutableDictionary<NSNumber *, NSNumber *> *IPURHostedOwnerByPID = nil;
+static NSSet<NSNumber *> *IPURHostedOwnerCandidatePIDs = nil;
+static NSTimeInterval IPURHostedOwnerProvenAt = 0;
+static NSTimeInterval IPURHostedOwnerSeconds = 60;
 static NSString *IPURForegroundDiagnosticText = nil;
 
 + (void)forgetHostedOwners
 {
   IPURHostedOwnerByPID = nil;
+  IPURHostedOwnerCandidatePIDs = nil;
+  IPURHostedOwnerProvenAt = 0;
   IPURForegroundDiagnosticText = nil;
 }
 
@@ -479,6 +486,12 @@ static BOOL IPURUseRequestCache(void)
   if (chosen == nil && hits.count == 9) {
     BOOL hasHostedHit = NO;
     for (id hit in hits) if (hit != NSNull.null && candidates[@([self pidForAXElement:hit])] == nil) hasHostedHit = YES;
+    NSSet<NSNumber *> *candidatePIDs = [NSSet setWithArray:candidates.allKeys];
+    if (IPURHostedOwnerByPID.count > 0 &&
+        (![IPURHostedOwnerCandidatePIDs isEqualToSet:candidatePIDs] ||
+         NSProcessInfo.processInfo.systemUptime - IPURHostedOwnerProvenAt > IPURHostedOwnerSeconds)) {
+      [self forgetHostedOwners];
+    }
     if (hasHostedHit && IPURHostedOwnerByPID.count > 0) {
       // A hosted pid proven earlier: count it for its app without a new scan,
       // and only when that app wins outright on these nine probes.
@@ -525,6 +538,8 @@ static BOOL IPURUseRequestCache(void)
       }
       if (chosen != nil) {
         if (IPURHostedOwnerByPID == nil) IPURHostedOwnerByPID = [NSMutableDictionary dictionary];
+        IPURHostedOwnerCandidatePIDs = candidatePIDs;
+        IPURHostedOwnerProvenAt = NSProcessInfo.processInfo.systemUptime;
         for (id hit in hits) {
           if (hit == NSNull.null || ![owners[hit] isEqual:@(chosenPID)]) continue;
           IPURHostedOwnerByPID[@([self pidForAXElement:hit])] = @(chosenPID);

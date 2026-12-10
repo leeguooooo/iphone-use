@@ -26,6 +26,7 @@ cache = "\n".join(line for line in source.splitlines() if line.startswith((
     "static id IPURCachedSystem", "static NSValue *IPURCachedScreenSize",
     "static id IPURCachedForeground", "static int IPURCachedForegroundPID",
     "static NSMutableDictionary<NSNumber *, NSNumber *> *IPURHostedOwnerByPID",
+    "static NSSet<NSNumber *> *IPURHostedOwnerCandidatePIDs", "static NSTimeInterval IPURHostedOwner",
     "static NSString *IPURForegroundDiagnosticText", "static NSUInteger const IPURHostedProof",
     "static NSTimeInterval const IPURHostedProof")))
 program = r'''
@@ -192,6 +193,14 @@ int main(void) { @autoreleasepool {
   reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:system};expect(42,9);check(snapshotCalls==2,@"first hosted proof scans");
   snapshots=@{};calls=0;expect(42,9);check(snapshotCalls==2,@"remembered hosted owner needs no scan");
   check([IPURBridge lastForegroundDiagnostic]==nil,@"proven read leaves no diagnostic");
+  // A pid can be reused once its process ends: the memory does not outlive a
+  // change in the active apps, nor its time limit.
+  active=@[root(42),root(43)];calls=0;expect(0,9);check(snapshotCalls>2,@"new active app drops the remembered owner, then proof runs");
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:system};expect(42,9);
+  IPURHostedOwnerSeconds=0;[NSThread sleepForTimeInterval:0.01];snapshots=@{};calls=0;expect(0,9);check(snapshotCalls>2,@"stale remembered owner is not trusted");
+  IPURHostedOwnerSeconds=60;
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:system};expect(42,9);
+  snapshots=@{};calls=0;expect(42,9);check(snapshotCalls==2,@"remembered owner still works within its limit");
   active=@[root(77)];calls=0;expect(0,9);check([[IPURBridge lastForegroundDiagnostic] containsString:@"hosted"],@"remembered owner absent: unproven, explained");
   reset(@[root(42)],@[@88]);slowSnapshot=YES;snapshots=@{@42:hosted,@1:system};expect(0,9);check(snapshotCalls==1,@"expired proof budget stops further snapshots");
   reset(@[root(42)],@[@42]);[IPURBridge setRequestCacheEnabled:YES];
