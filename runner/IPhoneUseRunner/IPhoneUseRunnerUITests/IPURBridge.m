@@ -98,9 +98,10 @@ static NSUInteger const IPURHostedProofMaxNodes = 4096;
 static NSTimeInterval const IPURHostedProofSeconds = 2.5;
 static id IPURKVC(id snapshot, NSString *key);
 /// snapshotForRoot returns a snapshot and writes the depth it was requested
-/// with; nodes at that depth may have withheld children.
+/// with; nodes at that depth may have withheld children. It must not start a
+/// request once the shared deadline has passed.
 static NSDictionary *IPURHostedHitOwners(NSDictionary *candidates, NSArray *hits,
-                                        id (^snapshotForRoot)(id root, NSInteger *depth),
+                                        id (^snapshotForRoot)(id root, NSTimeInterval deadline, NSInteger *depth),
                                         NSMutableString *diagnostic)
 {
   if (candidates.count > 4) { [diagnostic appendString:@" hosted:too_many_candidates"]; return nil; }
@@ -112,7 +113,7 @@ static NSDictionary *IPURHostedHitOwners(NSDictionary *candidates, NSArray *hits
       [diagnostic appendFormat:@" %@:not_read(deadline)", candidatePID]; continue;
     }
     NSInteger depthLimit = 0;
-    id snapshot = snapshotForRoot(candidates[candidatePID], &depthLimit);
+    id snapshot = snapshotForRoot(candidates[candidatePID], deadline, &depthLimit);
     if (snapshot == nil) { [diagnostic appendFormat:@" %@:no_snapshot", candidatePID]; continue; }
     if ([IPURBridge pidForAXElement:IPURKVC(snapshot, @"accessibilityElement")] != candidatePID.intValue) {
       [diagnostic appendFormat:@" %@:root_pid_mismatch", candidatePID]; continue;
@@ -131,9 +132,10 @@ static NSDictionary *IPURHostedHitOwners(NSDictionary *candidates, NSArray *hits
       if (ax != nil) [members addObject:ax];
       id children = IPURKVC(node, @"children");
       if (![children isKindOfClass:NSArray.class]) { cut = cut ?: @"children_unreadable"; continue; }
-      if ([children count] == 0) continue;
-      // The AX server stops at the requested depth and may cap wide lists.
+      // The AX server stops at the requested depth and may cap wide lists. A
+      // node on the deepest level reads as childless even when it is not.
       if (depthLimit > 0 && (NSInteger)depth + 1 >= depthLimit) { cut = cut ?: @"depth"; continue; }
+      if ([children count] == 0) continue;
       if ([children count] >= 512) cut = cut ?: @"wide";
       for (id child in children) [pending addObject:@[child, @(depth + 1)]];
     }
@@ -494,12 +496,17 @@ static BOOL IPURUseRequestCache(void)
       }
     }
     if (chosen == nil && hasHostedHit) {
-      NSDictionary *owners = IPURHostedHitOwners(candidates, hits, ^id(id root, NSInteger *depth) {
-        // Deep web content can make the AX server refuse a deep bulk request.
+      NSDictionary *owners = IPURHostedHitOwners(candidates, hits, ^id(id root, NSTimeInterval deadline, NSInteger *depth) {
+        // Deep web content can make the AX server refuse a deep bulk request,
+        // so retry shallower. An IPC timeout is not that: the app is not
+        // answering, and another request would wait out the timeout again.
         for (NSNumber *rung in @[@56, @40, @24]) {
+          if (NSProcessInfo.processInfo.systemUptime >= deadline) return nil;
+          NSString *error = nil;
           id snapshot = [self requestSnapshotForElement:root maxDepth:rung.integerValue
-                                               maxNodes:IPURHostedProofMaxNodes error:NULL];
+                                               maxNodes:IPURHostedProofMaxNodes error:&error];
           if (snapshot != nil) { *depth = rung.integerValue; return snapshot; }
+          if ([error containsString:@"kAXErrorIPCTimeout"]) return nil;
         }
         return nil;
       }, diagnostic);

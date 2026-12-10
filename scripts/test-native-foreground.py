@@ -55,6 +55,7 @@ static BOOL hitErrors, hitThrows;
 static NSDictionary *snapshots;
 static NSInteger snapshotCalls;
 static BOOL slowSnapshot;
+static NSString *snapshotError;
 static NSNumber *hitIdentity;
 @interface HitClient : NSObject
 - (id)accessibilityElementForElementAtPoint:(CGPoint)point error:(NSError **)error;
@@ -100,7 +101,9 @@ program += r'''
 + (id)axClient { return client; }
 + (id)requestSnapshotForElement:(id)element maxDepth:(NSInteger)depth maxNodes:(NSInteger)nodes error:(NSString **)error {
   snapshotCalls++; if (slowSnapshot) [NSThread sleepForTimeInterval:2.6];
-  return snapshots[element[@"pid"]];
+  id snapshot = snapshots[element[@"pid"]];
+  if (snapshot == nil && error != NULL) *error = snapshotError;
+  return snapshot;
 }
 + (int)pidForAXElement:(id)element { return [element[@"pid"] intValue]; }
 '''
@@ -111,7 +114,7 @@ static void reset(NSArray *roots, NSArray *owners) {
   [IPURBridge setRequestCacheEnabled:NO];
   [IPURBridge forgetHostedOwners];
   active=roots; hits=owners; client=[HitClient new]; systemRoot=root(1);
-  calls=0;probes=0;hitErrors=NO;hitThrows=NO;slowSnapshot=NO;hitIdentity=nil;snapshotCalls=0;
+  calls=0;probes=0;hitErrors=NO;hitThrows=NO;slowSnapshot=NO;snapshotError=nil;hitIdentity=nil;snapshotCalls=0;
   NSMutableDictionary *trees=[NSMutableDictionary dictionary];
   for (id element in [roots arrayByAddingObject:systemRoot]) trees[element[@"pid"]]=@{@"accessibilityElement":element,@"children":@[]};
   snapshots=trees;
@@ -176,6 +179,15 @@ int main(void) { @autoreleasepool {
   reset(@[root(42)],@[@88]);snapshots=@{@42:deep,@1:system};expect(42,9);
   id deepSystem=@{@"accessibilityElement":root(1),@"children":@[]};for(int i=0;i<60;i++)deepSystem=@{@"accessibilityElement":root(1),@"children":@[deepSystem]};
   reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:deepSystem};expect(0,9);check([[IPURBridge lastForegroundDiagnostic] containsString:@"cut:depth"],@"depth cut is reported");
+  // The deepest returned level reads as childless even when it is not.
+  id edgeSystem=@{@"accessibilityElement":root(1),@"children":@[]};for(int i=0;i<55;i++)edgeSystem=@{@"accessibilityElement":root(1),@"children":@[edgeSystem]};
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:edgeSystem};expect(0,9);check([[IPURBridge lastForegroundDiagnostic] containsString:@"cut:depth"],@"leaf on the deepest level is a depth cut");
+  id shallowSystem=@{@"accessibilityElement":root(1),@"children":@[]};for(int i=0;i<54;i++)shallowSystem=@{@"accessibilityElement":root(1),@"children":@[shallowSystem]};
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:shallowSystem};expect(42,9);
+  // A refused deep request retries shallower; an IPC timeout does not.
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted};snapshotError=@"AX error: depth refused";expect(0,9);check(snapshotCalls==4,@"depth refusal tries every rung");
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted};snapshotError=@"Error kAXErrorIPCTimeout";expect(0,9);check(snapshotCalls==2,@"IPC timeout stops the rungs");
+  reset(@[root(42)],@[@88]);snapshots=@{};slowSnapshot=YES;snapshotError=@"AX error: depth refused";expect(0,9);check(snapshotCalls==1,@"expired deadline stops the rungs");
   // A proven hosted pid is remembered across requests: no new scans.
   reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:system};expect(42,9);check(snapshotCalls==2,@"first hosted proof scans");
   snapshots=@{};calls=0;expect(42,9);check(snapshotCalls==2,@"remembered hosted owner needs no scan");
