@@ -201,6 +201,14 @@ int main(void) { @autoreleasepool {
   IPURHostedOwnerSeconds=60;
   reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:system};expect(42,9);
   snapshots=@{};calls=0;expect(42,9);check(snapshotCalls==2,@"remembered owner still works within its limit");
+  // A direct pick of another app set still drops the memory.
+  active=@[root(43)];hits=@[@43];calls=0;expect(43,3);
+  active=@[root(42)];hits=@[@88];calls=0;expect(0,9);check(snapshotCalls>2,@"app switch in between drops the remembered owner");
+  // A new proof keeps only the pids it verified.
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:system};expect(42,9);
+  id leaf89=@{@"accessibilityElement":root(89),@"children":@[]};
+  hits=@[@89];snapshots=@{@42:@{@"accessibilityElement":root(42),@"children":@[leaf89]},@1:system};calls=0;expect(42,9);
+  hits=@[@88];snapshots=@{};calls=0;NSInteger before=snapshotCalls;expect(0,9);check(snapshotCalls>before,@"an older pid is not renewed by a later proof");
   active=@[root(77)];calls=0;expect(0,9);check([[IPURBridge lastForegroundDiagnostic] containsString:@"hosted"],@"remembered owner absent: unproven, explained");
   reset(@[root(42)],@[@88]);slowSnapshot=YES;snapshots=@{@42:hosted,@1:system};expect(0,9);check(snapshotCalls==1,@"expired proof budget stops further snapshots");
   reset(@[root(42)],@[@42]);[IPURBridge setRequestCacheEnabled:YES];

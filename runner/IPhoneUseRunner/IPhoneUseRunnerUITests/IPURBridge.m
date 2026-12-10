@@ -437,6 +437,14 @@ static BOOL IPURUseRequestCache(void)
   int systemPID = [self pidForAXElement:system];
   if (systemPID > 0 && candidates[@(systemPID)] == nil) candidates[@(systemPID)] = system;
   if (candidates.count == 0) { IPURForegroundDiagnosticText = @"no active application"; return nil; }
+  // Checked on every read, before any shortcut can pick an app directly, so a
+  // remembered hosted pid never survives a change in the active apps.
+  NSSet<NSNumber *> *candidatePIDs = [NSSet setWithArray:candidates.allKeys];
+  if (IPURHostedOwnerByPID != nil &&
+      (![IPURHostedOwnerCandidatePIDs isEqualToSet:candidatePIDs] ||
+       NSProcessInfo.processInfo.systemUptime - IPURHostedOwnerProvenAt > IPURHostedOwnerSeconds)) {
+    IPURHostedOwnerByPID = nil; IPURHostedOwnerCandidatePIDs = nil; IPURHostedOwnerProvenAt = 0;
+  }
 
   // An active process can be a small PiP, keyboard or status-strip overlay.
   // Even a sole AX candidate is not proof that it owns the visible app.
@@ -486,12 +494,6 @@ static BOOL IPURUseRequestCache(void)
   if (chosen == nil && hits.count == 9) {
     BOOL hasHostedHit = NO;
     for (id hit in hits) if (hit != NSNull.null && candidates[@([self pidForAXElement:hit])] == nil) hasHostedHit = YES;
-    NSSet<NSNumber *> *candidatePIDs = [NSSet setWithArray:candidates.allKeys];
-    if (IPURHostedOwnerByPID.count > 0 &&
-        (![IPURHostedOwnerCandidatePIDs isEqualToSet:candidatePIDs] ||
-         NSProcessInfo.processInfo.systemUptime - IPURHostedOwnerProvenAt > IPURHostedOwnerSeconds)) {
-      [self forgetHostedOwners];
-    }
     if (hasHostedHit && IPURHostedOwnerByPID.count > 0) {
       // A hosted pid proven earlier: count it for its app without a new scan,
       // and only when that app wins outright on these nine probes.
@@ -537,7 +539,9 @@ static BOOL IPURUseRequestCache(void)
         }
       }
       if (chosen != nil) {
-        if (IPURHostedOwnerByPID == nil) IPURHostedOwnerByPID = [NSMutableDictionary dictionary];
+        // Keep only what this proof verified: older entries would otherwise
+        // ride on the new timestamp.
+        IPURHostedOwnerByPID = [NSMutableDictionary dictionary];
         IPURHostedOwnerCandidatePIDs = candidatePIDs;
         IPURHostedOwnerProvenAt = NSProcessInfo.processInfo.systemUptime;
         for (id hit in hits) {
