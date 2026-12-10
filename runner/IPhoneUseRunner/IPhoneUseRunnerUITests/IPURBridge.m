@@ -87,38 +87,63 @@ static BOOL IPURPointHitTestAvailable(id client)
   } @catch (__unused NSException *exception) { return NO; }
 }
 
-// A WebKit hit can belong to a hosted process absent from activeApplications.
-// Credit it to an app only when its exact AX identity occurs in that app's
-// bounded snapshot, and no other candidate snapshot contains the same element.
+// A WebKit hit can belong to a hosted process absent from activeApplications
+// (Safari's or a WeChat mini program's WebContent). Credit it to an app only
+// when its exact AX identity occurs in that app's snapshot and every other
+// candidate snapshot was read completely without it. The owner's own tree may
+// be cut short (a mini-program page easily passes 512 nodes or depth 40): the
+// hit found inside it is positive evidence. A truncated *other* tree could
+// hide the same element, so it blocks every credit.
+static NSUInteger const IPURHostedProofMaxNodes = 4096;
+static NSTimeInterval const IPURHostedProofSeconds = 2.5;
 static id IPURKVC(id snapshot, NSString *key);
+/// snapshotForRoot returns a snapshot and writes the depth it was requested
+/// with; nodes at that depth may have withheld children.
 static NSDictionary *IPURHostedHitOwners(NSDictionary *candidates, NSArray *hits,
-                                        id (^snapshotForRoot)(id))
+                                        id (^snapshotForRoot)(id root, NSInteger *depth),
+                                        NSMutableString *diagnostic)
 {
-  if (candidates.count > 4) return nil;
-  NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1.5;
+  if (candidates.count > 4) { [diagnostic appendString:@" hosted:too_many_candidates"]; return nil; }
+  NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + IPURHostedProofSeconds;
   NSMutableDictionary *membersByPID = [NSMutableDictionary dictionary];
+  NSMutableSet *complete = [NSMutableSet set];
   for (NSNumber *candidatePID in candidates) {
-    if (NSProcessInfo.processInfo.systemUptime >= deadline) return nil;
-    id snapshot = snapshotForRoot(candidates[candidatePID]);
-    if (snapshot == nil || [IPURBridge pidForAXElement:IPURKVC(snapshot, @"accessibilityElement")] != candidatePID.intValue) return nil;
+    if (NSProcessInfo.processInfo.systemUptime >= deadline) {
+      [diagnostic appendFormat:@" %@:not_read(deadline)", candidatePID]; continue;
+    }
+    NSInteger depthLimit = 0;
+    id snapshot = snapshotForRoot(candidates[candidatePID], &depthLimit);
+    if (snapshot == nil) { [diagnostic appendFormat:@" %@:no_snapshot", candidatePID]; continue; }
+    if ([IPURBridge pidForAXElement:IPURKVC(snapshot, @"accessibilityElement")] != candidatePID.intValue) {
+      [diagnostic appendFormat:@" %@:root_pid_mismatch", candidatePID]; continue;
+    }
     NSMutableArray *pending = [NSMutableArray arrayWithObject:@[snapshot, @0]];
     NSMutableSet *members = [NSMutableSet set];
     NSUInteger count = 0;
+    NSString *cut = nil;
     while (pending.count > 0) {
-      if (count++ >= 512 || NSProcessInfo.processInfo.systemUptime >= deadline) return nil;
+      if (count >= IPURHostedProofMaxNodes) { cut = @"nodes"; break; }
+      if (NSProcessInfo.processInfo.systemUptime >= deadline) { cut = @"deadline"; break; }
+      count++;
       NSArray *entry = pending.lastObject; [pending removeLastObject];
       id node = entry[0]; NSUInteger depth = [entry[1] unsignedIntegerValue];
-      // A depth/node/child cap cannot establish the absence of an ambiguous host.
-      if (depth >= 40) return nil;
       id ax = IPURKVC(node, @"accessibilityElement");
       if (ax != nil) [members addObject:ax];
       id children = IPURKVC(node, @"children");
-      if (![children isKindOfClass:NSArray.class] || [children count] >= 512) return nil;
+      if (![children isKindOfClass:NSArray.class]) { cut = cut ?: @"children_unreadable"; continue; }
+      if ([children count] == 0) continue;
+      // The AX server stops at the requested depth and may cap wide lists.
+      if (depthLimit > 0 && (NSInteger)depth + 1 >= depthLimit) { cut = cut ?: @"depth"; continue; }
+      if ([children count] >= 512) cut = cut ?: @"wide";
       for (id child in children) [pending addObject:@[child, @(depth + 1)]];
     }
     membersByPID[candidatePID] = members;
+    if (cut == nil) [complete addObject:candidatePID];
+    [diagnostic appendFormat:@" %@:%lu%@", candidatePID, (unsigned long)count,
+      cut ? [@" cut:" stringByAppendingString:cut] : @" complete"];
   }
   NSMutableDictionary *owners = [NSMutableDictionary dictionary];
+  NSUInteger unowned = 0;
   for (id hit in hits) {
     if (hit == NSNull.null) continue;
     NSNumber *owner = nil; BOOL ambiguous = NO;
@@ -128,8 +153,14 @@ static NSDictionary *IPURHostedHitOwners(NSDictionary *candidates, NSArray *hits
         owner = candidatePID;
       }
     }
-    if (owner != nil && !ambiguous) owners[hit] = owner;
+    if (owner == nil || ambiguous) { unowned++; continue; }
+    BOOL othersComplete = YES;
+    for (NSNumber *candidatePID in candidates) {
+      if (![candidatePID isEqual:owner] && ![complete containsObject:candidatePID]) othersComplete = NO;
+    }
+    if (othersComplete) owners[hit] = owner; else unowned++;
   }
+  if (unowned > 0) [diagnostic appendFormat:@" unproven_hits:%lu", (unsigned long)unowned];
   return owners;
 }
 
@@ -295,6 +326,22 @@ static id IPURCachedSystem = nil;
 static NSValue *IPURCachedScreenSize = nil;
 static id IPURCachedForeground = nil;
 static int IPURCachedForegroundPID = 0;
+// Across requests: a hosted (WebContent) pid once proven to belong to an app.
+// Used only while that app is still an active candidate; a fresh proof runs
+// whenever the cached owner does not win the vote on its own.
+static NSMutableDictionary<NSNumber *, NSNumber *> *IPURHostedOwnerByPID = nil;
+static NSString *IPURForegroundDiagnosticText = nil;
+
++ (void)forgetHostedOwners
+{
+  IPURHostedOwnerByPID = nil;
+  IPURForegroundDiagnosticText = nil;
+}
+
++ (nullable NSString *)lastForegroundDiagnostic
+{
+  return IPURForegroundDiagnosticText;
+}
 
 + (void)setRequestCacheEnabled:(BOOL)enabled
 {
@@ -370,6 +417,8 @@ static BOOL IPURUseRequestCache(void)
     if (pid != NULL) *pid = IPURCachedForegroundPID;
     return IPURCachedForeground;
   }
+  IPURForegroundDiagnosticText = nil;
+  NSMutableString *diagnostic = [NSMutableString string];
   NSMutableDictionary<NSNumber *, id> *candidates = [NSMutableDictionary dictionary];
   for (id element in [self activeApplicationElements]) {
     int candidatePID = [self pidForAXElement:element];
@@ -378,7 +427,7 @@ static BOOL IPURUseRequestCache(void)
   id system = [self systemApplicationElement];
   int systemPID = [self pidForAXElement:system];
   if (systemPID > 0 && candidates[@(systemPID)] == nil) candidates[@(systemPID)] = system;
-  if (candidates.count == 0) return nil;
+  if (candidates.count == 0) { IPURForegroundDiagnosticText = @"no active application"; return nil; }
 
   // An active process can be a small PiP, keyboard or status-strip overlay.
   // Even a sole AX candidate is not proof that it owns the visible app.
@@ -387,9 +436,11 @@ static BOOL IPURUseRequestCache(void)
   // macOS-only assertion stub on XCAXClient_iOS. The iOS hit-test wrapper
   // forwards to requestElementAtPoint:reply: and ignores its first object arg.
   SEL hitTest = NSSelectorFromString(@"hitTestElement:withPoint:error:");
-  if (!IPURPointHitTestAvailable(axClient)) return nil;
+  if (!IPURPointHitTestAvailable(axClient)) { IPURForegroundDiagnosticText = @"point hit-test unavailable"; return nil; }
   CGPoint center = probe();
-  if (!isfinite(center.x) || !isfinite(center.y) || center.x <= 0 || center.y <= 0) return nil;
+  if (!isfinite(center.x) || !isfinite(center.y) || center.x <= 0 || center.y <= 0) {
+    IPURForegroundDiagnosticText = @"no screen geometry"; return nil;
+  }
   const CGFloat factors[9][2] = {
     {1, 1}, {.4, .4}, {1.6, 1.6}, {1.6, .4}, {.4, 1.6},
     {1, .4}, {1.6, 1}, {1, 1.6}, {.4, 1}
@@ -426,10 +477,32 @@ static BOOL IPURUseRequestCache(void)
   if (chosen == nil && hits.count == 9) {
     BOOL hasHostedHit = NO;
     for (id hit in hits) if (hit != NSNull.null && candidates[@([self pidForAXElement:hit])] == nil) hasHostedHit = YES;
-    if (hasHostedHit) {
-      NSDictionary *owners = IPURHostedHitOwners(candidates, hits, ^id(id root) {
-        return [self requestSnapshotForElement:root maxDepth:40 maxNodes:512 error:NULL];
-      });
+    if (hasHostedHit && IPURHostedOwnerByPID.count > 0) {
+      // A hosted pid proven earlier: count it for its app without a new scan,
+      // and only when that app wins outright on these nine probes.
+      NSMutableDictionary *cachedVotes = [NSMutableDictionary dictionary];
+      for (id hit in hits) {
+        if (hit == NSNull.null) continue;
+        NSNumber *owner = @([self pidForAXElement:hit]);
+        if (candidates[owner] == nil) owner = IPURHostedOwnerByPID[owner];
+        if (owner != nil && candidates[owner] != nil) cachedVotes[owner] = @([cachedVotes[owner] unsignedIntegerValue] + 1);
+      }
+      for (NSNumber *candidatePID in candidates) {
+        if ([cachedVotes[candidatePID] unsignedIntegerValue] >= 5) {
+          chosen = candidates[candidatePID]; chosenPID = candidatePID.intValue; break;
+        }
+      }
+    }
+    if (chosen == nil && hasHostedHit) {
+      NSDictionary *owners = IPURHostedHitOwners(candidates, hits, ^id(id root, NSInteger *depth) {
+        // Deep web content can make the AX server refuse a deep bulk request.
+        for (NSNumber *rung in @[@56, @40, @24]) {
+          id snapshot = [self requestSnapshotForElement:root maxDepth:rung.integerValue
+                                               maxNodes:IPURHostedProofMaxNodes error:NULL];
+          if (snapshot != nil) { *depth = rung.integerValue; return snapshot; }
+        }
+        return nil;
+      }, diagnostic);
       // Recount each probe once. Unknown/ambiguous hits never become a vote.
       NSMutableDictionary *hostedVotes = [NSMutableDictionary dictionary];
       for (id hit in hits) {
@@ -443,7 +516,26 @@ static BOOL IPURUseRequestCache(void)
           chosen = candidates[candidatePID]; chosenPID = candidatePID.intValue; break;
         }
       }
+      if (chosen != nil) {
+        if (IPURHostedOwnerByPID == nil) IPURHostedOwnerByPID = [NSMutableDictionary dictionary];
+        for (id hit in hits) {
+          if (hit == NSNull.null || ![owners[hit] isEqual:@(chosenPID)]) continue;
+          IPURHostedOwnerByPID[@([self pidForAXElement:hit])] = @(chosenPID);
+        }
+      }
     }
+  }
+  if (chosen == nil) {
+    NSMutableArray *tally = [NSMutableArray array];
+    NSUInteger missed = 0, hosted = 0;
+    for (id hit in hits) {
+      if (hit == NSNull.null) { missed++; continue; }
+      if (candidates[@([self pidForAXElement:hit])] == nil) hosted++;
+    }
+    for (NSNumber *candidatePID in candidates) [tally addObject:[NSString stringWithFormat:@"%@=%lu", candidatePID, (unsigned long)[votes[candidatePID] unsignedIntegerValue]]];
+    IPURForegroundDiagnosticText = [NSString stringWithFormat:@"votes %@ of %lu probes, %lu missed, %lu hosted;%@",
+      [tally componentsJoinedByString:@" "], (unsigned long)hits.count, (unsigned long)missed, (unsigned long)hosted,
+      diagnostic.length ? diagnostic : @" no hosted proof attempted"];
   }
   if (chosen != nil) {
     if (pid != NULL) *pid = chosenPID;

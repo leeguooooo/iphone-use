@@ -69,6 +69,14 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
 /// No candidate proven: returns nil and writes pid=0, never list-order fallback.
 + (nullable id)foregroundApplicationElementWithProbePoint:(CGPoint)probePoint pid:(int *)pid;
 
+/// Why the last foreground resolution proved nothing (votes per candidate,
+/// missed and hosted probes, and how each hosted-ownership scan ended);
+/// nil after a proven one. Main thread only.
++ (nullable NSString *)lastForegroundDiagnostic;
+
+/// Drops hosted-process owners remembered across requests (tests).
++ (void)forgetHostedOwners;
+
 /// Same, with the probe point computed only when the hit-test needs it.
 + (nullable id)foregroundApplicationElementWithProbe:(CGPoint (NS_NOESCAPE ^)(void))probe pid:(int *)pid
   NS_SWIFT_NAME(foregroundApplicationElement(probePoint:pid:));
