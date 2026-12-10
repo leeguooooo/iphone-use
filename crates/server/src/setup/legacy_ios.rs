@@ -357,6 +357,15 @@ pub fn select_launch_host(
     })
 }
 
+/// After a mount over USB: true when testmanagerd also starts over Wi-Fi at
+/// `host` (an `InvalidService` answer counts as not answering).
+pub fn wifi_services_answer(launcher: &Path, udid: &str, host: &str) -> bool {
+    let mut args = vec!["probe-mounter".to_string()];
+    args.extend(target_args(udid, Some(host)));
+    args.push("--require-services".to_string());
+    run_launcher(launcher, &args, Duration::from_secs(15)).1 == Some(0)
+}
+
 /// Mount the Developer Disk Image unless one is, and prove testmanagerd
 /// starts (one unmount and remount when it does not).
 pub fn mount(launcher: &Path, udid: &str, host: Option<&str>, dmg: &Path, sig: &Path) -> Mount {
@@ -373,7 +382,7 @@ pub fn mount(launcher: &Path, udid: &str, host: Option<&str>, dmg: &Path, sig: &
     match code {
         Some(0) => Mount::Ready,
         Some(3) => Mount::NeedsReboot,
-        _ => Mount::Failed(last_error(&out)),
+        _ => Mount::Failed(launcher_failure(&out, code)),
     }
 }
 
@@ -386,8 +395,28 @@ pub fn install(launcher: &Path, udid: &str, host: Option<&str>, app: &Path) -> R
     if code == Some(0) {
         Ok(())
     } else {
-        Err(last_error(&out))
+        Err(launcher_failure(&out, code))
     }
+}
+
+/// Every `error:` line the launcher printed (the underlying cause usually
+/// comes before the summary line), else its last line, plus how it ended.
+/// A launcher killed by a signal prints no `error:` line at all.
+pub fn launcher_failure(output: &str, code: Option<i32>) -> String {
+    let errors: Vec<&str> = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("error: "))
+        .collect();
+    let detail = if errors.is_empty() {
+        format!("no error reported; last output: {}", last_error(output))
+    } else {
+        errors.join("; ")
+    };
+    let ended = match code {
+        Some(code) => format!("launcher exit {code}"),
+        None => "launcher gave no exit code: killed, timed out, or never started".to_string(),
+    };
+    format!("{detail} ({ended})")
 }
 
 /// The launcher's last `error:` line, else its last line.
@@ -967,6 +996,19 @@ test -f "$0.ready"
         std::fs::write(launcher.with_extension("ready"), "").unwrap();
         assert_eq!(select_launch_host(&launcher, "IX", available_wifi.clone(), true), available_wifi);
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected.repeat(2));
+    }
+
+    #[test]
+    fn launcher_failure_keeps_every_error_and_the_exit() {
+        let wifi = "+2.31s heartbeat up (interval 10s)\nerror: AFC file descriptor dropped (PublicStaging/x)\nerror: install /a.app: device socket io failed\n";
+        assert_eq!(
+            launcher_failure(wifi, Some(1)),
+            "AFC file descriptor dropped (PublicStaging/x); install /a.app: device socket io failed (launcher exit 1)"
+        );
+        assert_eq!(
+            launcher_failure("+2.99s heartbeat up (interval 10s)\n", None),
+            "no error reported; last output: +2.99s heartbeat up (interval 10s) (launcher gave no exit code: killed, timed out, or never started)"
+        );
     }
 
     #[test]

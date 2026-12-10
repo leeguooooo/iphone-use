@@ -5581,12 +5581,30 @@ impl Setup {
             }
         };
         let started = Instant::now();
-        match legacy_ios::mount(&launcher, &self.ctx.udid, host.as_deref(), &dmg, &signature) {
+        // After a phone restart the image (~20 MB) has to be uploaded again,
+        // and that upload dies over a slow Wi-Fi link just like the runner
+        // install. The mount belongs to the phone, not to the connection, so
+        // with the cable attached mount over USB.
+        let mount_host = if on_usb { None } else { host.as_deref() };
+        match legacy_ios::mount(&launcher, &self.ctx.udid, mount_host, &dmg, &signature) {
             legacy_ios::Mount::Ready => {
                 ok(&format!(
-                    "Developer Disk Image mounted; testmanagerd answers ({:.1}s)",
+                    "Developer Disk Image mounted over {}; testmanagerd answers ({:.1}s)",
+                    if mount_host.is_some() { "Wi-Fi" } else { "USB" },
                     started.elapsed().as_secs_f64()
                 ));
+                // Mounted over USB: the launch still needs testmanagerd to
+                // answer over Wi-Fi. The probe now sees the image and starts it.
+                if let (None, Some(ip)) = (mount_host, host.as_deref()) {
+                    if !legacy_ios::wifi_services_answer(&launcher, &self.ctx.udid, ip) {
+                        warn(&format!(
+                            "iOS {ios}: developer services do not answer over Wi-Fi; starting over USB instead (keep the cable in)"
+                        ));
+                        if let Some(legacy) = self.legacy_ios.as_mut() {
+                            legacy.host = None;
+                        }
+                    }
+                }
                 Ok(())
             }
             legacy_ios::Mount::NeedsReboot => {
@@ -5763,6 +5781,7 @@ impl Setup {
         let bundle = self.ctx.bundle_id.clone();
         let installed_file = legacy_ios::legacy_dir(&self.ctx).join("installed");
         let installed_key = format!("{udid}|{assembled_key}");
+        let on_usb = self.legacy_on_usb();
         if std::fs::read_to_string(&installed_file)
             .map(|k| k.trim().to_string())
             .ok()
@@ -5771,7 +5790,12 @@ impl Setup {
         {
             info("Installing the runner on the iPhone");
             let started = Instant::now();
-            if let Err(error) = legacy_ios::install(&launcher, &udid, host.as_deref(), &app) {
+            // The upload is ~40 MB of AFC traffic. Over a slow or lossy Wi-Fi
+            // link it dies mid-file ("device socket io failed"), so with the
+            // cable attached install over USB; the launch below still goes
+            // over Wi-Fi and survives the cable being pulled.
+            let install_host = if on_usb { None } else { host.as_deref() };
+            if let Err(error) = legacy_ios::install(&launcher, &udid, install_host, &app) {
                 self.phase(
                     "building-fail",
                     "runner",
@@ -5781,7 +5805,8 @@ impl Setup {
             }
             let _ = std::fs::write(&installed_file, format!("{installed_key}\n"));
             ok(&format!(
-                "Installed the runner ({:.1}s)",
+                "Installed the runner over {} ({:.1}s)",
+                if install_host.is_some() { "Wi-Fi" } else { "USB" },
                 started.elapsed().as_secs_f64()
             ));
         }
@@ -5790,7 +5815,6 @@ impl Setup {
         let lan_status = host
             .as_deref()
             .map(|ip| format!("http://{ip}:{RUNNER_DEVICE_PORT}/status"));
-        let on_usb = self.legacy_on_usb();
         let started = 'launch: {
             'attempts: for attempt in 0..2 {
                 let _ = std::fs::write(&self.ctx.run_log, b"");
