@@ -5581,12 +5581,31 @@ impl Setup {
             }
         };
         let started = Instant::now();
-        match legacy_ios::mount(&launcher, &self.ctx.udid, host.as_deref(), &dmg, &signature) {
+        // After a phone restart the image (~20 MB) has to be uploaded again,
+        // and that upload dies over a slow Wi-Fi link just like the runner
+        // install. The mount belongs to the phone, not to the connection, so
+        // with the cable attached mount over USB.
+        let mount_host = if on_usb { None } else { host.as_deref() };
+        match legacy_ios::mount(&launcher, &self.ctx.udid, mount_host, &dmg, &signature) {
             legacy_ios::Mount::Ready => {
                 ok(&format!(
-                    "Developer Disk Image mounted; testmanagerd answers ({:.1}s)",
+                    "Developer Disk Image mounted over {}; testmanagerd answers ({:.1}s)",
+                    if mount_host.is_some() { "Wi-Fi" } else { "USB" },
                     started.elapsed().as_secs_f64()
                 ));
+                // Mounted over USB: the launch still needs testmanagerd to
+                // answer over Wi-Fi. The probe now sees the image and starts it.
+                if mount_host.is_none() && host.is_some() {
+                    let wifi = legacy_ios::select_launch_host(&launcher, &self.ctx.udid, host.clone(), on_usb);
+                    if wifi.is_none() {
+                        warn(&format!(
+                            "iOS {ios}: developer services do not answer over Wi-Fi; starting over USB instead (keep the cable in)"
+                        ));
+                        if let Some(legacy) = self.legacy_ios.as_mut() {
+                            legacy.host = None;
+                        }
+                    }
+                }
                 Ok(())
             }
             legacy_ios::Mount::NeedsReboot => {

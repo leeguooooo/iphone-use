@@ -373,7 +373,7 @@ pub fn mount(launcher: &Path, udid: &str, host: Option<&str>, dmg: &Path, sig: &
     match code {
         Some(0) => Mount::Ready,
         Some(3) => Mount::NeedsReboot,
-        _ => Mount::Failed(last_error(&out)),
+        _ => Mount::Failed(launcher_failure(&out, code)),
     }
 }
 
