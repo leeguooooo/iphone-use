@@ -26,8 +26,13 @@ run() {
     home="$(mktemp -d "$TMP/home.XXXXXX")"
     home="$(cd -P "$home" && pwd -P)"
     code=0
-    HOME="$home" PATH="/usr/bin:/bin" "$shell" -s -- "$@" \
-        <"$ROOT/install.sh" >"$TMP/out" 2>"$TMP/err" || code=$?
+    local statuses
+    if ! cat "$ROOT/install.sh" | HOME="$home" PATH="/usr/bin:/bin" "$shell" -s -- "$@" \
+        >"$TMP/out" 2>"$TMP/err"; then
+        statuses=("${PIPESTATUS[@]}")
+        [ "${statuses[0]}" = 0 ] || bad "$shell: installer closed the script pipe early"
+        code="${statuses[1]}"
+    fi
     [ -z "$(ls -A "$home")" ] || bad "$shell $*: created files in HOME: $(ls -A "$home")"
     printf '%s|%s' "$code" "$(cat "$TMP/err")"
 }
