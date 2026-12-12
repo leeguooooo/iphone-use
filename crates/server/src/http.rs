@@ -23064,6 +23064,19 @@ async fn resolve_launch_app_action(
     Ok(Some(launch_resolution_json(&name, &found)))
 }
 
+// An external WDA can launch a bundle on iOS 15/16 even when CoreDevice
+// cannot list apps. Only an explicit daemon setting for a selected, unmanaged
+// physical device can opt out. Never change name resolution or simulator checks.
+fn external_launch_without_inventory(state: &AppState, bundle: &str, option: Option<&str>) -> bool {
+    matches!(option, Some("0" | "off"))
+        && !state.managed_runner
+        && !state.managed_runner_pending
+        && state.simulator.is_none()
+        && state.runner.is_some()
+        && state.device_udid.as_deref().is_some_and(|id| !id.trim().is_empty())
+        && crate::app_lookup::valid_bundle(bundle)
+}
+
 /// Validate explicit bundles against this target, never a different locally
 /// attached phone. Inventory is a preflight read, not a launch attempt.
 async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Result<(), Response> {
@@ -23074,6 +23087,12 @@ async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Res
     }));
     if state.device_udid.is_none() && state.simulator.is_none() {
         return Err(unavailable());
+    }
+    if external_launch_without_inventory(
+        state, bundle, std::env::var("IPHONE_USE_LAUNCH_PREFLIGHT").ok().as_deref(),
+    ) {
+        tracing::info!("external runner launch: installation check explicitly disabled");
+        return Ok(());
     }
     let inventory = match tokio::time::timeout(std::time::Duration::from_secs(3),
         installed_inventory(state, false, APP_LOOKUP_INVENTORY_MAX_AGE)).await {
@@ -34331,6 +34350,30 @@ mod tests {
                 assert!(state.runner_lifecycle.is_reconnecting());
                 assert!(state.runner_lifecycle.finish_reconnecting(token));
             }
+        });
+    }
+
+    #[test]
+    fn external_launch_preflight_requires_an_explicit_setting_and_target() {
+        block(async {
+            let mut state = readiness_state_with_runner("http://127.0.0.1:1");
+            let state = Arc::get_mut(&mut state).unwrap();
+            let bundle = "com.example.notes";
+            state.device_udid = Some("fixture".into());
+            assert!(!external_launch_without_inventory(state, bundle, Some("0")));
+            state.managed_runner = false;
+            state.managed_runner_pending = false;
+            for choice in [None, Some("1"), Some("typo")] {
+                assert!(!external_launch_without_inventory(state, bundle, choice));
+            }
+            assert!(external_launch_without_inventory(state, bundle, Some("0")));
+            assert!(external_launch_without_inventory(state, bundle, Some("off")));
+            assert!(!external_launch_without_inventory(state, "bad id", Some("off")));
+            state.managed_runner_pending = true;
+            assert!(!external_launch_without_inventory(state, bundle, Some("off")));
+            state.managed_runner_pending = false;
+            state.device_udid = None;
+            assert!(!external_launch_without_inventory(state, bundle, Some("off")));
         });
     }
 

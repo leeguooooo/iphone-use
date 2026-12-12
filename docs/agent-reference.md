@@ -2208,3 +2208,7 @@ or filling credentials. An explicit item must still match the app on screen.
 marker). These diagnostics identify what blocked autofill without returning
 field labels or values. Off-screen password fields still count, so a password
 change cannot be mistaken for an existing-account login.
+
+### External WDA on iOS 15 and 16
+
+If CoreDevice cannot list apps on an older phone, set `IPHONE_USE_LAUNCH_PREFLIGHT=0` (or `off`) **on the daemon** and restart that daemon. Only an explicitly targeted physical phone with an unmanaged runner accepts this setting. For an explicit `launch_app` bundle on that target, installation is unchecked and the runner decides the result. Use only bundle IDs you have verified. Name lookup, simulator checks, managed runners and `GET /agent/apps` are unchanged. Unset the variable to restore preflight.
