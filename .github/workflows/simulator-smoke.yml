@@ -126,7 +126,7 @@ jobs:
           test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = '18.2'
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; explicit stable toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; explicit stable toolchain
         with:
           toolchain: stable
 
@@ -282,7 +282,7 @@ jobs:
       - name: Check stdio pending-request and journal behavior
         run: python3 -I scripts/test-mcp-probe-peer.py
       - if: ${{ inputs.capture_mcp }}
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
       - if: ${{ inputs.capture_mcp }}

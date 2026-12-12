@@ -1,6 +1,6 @@
 [package]
 name = "core"
-version = "0.31.4"
+version = "0.31.5"
 edition = "2021"
 license-file = "../../LICENSE"
 
