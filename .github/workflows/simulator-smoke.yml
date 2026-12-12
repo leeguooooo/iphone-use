@@ -146,6 +146,11 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Keep Cargo downloads separate from other repositories on build
+        if: runner.environment == 'self-hosted'
+        run: |
+          mkdir -p "$HOME/.cache/iphone-use/cargo"
+          echo "CARGO_HOME=$HOME/.cache/iphone-use/cargo" >> "$GITHUB_ENV"
       - name: Cache Rust build artefacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
