@@ -35,6 +35,8 @@ jobs:
       # Everything rust-cache hashes into its key must match pr-checks.yml.
       CARGO_TERM_COLOR: always
       RUST_TOOLCHAIN: 1.96.0
+      # Scope rustup to this job even when another runner changes the default.
+      RUSTUP_TOOLCHAIN: 1.96.0
       DEVELOPER_DIR: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && '/Applications/Xcode.app/Contents/Developer' || '/Applications/Xcode_16.2.app/Contents/Developer' }}
       IPHONE_USE_URL: http://127.0.0.1:1
     steps:

@@ -85,6 +85,9 @@ jobs:
       # main-cache.yml warms the cache with the same version.
       # TODO: bump this with the toolchain, fixing what the new lints find.
       RUST_TOOLCHAIN: 1.96.0
+      # Scope rustup to this job even when another runner changes the default.
+      RUSTUP_TOOLCHAIN: 1.96.0
+      CARGO_BUILD_JOBS: "2"
       DEVELOPER_DIR: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && '/Applications/Xcode.app/Contents/Developer' || '/Applications/Xcode_16.2.app/Contents/Developer' }}
       # Nothing in this job may drive a phone or a Mirroring window: no device
       # is attached, and reaching for one would hang rather than fail. Point
