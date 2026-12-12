@@ -69,6 +69,9 @@ developer's other apps; a self-hosted relay can point at your own identity provi
   Mac the addresses where its iphone-use answers (local network addresses, its relay address, and a
   public address if you set one). While you offer your screen to your own devices it also holds that
   share's id and a one-time public key. It never holds a key that decrypts anything, and no tokens.
+- When pairing a Mac through a relay, the HTTPS connection terminates there. The relay operator
+  can see the account access token in transit and could use it to pair with that Mac. Use a relay
+  you trust. Phone-to-phone viewing uses separately negotiated encryption keys.
 - The app keeps your sign-in tokens in the iOS Keychain on this device.
 - **Signing out** removes this device from the list. A device that is not seen for 90 days is removed.
 - **Delete Account** (Settings › Account) deletes the account at the account service, in every app
