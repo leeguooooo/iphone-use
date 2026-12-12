@@ -11231,6 +11231,7 @@ async fn runner_control_with_client(
     use std::sync::atomic::Ordering;
     w.activity_rebound_rect=None;
     let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let before_action = w.last_post();
     let r: anyhow::Result<()> = match typ {
         "tap" if v.get("label").is_some() => {
             let Some(label) = v
@@ -11530,7 +11531,7 @@ async fn runner_control_with_client(
         "keyboard_dismiss_only" => w.dismiss_keyboard_only().await,
         "home" => match w.press_home().await {
             Ok(()) => Ok(()),
-            Err(error) => match hardware_home_fallback(w, &error, detail).await {
+            Err(error) => match hardware_home_fallback(w, before_action, dispatch_allowed, &error, detail).await {
                 Some(outcome) => return outcome,
                 None => Err(error),
             },
@@ -11539,7 +11540,7 @@ async fn runner_control_with_client(
         "shortcut" => match v.get("name").and_then(|n| n.as_str()) {
             Some("home") => match w.press_home().await {
                 Ok(()) => Ok(()),
-                Err(error) => match hardware_home_fallback(w, &error, detail).await {
+                Err(error) => match hardware_home_fallback(w, before_action, dispatch_allowed, &error, detail).await {
                     Some(outcome) => return outcome,
                     None => Err(error),
                 },
@@ -11733,15 +11734,24 @@ async fn hardware_press(
     }
 }
 
-/// The runner's Home failed: press it through the hardware bridge, if this
-/// phone has one. Home is idempotent, so pressing it again after an unknown
-/// runner outcome cannot do anything the caller did not ask for. `None`: no
-/// bridge, or it did not press either; the runner's error stands.
+/// Two closely spaced Home presses can open the app switcher. Never send
+/// another Home when the first press might have reached the phone.
+fn home_fallback_allowed(dispatched: bool, error: &anyhow::Error) -> bool {
+    !dispatched || error_never_reached_runner(error)
+}
+
 async fn hardware_home_fallback(
     w: &mut crate::runner::RunnerClient,
+    before_action: Option<std::time::Instant>,
+    dispatch_allowed: Option<&(dyn Fn() -> bool + Sync)>,
     error: &anyhow::Error,
     detail: &mut Option<serde_json::Value>,
 ) -> Option<RunnerControlOutcome> {
+    if !home_fallback_allowed(w.last_post() != before_action, error)
+        || dispatch_allowed.is_some_and(|allowed| !allowed())
+    {
+        return None;
+    }
     let instance = &crate::instance::current().name;
     crate::hid::backend::configured(instance)?;
     let pressed = crate::hid::backend::press_tracked(instance, crate::hid::backend::Press::Home, || w.mark_screen_mutation(true)).await;
@@ -11773,6 +11783,13 @@ fn home_fallback_outcome(
 #[cfg(test)]
 mod hardware_home_fallback_tests {
     use super::*;
+
+    #[test]
+    fn a_timed_out_home_does_not_trigger_a_second_press() {
+        let timeout = anyhow::anyhow!("POST /wda/pressButton home: timed out");
+        assert!(!home_fallback_allowed(true, &timeout));
+        assert!(home_fallback_allowed(false, &timeout));
+    }
 
     #[test]
     fn a_bridge_press_stands_in_for_the_runner_and_says_so() {

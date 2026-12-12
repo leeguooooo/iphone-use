@@ -30,7 +30,8 @@ for what the runner cannot do, so the phone needs no setting changed:
   opens the App Switcher with two Home key presses about 150 ms apart; the
   runner then reads the cards and taps one. Without a bridge it is refused
   with `needs_hardware_bridge`.
-- When the runner's Home press fails, Home is pressed through the bridge
+- When the runner fails before sending Home, the bridge can press it instead.
+  A missing reply after dispatch never triggers a second press
   (the reply says `"via":"hardware"`).
 
 `/agent/status` names the configured bridge in `hardware` (`android`,
