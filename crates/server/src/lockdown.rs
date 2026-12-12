@@ -755,7 +755,7 @@ impl PairRecord {
             "RSA PRIVATE KEY" => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(key)),
             other => bail!("unsupported host private key type {other:?}"),
         };
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::transport_provider());
         let verifier = Arc::new(PinnedDevice {
             certificate: device_cert,
             provider: provider.clone(),
@@ -1144,7 +1144,7 @@ mod tests {
     fn the_verifier_accepts_only_the_pinned_device_certificate() {
         let verifier = PinnedDevice {
             certificate: b"device-cert".to_vec(),
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(crate::transport_provider()),
         };
         let name = rustls::pki_types::ServerName::try_from("lockdown").unwrap();
         let now = rustls::pki_types::UnixTime::now();
