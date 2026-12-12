@@ -106,24 +106,40 @@ jobs:
   smoke:
     if: ${{ !inputs.capture_probe_only && !inputs.capture_mcp && !inputs.collect_probe_only && !inputs.selector_probe_only && !inputs.wait_probe_only && !inputs.tap_guard_probe_only && !inputs.tap_identity_guard_probe_only && !inputs.state_probe_only && !inputs.literal_id_probe_only && !inputs.ordinal_probe_only && !inputs.input_probe_only }}
     name: Simulator end to end
-    runs-on: macos-15
+    # Never send a fork PR to a persistent office runner.
+    runs-on: ${{ (github.repository == 'leeguooooo/iphone-use' && vars.SELF_HOSTED_RUNNER == 'build' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","build"]') || 'macos-15' }}
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
-      DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
+      CARGO_BUILD_JOBS: "2"
+      IPU_SMOKE_INSTANCE: ci-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Select the installed simulator SDK
+        run: |
+          if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
+            echo "SIM_RUNTIME=com.apple.CoreSimulator.SimRuntime.iOS-27-2" >> "$GITHUB_ENV"
+          else
+            echo "DEVELOPER_DIR=/Applications/Xcode_16.2.app/Contents/Developer" >> "$GITHUB_ENV"
+            echo "SIM_RUNTIME=com.apple.CoreSimulator.SimRuntime.iOS-18-2" >> "$GITHUB_ENV"
+          fi
       - name: Ensure iOS 18.2 runtime
+        if: runner.environment != 'self-hosted'
         timeout-minutes: 15
         run: bash scripts/ensure-simulator-runtime.sh com.apple.CoreSimulator.SimRuntime.iOS-18-2 18.2 "$RUNNER_TEMP/pinned-runtime-18.2"
       - name: Verify Xcode and Simulator SDK
         run: |
           set -euo pipefail
           xcodebuild -version
-          test "$(xcodebuild -version | head -1)" = 'Xcode 16.2'
-          test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = '18.2'
+          if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+            test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = 27.2
+          else
+            test "$(xcodebuild -version | head -1)" = 'Xcode 16.2'
+            test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = '18.2'
+          fi
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; explicit stable toolchain
@@ -143,7 +159,7 @@ jobs:
           xcodebuild -version
           xcrun simctl list runtimes
           name="ipu-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          sim=$(xcrun simctl create "$name" com.apple.CoreSimulator.SimDeviceType.iPhone-15 com.apple.CoreSimulator.SimRuntime.iOS-18-2)
+          sim=$(xcrun simctl create "$name" com.apple.CoreSimulator.SimDeviceType.iPhone-15 "$SIM_RUNTIME")
           python3 -c 'import sys,uuid; uuid.UUID(sys.argv[1])' "$sim"
           echo "udid=$sim" >> "$GITHUB_OUTPUT"
           echo "name=$name" >> "$GITHUB_OUTPUT"
@@ -170,10 +186,8 @@ jobs:
           module.cleanup_owned_simulator(os.environ['OWNED_SIM'],os.environ['OWNED_NAME'],dict(os.environ),out)
           PY
 
-      - name: Candidate selector oracle on iOS 18.2
+      - name: Candidate selector oracle on the selected runtime
         timeout-minutes: 15
-        env:
-          DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
         run: |
           set -euo pipefail
           xcodebuild -project runner/IPhoneUseRunner/IPhoneUseRunner.xcodeproj \
@@ -185,13 +199,11 @@ jobs:
             --daemon "$GITHUB_WORKSPACE/target/release/iphone-use" \
             --mcp "$GITHUB_WORKSPACE/target/release/iphone-use-mcp" \
             --runner-source "$GITHUB_WORKSPACE/runner" --xctestrun "$recipe" \
-            --runtime com.apple.CoreSimulator.SimRuntime.iOS-18-2 \
+            --runtime "$SIM_RUNTIME" \
             --out "$RUNNER_TEMP/candidate-selector-proof"
 
-      - name: Candidate blind selector fixture on iOS 18.2
+      - name: Candidate blind selector fixture on the selected runtime
         timeout-minutes: 15
-        env:
-          DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
         run: |
           set -euo pipefail
           recipe=$(python3 -c 'import os; from pathlib import Path; p=list((Path(os.environ["RUNNER_TEMP"])/"selector-runner/Build/Products").glob("*.xctestrun")); assert len(p)==1,p; print(p[0])')
@@ -199,11 +211,23 @@ jobs:
             --daemon "$GITHUB_WORKSPACE/target/release/iphone-use" \
             --mcp "$GITHUB_WORKSPACE/target/release/iphone-use-mcp" \
             --runner-source "$GITHUB_WORKSPACE/runner" --xctestrun "$recipe" \
-            --runtime com.apple.CoreSimulator.SimRuntime.iOS-18-2 \
+            --runtime "$SIM_RUNTIME" \
             --out "$RUNNER_TEMP/candidate-agent-selector-proof"
 
+      - name: Retain simulator evidence on the private runner
+        if: always() && runner.environment == 'self-hosted'
+        run: |
+          set -eu
+          umask 077
+          dest="$HOME/.ci-artifacts/iphone-use/$IPU_SMOKE_INSTANCE"
+          mkdir -p "$dest"
+          for item in "$RUNNER_TEMP"/candidate-{agent-,}selector-proof "$RUNNER_TEMP/selector-runner-build.log" \
+                      "$HOME/.iphone-use/instances/$IPU_SMOKE_INSTANCE"/{gesture-acceptance,value-read}; do
+            if [[ -e "$item" ]]; then cp -R "$item" "$dest/"; fi
+          done
+
       - name: Preserve candidate blind fixture evidence
-        if: always()
+        if: always() && runner.environment != 'self-hosted'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: candidate-agent-selector-oracle
@@ -217,7 +241,7 @@ jobs:
             ${{ runner.temp }}/candidate-agent-selector-proof/conformance/*/*.json
 
       - name: Preserve candidate selector evidence
-        if: always()
+        if: always() && runner.environment != 'self-hosted'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: candidate-selector-oracle
@@ -234,29 +258,29 @@ jobs:
       - name: Logs
         if: always()
         run: |
-          for f in ~/.iphone-use/instances/ci-sim/simulator-runner.log \
-                   ~/.iphone-use/instances/ci-sim/simulator-daemon.log; do
+          for f in "$HOME/.iphone-use/instances/$IPU_SMOKE_INSTANCE"/simulator-runner.log \
+                   "$HOME/.iphone-use/instances/$IPU_SMOKE_INSTANCE"/simulator-daemon.log; do
             [ -f "$f" ] && { echo "== $f"; tail -120 "$f"; }
           done
-          ls -1 ~/.iphone-use/instances/ci-sim/ 2>/dev/null || true
+          ls -1 "$HOME/.iphone-use/instances/$IPU_SMOKE_INSTANCE"/ 2>/dev/null || true
 
       - name: Preserve independent gesture evidence
-        if: always()
+        if: always() && runner.environment != 'self-hosted'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: simulator-gesture-evidence
           include-hidden-files: true
           if-no-files-found: ignore
           path: |
-            ~/.iphone-use/instances/ci-sim/value-read/result.json
-            ~/.iphone-use/instances/ci-sim/value-read/mcp.log
-            ~/.iphone-use/instances/ci-sim/value-read/fixture-build.log
-            ~/.iphone-use/instances/ci-sim/gesture-acceptance/**/result.json
-            ~/.iphone-use/instances/ci-sim/gesture-acceptance/**/*.png
-            ~/.iphone-use/instances/ci-sim/gesture-acceptance/**/flow.log
-            ~/.iphone-use/instances/ci-sim/gesture-acceptance/fixture-build.log
-            ~/.iphone-use/instances/ci-sim/gesture-acceptance/**/*.xml
-            ~/.iphone-use/instances/ci-sim/gesture-acceptance/**/trace.ndjson
+            ~/.iphone-use/instances/${{ env.IPU_SMOKE_INSTANCE }}/value-read/result.json
+            ~/.iphone-use/instances/${{ env.IPU_SMOKE_INSTANCE }}/value-read/mcp.log
+            ~/.iphone-use/instances/${{ env.IPU_SMOKE_INSTANCE }}/value-read/fixture-build.log
+            ~/.iphone-use/instances/${{ env.IPU_SMOKE_INSTANCE }}/gesture-acceptance/**/result.json
+            ~/.iphone-use/instances/${{ env.IPU_SMOKE_INSTANCE }}/gesture-acceptance/**/*.png
+            ~/.iphone-use/instances/${{ env.IPU_SMOKE_INSTANCE }}/gesture-acceptance/**/flow.log
+            ~/.iphone-use/instances/${{ env.IPU_SMOKE_INSTANCE }}/gesture-acceptance/fixture-build.log
+            ~/.iphone-use/instances/${{ env.IPU_SMOKE_INSTANCE }}/gesture-acceptance/**/*.xml
+            ~/.iphone-use/instances/${{ env.IPU_SMOKE_INSTANCE }}/gesture-acceptance/**/trace.ndjson
 
   system_capture_probe:
     if: ${{ inputs.capture_probe_only || inputs.capture_mcp }}
