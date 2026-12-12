@@ -436,7 +436,7 @@ pub fn observed(json: &Value) -> Option<String> {
         head.push_str(&format!(" · settle {reason} {waited}ms"));
     }
     if json.get("no_visible_change") == Some(&Value::Bool(true)) {
-        head.push_str(" · NO VISIBLE CHANGE");
+        head.push_str(" · NO VISIBLE CHANGE (delivery alone does not prove the intended effect; verify before repeating)");
     }
     let no_scroll_progress = json.get("no_scroll_progress") == Some(&Value::Bool(true));
     if no_scroll_progress {

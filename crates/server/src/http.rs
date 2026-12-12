@@ -1515,6 +1515,7 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/agent/input", post(agent_input))
         .route("/agent/actions", post(agent_actions))
         .route("/agent/screenshot", get(agent_screenshot))
+        .route("/agent/ocr", get(agent_screen_text))
         .route("/agent/mjpeg", get(agent_mjpeg))
         .route("/agent/h264", get(agent_h264))
         .route("/agent/h264/keyframe", post(agent_h264_keyframe))
@@ -3030,7 +3031,7 @@ fn runner_death_hint(reason: &str) -> &'static str {
         // Named in likelihood order from what has actually caused this in the
         // field; the daemon cannot see which of them fired.
         "session_severed" => {
-            "the device runner still answers but its test session was torn down — a WARP/VPN reconnect, Mac sleep, or a phone lock does this; restart the direct device service, and if WARP is on, exclude the CoreDevice tunnel"
+            "the runner answers but its action probe failed. This can happen in a full-screen game or after a WARP/VPN reconnect, Mac sleep or phone lock. For an unlocked screen try read-only phone_ocr or phone_screenshot. If reads fail, foreground the Home Screen manually and check phone_status before restarting the service"
         }
         "unreachable" => {
             "the device runner stopped answering entirely — the runner exited, the 8100/9100 relay died, or the phone's Wi-Fi address changed; run iphone-use doctor, then iphone-use setup"
@@ -4716,8 +4717,8 @@ fn human_next_step(
             "idle_release" => ("连接已按空闲规则暂停，下次操作会自动恢复", "Paused after inactivity; the next action restarts it"),
             "device_locked" => ("手机锁屏了，请解锁并保持亮屏", "The phone locked — unlock it and keep it awake"),
             "session_severed" => (
-                "连接被中断（常见于 WARP/VPN 重连、Mac 睡眠或手机锁屏），点「连接手机」重新连接",
-                "The connection was cut (WARP/VPN reconnect, Mac sleep or phone lock) — choose Connect to reconnect",
+                "设备服务在线但操作探测失败。全屏应用下可先在手机上退回主屏再检查，仍失败时重新连接",
+                "The runner answers but its action probe failed. Leave the full-screen app and recheck before reconnecting",
             ),
             _ => (
                 "设备 runner 没有响应，点「连接手机」重新连接；还不行就运行 iphone-use doctor",
@@ -7969,6 +7970,7 @@ fn devicectl_uninstall(udid: Option<&str>, bundle: &str) -> Result<(), Devicectl
 #[cfg(target_os = "macos")]
 fn devicectl_installed_apps(
     udid: Option<&str>,
+    preflight: bool,
 ) -> Result<(String, serde_json::Value), DevicectlError> {
     let device = match udid {
         Some(u) => u.to_string(),
@@ -7981,11 +7983,11 @@ fn devicectl_installed_apps(
     let run = |args: &[&str], out: &std::path::Path| -> Result<(), DevicectlError> {
         let mut command = std::process::Command::new("xcrun");
         command
-            .args(["devicectl", "--quiet", "--timeout", "20"])
+            .args(["devicectl", "--quiet", "--timeout", if preflight { "2" } else { "20" }])
             .args(args)
             .args(["--device", &device, "--json-output"])
             .arg(out);
-        let output = run_child_with_deadline(&mut command, std::time::Duration::from_secs(30))?;
+        let output = run_child_with_deadline(&mut command, std::time::Duration::from_secs(if preflight { 3 } else { 30 }))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -7995,7 +7997,7 @@ fn devicectl_installed_apps(
         }
     };
     run(&["device", "info", "apps", "--include-all-apps"], &apps_out)?;
-    let details_ok = run(&["device", "info", "details"], &details_out).is_ok();
+    let details_ok = !preflight && run(&["device", "info", "details"], &details_out).is_ok();
     let apps_json = std::fs::read_to_string(&apps_out)
         .map_err(|e| DevicectlError::Failed(format!("read devicectl apps output: {e}")))?;
     let details_json = details_ok
@@ -12807,6 +12809,62 @@ async fn with_scroll_alert_detail(
     Response::from_parts(parts, Body::from(body.to_string()))
 }
 
+/// A managed phone with a reachable runner but a broken XCTest session can
+/// still launch an installed bundle through CoreDevice. Select this transport
+/// before sending anything: never repeat a launch after a missing reply.
+#[cfg(target_os = "macos")]
+fn recovery_launch_target<'a>(state: &'a AppState, value: &serde_json::Value) -> Option<&'a str> {
+    if value["type"] != "launch_app" || !state.managed_runner || state.managed_runner_pending
+        || state.simulator.is_some() || state.runner_actionable.load(std::sync::atomic::Ordering::Acquire)
+        || !value["bundle"].as_str().is_some_and(|bundle| !bundle.starts_with('-') && crate::app_lookup::valid_bundle(bundle))
+    {
+        return None;
+    }
+    let health = *recover(state.runner_health.lock());
+    if !health.up || health.actionable || health.locked == Some(true) { return None; }
+    state.device_udid.as_deref().filter(|id| id.len() >= 16 && id.len() <= 64
+        && id.as_bytes()[0].is_ascii_hexdigit() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+}
+
+async fn selected_agent_action(
+    w: &mut crate::runner::RunnerClient,
+    state: &AppState,
+    value: &serde_json::Value,
+    detail: &mut Option<serde_json::Value>,
+    deadline: tokio::time::Instant,
+    dispatch_allowed: Option<&(dyn Fn() -> bool + Sync)>,
+    input_scope: Option<&crate::input_continuation::Scope>,
+) -> RunnerControlOutcome {
+    #[cfg(target_os = "macos")]
+    if let Some(udid) = recovery_launch_target(state, value) {
+        let allowed = || tokio::time::Instant::now() < deadline
+            && dispatch_allowed.is_some_and(|check| check());
+        if !allowed() { return RunnerControlOutcome::NotSent; }
+        let probe = tokio::time::timeout(std::time::Duration::from_secs(2), w.locked_unattached()).await;
+        if !matches!(probe, Ok(Ok(false))) {
+            return RunnerControlOutcome::Refused("unlock_unconfirmed",
+                "No launch sent. Check the lock state on the phone before retrying.");
+        }
+        let mut command = tokio::process::Command::new("/usr/bin/xcrun");
+        command.args(["devicectl", "--quiet", "--timeout", "8", "device", "process", "launch", "--device", udid]);
+        if value["fresh"] == true { command.arg("--terminate-existing"); }
+        command.arg(value["bundle"].as_str().unwrap_or_default())
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()).kill_on_drop(true);
+        if !allowed() { return RunnerControlOutcome::NotSent; }
+        crate::timing::admit_hardware_mutation().await;
+        if !allowed() { return RunnerControlOutcome::NotSent; }
+        let Ok(mut child) = command.spawn() else { return RunnerControlOutcome::NotSent };
+        w.mark_screen_mutation(true);
+        *detail = Some(serde_json::json!({"via":"devicectl","foreground_verified":false}));
+        return match tokio::time::timeout_at(deadline, child.wait()).await {
+            Ok(Ok(status)) if status.success() => RunnerControlOutcome::Applied,
+            _ => RunnerControlOutcome::Failed,
+        };
+    }
+    direct_agent_action(w, &state.runner_actionable, value, detail, deadline, dispatch_allowed, input_scope).await
+}
+
 /// Execute one Direct agent action exactly once.
 ///
 /// Locator and geometry reads may precede the mutation, but once a mutating runner
@@ -15522,9 +15580,9 @@ async fn agent_actions_scoped(
                             };
                         }
                         let action_mark = w.last_post();
-                        let outcome = direct_agent_action(
+                        let outcome = selected_agent_action(
                             &mut w,
-                            &state.runner_actionable,
+                            &state,
                             action,
                             &mut step_detail,
                             batch_deadline,
@@ -18359,9 +18417,9 @@ async fn agent_input_inner(
                 };
             }
             let action_mark = client.last_post();
-            let outcome = direct_agent_action(
+            let outcome = selected_agent_action(
                 &mut client,
-                &state.runner_actionable,
+                &state,
                 &value,
                 &mut detail,
                 agent_runner_deadline,
@@ -22776,7 +22834,7 @@ async fn installed_inventory(
     #[cfg(target_os = "macos")]
     let result = {
         let udid = state.device_udid.clone();
-        tokio::task::spawn_blocking(move || devicectl_installed_apps(udid.as_deref()))
+        tokio::task::spawn_blocking(move || devicectl_installed_apps(udid.as_deref(), false))
             .await
             .unwrap_or_else(|e| Err(DevicectlError::Failed(format!("join error: {e}"))))
     };
@@ -23151,13 +23209,41 @@ fn external_launch_without_inventory(state: &AppState, bundle: &str, option: Opt
         && crate::app_lookup::valid_bundle(bundle)
 }
 
+/// On a cold managed phone a device-details query can outlive the launch
+/// budget. Read only the app list and never overwrite the richer apps cache.
+async fn launch_inventory_read(state: &AppState, refresh: bool) -> Result<serde_json::Value, InventoryFailure> {
+    #[cfg(target_os = "macos")]
+    if let Some(id) = state.device_udid.as_ref().filter(|_| state.managed_runner && state.simulator.is_none()) {
+        if !refresh {
+            if let Some(body) = crate::apps::cache_get_within(id, APP_LOOKUP_INVENTORY_MAX_AGE) {
+                return Ok(body);
+            }
+        }
+        let target = id.clone();
+        return tokio::task::spawn_blocking(move || devicectl_installed_apps(Some(&target), true))
+            .await.map_err(|_| InventoryFailure::Unavailable("inventory worker failed".into()))?
+            .map(|(_, body)| body).map_err(|_| InventoryFailure::Unavailable("CoreDevice inventory unavailable".into()));
+    }
+    installed_inventory(state, refresh, APP_LOOKUP_INVENTORY_MAX_AGE).await
+}
+
+/// Retry the read once only after a completed transient failure. A timeout can
+/// leave a blocking devicectl process running, so never launch a concurrent copy.
+async fn launch_inventory<F, Fut>(managed: bool, mut read: F) -> Result<serde_json::Value, InventoryFailure>
+where F: FnMut(bool) -> Fut, Fut: std::future::Future<Output = Result<serde_json::Value, InventoryFailure>> {
+    match read(false).await {
+        Err(InventoryFailure::Unavailable(_)) if managed => read(true).await,
+        result => result,
+    }
+}
+
 /// Validate explicit bundles against this target, never a different locally
 /// attached phone. Inventory is a preflight read, not a launch attempt.
 async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Result<(), Response> {
     let unavailable = || json_response(StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({
         "ok": false, "error": "app_inventory_unavailable", "bundle": bundle,
         "outcome": "not_sent", "retry_safe": true, "installation_checked": false,
-        "hint": "No launch was sent. Configure this daemon's target, then refresh its installed-app list with GET /agent/apps?refresh=1 before retrying."
+        "hint": "No launch was sent. Check the selected target and GET /agent/apps?refresh=1. This preflight did not open or dismiss Spotlight. If Spotlight was already open, verify the foreground before continuing."
     }));
     if state.device_udid.is_none() && state.simulator.is_none() {
         return Err(unavailable());
@@ -23168,8 +23254,9 @@ async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Res
         tracing::info!("external runner launch: installation check explicitly disabled");
         return Ok(());
     }
-    let inventory = match tokio::time::timeout(std::time::Duration::from_secs(3),
-        installed_inventory(state, false, APP_LOOKUP_INVENTORY_MAX_AGE)).await {
+    let managed = state.managed_runner && state.simulator.is_none() && state.device_udid.is_some();
+    let inventory = match tokio::time::timeout(std::time::Duration::from_secs(if managed { 6 } else { 3 }),
+        launch_inventory(managed, |refresh| launch_inventory_read(state, refresh))).await {
         Ok(Ok(body)) => body,
         _ => return Err(unavailable()),
     };
@@ -25202,6 +25289,60 @@ impl From<&str> for OcrFailure {
 fn png_width(bytes: &[u8]) -> Option<u32> {
     (bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR")
         .then(|| u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]))
+}
+
+/// Capture independently of the AX tree. The privacy epoch covers both the
+/// capture and Vision processing, including publication after cancellation.
+async fn agent_screen_text(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(refused) = auth_refusal(agent_auth(&state, &headers)) { return refused; }
+    let generation = state.privacy_epoch.load(std::sync::atomic::Ordering::Acquire);
+    let work = async {
+        let reservation = match crate::ocr::reserve_background() {
+            Ok(value) => value,
+            Err(_) => return agent_error(StatusCode::SERVICE_UNAVAILABLE, "ocr_busy", "A previous OCR read is still running."),
+        };
+        let shot = agent_screenshot_capture(State(state.clone()), headers, Query(ScreenshotQuery {
+            max_side: Some(OCR_MAX_SIDE), fresh: Some("1".into()), ..Default::default()
+        })).await;
+        if !shot.status().is_success() { return shot; }
+        if shot.headers().contains_key("x-capture-redacted") {
+            return agent_error(StatusCode::CONFLICT, "capture_redacted", "The app hides this screen from capture.");
+        }
+        let bad = || agent_error(StatusCode::BAD_GATEWAY, "ocr_capture_invalid", "No usable PNG was captured.");
+        let Ok(png) = axum::body::to_bytes(shot.into_body(), 64 << 20).await else { return bad() };
+        let Some(w) = png_width(&png).filter(|w| *w > 0) else { return bad() };
+        let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        if h == 0 { return bad(); }
+        let task = crate::ocr::recognize_background(reservation, png.to_vec(), 1.0);
+        match tokio::time::timeout(ELEMENTS_OCR_TIMEOUT, task).await {
+            Ok(Ok(rows)) => json_response(StatusCode::OK, normalized_ocr(rows, w, h)),
+            Ok(Err(_)) => agent_error(StatusCode::SERVICE_UNAVAILABLE, "ocr_unavailable", "Local Vision OCR failed or is unavailable."),
+            Err(_) => agent_error(StatusCode::GATEWAY_TIMEOUT, "ocr_timeout", "Vision is still processing the image."),
+        }
+    };
+    let result = unless_private(&state.private_until, &state.privacy_epoch, generation, work).await
+        .unwrap_or_else(|| agent_error(StatusCode::LOCKED, "screen_privacy_changed", "Screen read cancelled."));
+    finish_private_read(&state, generation, result)
+}
+
+fn normalized_ocr(rows: Vec<crate::ocr::OcrRow>, width: u32, height: u32) -> serde_json::Value {
+    let mut out = Vec::new();
+    let mut budget = 16_384usize;
+    let mut truncated = false;
+    for row in rows {
+        let [x, y, w, h] = row.rect;
+        if !row.rect.iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 { continue; }
+        let unit = |n: f64, side: u32| (n / f64::from(side)).clamp(0.0, 1.0);
+        let (left, right) = (unit(x, width), unit(x + w, width));
+        let (top, bottom) = (unit(y, height), unit(y + h, height));
+        if left >= right || top >= bottom { continue; }
+        if out.len() == 100 || row.text.len() > budget { truncated = true; break; }
+        budget -= row.text.len();
+        out.push(serde_json::json!({"text":row.text,"confidence":row.confidence,
+            "x":(left+right)/2.0,"y":(top+bottom)/2.0,"rect":[left,top,right-left,bottom-top]}));
+    }
+    serde_json::json!({"ok":true,"source":"vision","width":width,"height":height,
+        "coordinates":"normalized_top_left","rows":out,"truncated":truncated})
 }
 
 /// Vision OCR of a fresh screenshot, as element-shaped rows in points.
@@ -34449,6 +34590,65 @@ mod tests {
             state.device_udid = None;
             assert!(!external_launch_without_inventory(state, bundle, Some("off")));
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn degraded_launch_is_limited_to_targeted_managed_unlocked_phones() {
+        block(async {
+            use std::sync::atomic::Ordering;
+            let mut state = readiness_state_with_runner("http://127.0.0.1:1");
+            let state = Arc::get_mut(&mut state).unwrap();
+            let launch = serde_json::json!({"type":"launch_app","bundle":"example.fixture"});
+            state.device_udid = Some("00000000-0000000000000000".into());
+            state.managed_runner_pending = false;
+            state.runner_actionable.store(false, Ordering::Release);
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {up:true,actionable:false,locked:Some(false)};
+            assert!(recovery_launch_target(state,&launch).is_some());
+            assert!(recovery_launch_target(state,&serde_json::json!({"type":"tap","bundle":"example.fixture"})).is_none());
+            state.managed_runner = false;
+            assert!(recovery_launch_target(state,&launch).is_none());
+            state.managed_runner = true;
+            recover(state.runner_health.lock()).locked = Some(true);
+            assert!(recovery_launch_target(state,&launch).is_none());
+            recover(state.runner_health.lock()).locked = Some(false);
+            state.runner_actionable.store(true, Ordering::Release);
+            assert!(recovery_launch_target(state,&launch).is_none());
+        });
+    }
+
+    #[test]
+    fn launch_refreshes_once_after_unavailable_only_on_a_managed_phone() {
+        block(async {
+            for managed in [true,false] {
+                let mut calls = Vec::new();
+                let result = launch_inventory(managed, |refresh| {
+                    calls.push(refresh);
+                    std::future::ready(if refresh { Ok(serde_json::json!({"ok":true})) }
+                        else { Err(InventoryFailure::Unavailable("transient".into())) })
+                }).await;
+                assert_eq!(result.is_ok(), managed);
+                assert_eq!(calls, if managed { vec![false,true] } else { vec![false] });
+            }
+            let mut calls = 0;
+            let result = launch_inventory(true, |_| {
+                calls += 1;
+                std::future::ready(Err(InventoryFailure::TargetRequired(2)))
+            }).await;
+            assert!(result.is_err());
+            assert_eq!(calls, 1);
+        });
+    }
+
+    #[test]
+    fn ocr_centres_use_capture_dimensions_and_clip_at_the_edge() {
+        let rows = vec![crate::ocr::OcrRow { text:"Save".into(), confidence:0.93, rect:[50.,20.,100.,40.] },
+            crate::ocr::OcrRow { text:"off".into(),confidence:0.9,rect:[220.,10.,60.,50.] }];
+        let result = normalized_ocr(rows, 200, 80);
+        assert_eq!(result["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(result["rows"][0]["x"], 0.5);
+        assert_eq!(result["rows"][0]["y"], 0.5);
+        assert_eq!(result["rows"][0]["rect"], serde_json::json!([0.25,0.25,0.5,0.5]));
     }
 
     #[test]

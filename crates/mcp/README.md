@@ -320,14 +320,15 @@ carries a `registry.hint` to save it as a flow, and a failed `phone_flow_run` na
 
 | Tool | Arguments | Description |
 |---|---|---|
-| `phone_status` | — | Query backend, canonical target, `drivable`, device-runner readiness, lifecycle, and recovery hints |
+| `phone_status` | `fields?` | Query backend, canonical target, `drivable`, device-runner readiness, lifecycle, and recovery hints |
 | `phone_capabilities` | — | What this build supports for the configured backend, and whether the phone can be driven now. Read-only: wakes nothing, takes no owner lease |
 | `phone_metrics` | `limit?` | Latest performance aggregates for this client on the selected instance: recorded HTTP calls, p50/p95, batching, unknown outcomes and losses. Default 5 runs per section, max 20, shared 12 KiB row budget; omissions are explicit. No phone connection or lease. |
 | `phone_reconnect` | `wait_secs?` (1–300) | Restart the daemon-managed device runner once; with `wait_secs`, return when drivable, blocked (`setup_blocked_on`) or timed out, else poll `phone_status`; never changes backend or target |
 | `phone_hold` | `secs` | Keep the phone through a bounded human-in-the-loop pause (a PIN, a code): the idle watchdog does not release it for `secs` (0 clears, max 14400) |
 | `phone_release_owner` | — | Release this session's owner lease when the task is done |
 | `phone_login` | `item?`, `user?`, `submit?`, `code_via?`, `code_from?` | Sign the app on screen in from the user's own vault entry (bitwarden-use), inside the daemon; the password never reaches the model |
-| `phone_screenshot` | `max_side?`, `overlay?` | Capture current screen → PNG image content; `overlay=true` draws each interactive element's frame and `phone_elements` index on it |
+| `phone_ocr` | — | Read normalized Vision text boxes from a fresh screenshot, without requesting an accessibility tree or returning an image. |
+| `phone_screenshot` | `max_side?`, `overlay?`, `inline?` | With `inline:false` return only path, width and height. The last eight files per instance are temporary and removed on normal MCP exit. By default capture current screen → PNG image content; `overlay=true` draws each interactive element's frame and `phone_elements` index on it |
 | `phone_instances` | — | List installed local instances and bounded read-only status; never reconnects or claims a phone. |
 | `phone_home_layout` | `page?` | Read all home pages, Dock, folder pages and widget stacks without UI input. `page` selects one zero-based page. Page indexes include hidden/Focus-filtered pages and differ from visible page-control numbers. Grid positions are derived from reported icon order and widget spans; `positions_complete=false` / null positions mean unknown. No pixel coordinates or layout restore. Requires a paired physical target reachable through usbmuxd; obeys private holds. |
 | `phone_elements` | `query?`, `limit?`, `selector?`, `ocr?`, `include_hidden?`, `scope?`, `since?`, `read_mode?`, `max_depth?`, `max_nodes?` | The UI as a flattened element list — prefer over screenshots for reasoning. `query` keeps rows whose label/identifier/value/placeholder contain the text; `limit` caps the rows. Kept rows keep their index and the snapshot, so taps still work. Duplicate targets include normalized `bounds=[x,y,w,h]` in text and `normalized_bounds` in full structured results, derived from returned rect and screen dimensions. `include_hidden=true` expands off-screen/not-drawn rows with original indexes and a `hidden` marker instead of the five-label summary; scroll them into view and read again before acting. The 200-row / 32 KiB text budget still applies. `ocr=auto` adds text read from pixels (Vision) when the tree has no interactive rows, `ocr=force` always; those rows are listed under the tree with `phone_tap` coordinates |
@@ -378,7 +379,7 @@ Every tool carries MCP `annotations`: `readOnlyHint`, `openWorldHint`, and for
 tools that act, `destructiveHint` and `idempotentHint`. Clients that honour
 them can auto-approve the read-only ones and confirm the rest. The read-only
 set is `phone_status`, `phone_capabilities`, `phone_apps`, `phone_screen`,
-`phone_screen_frame`, `phone_screenshot`, `phone_elements`, `phone_home_layout`, `phone_crashes`,
+`phone_screen_frame`, `phone_screenshot`, `phone_ocr`, `phone_elements`, `phone_home_layout`, `phone_crashes`,
 `phone_metrics`, `phone_flow_list` and `phone_flow_info`. `phone_flow_draft` is non-read-only in
 normal discovery because its optional `save_as` writes a new local file. The
 `readonly` profile retains its read-only draft mode: discovery marks it read-only
@@ -416,7 +417,7 @@ programs.** Both describe the same result.
   as JSON. `phone_flow_run` returns `ok · flow X · N steps completed`,
   `FAILED flow X: …` or `UNKNOWN outcome for flow X`, plus outputs, verify and
   diagnosis. `phone_status` and `phone_capabilities` return the JSON itself
-  (cut at 8 KiB). `phone_screenshot` returns an **image** block.
+  (cut at 8 KiB). `phone_screenshot` returns an **image** block by default. Use `phone_status({"fields":["drivable","hint"]})` for compact polling. Missing keys return null.
 * **`structuredContent` is slim by default.** It holds the top-level fields a
   program branches on (`ok`, `outcome`, `retry_safe`, `error`, `failed_step`,
   `completed`, `applied_actions`, `snapshot`, …) and `summary`, which is the

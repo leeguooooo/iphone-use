@@ -142,6 +142,9 @@ done
 case "$IDENTITY" in
     *"Developer ID Application"*)
         SIGN_FLAGS=(--options runtime --timestamp)
+        if [[ -n "${IPHONE_USE_SIGNING_KEYCHAIN:-}" ]]; then
+            SIGN_FLAGS+=(--keychain "$IPHONE_USE_SIGNING_KEYCHAIN")
+        fi
         echo "Developer ID identity: signing with hardened runtime + secure timestamp"
         ;;
     *)

@@ -1282,6 +1282,18 @@ impl DaemonResponse {
             Some(false) => "retry_safe=false".to_string(),
             None => "retry_safe=unknown (do not resend automatically)".to_string(),
         });
+        // Keep the dispatch verdict even in the compact form. Partial text
+        // and batch receipts must retain their per-step recovery details.
+        if matches!(self.error_code(), Some("runner_pre_dispatch_failed" | "outcome_unknown" | "runner_failed_after_dispatch"))
+            && self.outcome().is_some() && self.json.as_ref().is_some_and(|v|
+                ["steps","remaining_text","replacement","app_lifecycle","batch_outcome"].iter().all(|k| v.get(*k).is_none()))
+            && std::env::var("IPHONE_USE_MCP_STRUCTURED").as_deref() != Ok("full")
+        {
+            let hint = self.json.as_ref().and_then(|v| v["hint"].as_str()).unwrap_or(
+                if self.retry_safe() == Some(true) { "Check phone_status before retrying." }
+                else { "Check the screen or receipt. Do not resend automatically." });
+            return format!("{}: {}", parts.join(" "), hint.chars().take(320).collect::<String>());
+        }
         let mut summary = format!("{}: {}", parts.join(" "), self.preview());
         if self.error_code() == Some("target_state_unproven") {
             if let Some(diagnostics) = self.json.as_ref().and_then(crate::compact::target_state_diagnostics) {

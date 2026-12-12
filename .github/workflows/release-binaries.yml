@@ -380,7 +380,11 @@ jobs:
         if: ${{ env.HAS_SIGNING == 'true' }}
         env:
           SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
-        run: bash scripts/sign.sh "$GITHUB_WORKSPACE/iPhoneUse.app"
+        run: |
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            export IPHONE_USE_SIGNING_KEYCHAIN="$HOME/Library/Keychains/build.keychain-db"
+          fi
+          bash scripts/sign.sh "$GITHUB_WORKSPACE/iPhoneUse.app"
 
       # ── Notarize (only when notarization secrets are present) ──────────────
       # Users get Gatekeeper-clean installs without the "damaged app" prompt.

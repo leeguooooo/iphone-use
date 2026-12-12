@@ -500,13 +500,27 @@ extension RunnerTests {
 
   private func inputTarget(_ request: HTTPRequest) throws -> HTTPResponse {
     inputBinding = nil
-    let root = try foregroundTree()
-    guard root.treeComplete else {
-      throw RunnerError.invalidArgument("input_target_tree_incomplete; nothing was sent")
+    func fields(_ root: UINode) throws -> [UINode] {
+      guard root.treeComplete else {
+        throw RunnerError.invalidArgument("input_target_tree_incomplete; nothing was sent")
+      }
+      return root.descendants().filter { $0.isFocused &&
+        ["XCUIElementTypeTextField", "XCUIElementTypeSecureTextField", "XCUIElementTypeTextView",
+         "XCUIElementTypeSearchField"].contains($0.type) }
     }
-    let focused = root.descendants().filter { $0.isFocused &&
-      ["XCUIElementTypeTextField", "XCUIElementTypeSecureTextField", "XCUIElementTypeTextView",
-       "XCUIElementTypeSearchField"].contains($0.type) }
+    let root = try foregroundTree()
+    var focused = try fields(root)
+    // Hosted web views can display the keyboard one frame before publishing
+    // focus. Retry the read only, before binding or sending any text.
+    if focused.isEmpty && root.pid > 0 && root.descendants().contains(where: { $0.type == "XCUIElementTypeKeyboard" }) {
+      Thread.sleep(forTimeInterval: 0.12)
+      IPURBridge.invalidateRequestCache()
+      let next = try foregroundTree()
+      guard next.pid == root.pid else {
+        throw RunnerError.invalidArgument("input_target_ambiguous_or_missing; foreground changed; nothing was sent")
+      }
+      focused = try fields(next)
+    }
     guard focused.count == 1, let node = focused.first else {
       throw RunnerError.invalidArgument("input_target_ambiguous_or_missing; nothing was sent")
     }

@@ -1899,6 +1899,8 @@ AX first; vision only when the tree is unusable.
   `visible:false` only marks rows outside the screen; a row hidden inside it is
   not flagged, so read rects with care before tapping by element.
 
+For an unreadable accessibility tree use `GET /agent/ocr` or `phone_ocr`. Vision reads a fresh, non-redacted capture on the Mac. A private screen or a capture hidden by the app returns an error. Each row has text, confidence, normalized center x/y and rect [left, top, width, height] from the top left. Check truncated before concluding that text is absent. OCR alone does not prove tappability. This endpoint returns neither image data nor actionable element references.
+
 Two helpers for Mode A:
 
 - **OCR rows.** `GET /agent/elements?ocr=auto` (or `ocr=1`) adds
@@ -2212,3 +2214,9 @@ change cannot be mistaken for an existing-account login.
 ### External WDA on iOS 15 and 16
 
 If CoreDevice cannot list apps on an older phone, set `IPHONE_USE_LAUNCH_PREFLIGHT=0` (or `off`) **on the daemon** and restart that daemon. Only an explicitly targeted physical phone with an unmanaged runner accepts this setting. For an explicit `launch_app` bundle on that target, installation is unchecked and the runner decides the result. Use only bundle IDs you have verified. Name lookup, simulator checks, managed runners and `GET /agent/apps` are unchanged. Unset the variable to restore preflight.
+
+### Launch recovery for managed physical devices
+
+A cold launch lookup reads the app inventory without requesting device details. A completed transient lookup failure gets one refresh inside the original six-second limit. No launch is sent on unresolved inventory. The preflight does not use Spotlight.
+
+For an authorized launch on a configured managed physical phone, if the runner is reachable but its action probe failed, the daemon can use CoreDevice after a fresh unlocked-state check. It selects a single route before dispatch, never automatically resends an uncertain launch and does not infer foreground success from process creation. Verify the foreground separately. If a full-screen app also blocks the lock-state check, leave it manually before retrying.

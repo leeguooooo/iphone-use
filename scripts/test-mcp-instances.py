@@ -45,6 +45,16 @@ class Daemon(http.server.BaseHTTPRequestHandler):
             value = {'ok': True, 'value': text, 'source': 'ax_value_attribute',
                 'utf16_length': len(text), 'returned_utf16_length': len(text),
                 'limit_utf16': 8192, 'complete': True, 'truncated': False}
+        elif self.path.startswith('/agent/ocr'):
+            value = {'ok':True, 'rows':[{'text':'Fixture', 'x':0.25, 'y':0.4}]}
+        elif self.path.startswith('/agent/screenshot'):
+            data = b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x20'
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/png')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         elif self.path.startswith('/agent/elements'):
             value = {'ok': True, 'snapshot': self.server.name, 'elements': []}
         elif self.command == 'POST' and self.path.startswith('/agent/input') and json.loads(body).get('name') == 'save_screenshot':
@@ -141,6 +151,14 @@ try:
             # No explicit instance keeps startup configuration and ambient credentials.
             assert 'result' in call('phone_status')
             assert seen[-1][0] == 'A' and seen[-1][3] == 'Bearer ambient-token'
+            projected = call("phone_status", instance="default", fields=["drivable"])["result"]
+            assert json.loads(projected["content"][0]["text"]) == {"drivable":True}, projected
+            shot = call("phone_screenshot", instance="default", inline=False)["result"]
+            assert len(shot["content"]) == 1 and shot["content"][0]["type"] == "text", shot
+            metadata = json.loads(shot["content"][0]["text"])
+            assert metadata["width"] == 16 and metadata["height"] == 32 and Path(metadata["path"]).is_file()
+            words = call("phone_ocr", instance="default")["result"]
+            assert json.loads(words["content"][0]["text"])["rows"][0]["text"] == "Fixture"
             for instance, marker, token in [('i13', 'B', 'token-B'), ('default', 'A', 'token-A')]:
                 result = call('phone_status', instance=instance)['result']
                 assert result['_meta']['iphone-use/instance'] == instance

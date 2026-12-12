@@ -255,10 +255,49 @@ const SCREENSHOT_SIDES: [u32; 3] = [1200, 800, 500];
 /// the model a result of this size whole.
 const SCREENSHOT_BUDGET_BYTES: usize = 1_500_000;
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatusFields {
+    /// Only these top-level fields, e.g. ["drivable","hint"]. Missing fields are null.
+    #[serde(default)]
+    pub fields: Option<Vec<String>>,
+}
+
+fn status_fields(value: serde_json::Value, fields: Option<&[String]>) -> serde_json::Value {
+    let Some(fields) = fields else { return value };
+    serde_json::Value::Object(fields.iter().map(|key| (key.clone(), value[key].clone())).collect())
+}
+
+#[derive(Default)]
+struct ShotFiles(std::sync::Mutex<std::collections::VecDeque<tempfile::NamedTempFile>>);
+
+impl ShotFiles {
+    fn save(&self, bytes: &[u8]) -> anyhow::Result<serde_json::Value> {
+        use std::io::Write;
+        anyhow::ensure!(bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") &&
+            &bytes[12..16] == b"IHDR", "expected a PNG screenshot");
+        let width = u32::from_be_bytes(bytes[16..20].try_into()?);
+        let height = u32::from_be_bytes(bytes[20..24].try_into()?);
+        anyhow::ensure!(width > 0 && height > 0, "invalid PNG dimensions");
+        let mut file = tempfile::Builder::new().prefix("iphone-use-").suffix(".png").tempfile()?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        let metadata = serde_json::json!({"path":file.path(),"width":width,"height":height});
+        let mut files = self.0.lock().map_err(|_| anyhow::anyhow!("screenshot storage unavailable"))?;
+        files.push_back(file);
+        while files.len() > 8 { files.pop_front(); }
+        Ok(metadata)
+    }
+}
+
 /// Parameters for [`phone_screenshot`].
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenshotParams {
+    /// False returns a private temporary PNG path and dimensions on the MCP host.
+    /// The last eight paths per instance live until this MCP process exits.
+    #[serde(default)]
+    pub inline: Option<bool>,
     /// Longest side of the image in pixels. Default 1200, which reads fine and
     /// costs ~0.9k image tokens instead of ~1.5k at full resolution; ask for
     /// 0 (full resolution) only to read very small text.
@@ -863,6 +902,7 @@ pub struct FlowReportParams {
 /// MCP server that forwards tool calls to the iphone-use daemon.
 #[derive(Clone)]
 pub struct PhoneHandler {
+    shot_files: std::sync::Arc<ShotFiles>,
     daemon: DaemonClient,
     /// The most recent failed `phone_flow_run`, kept so `phone_flow_report`
     /// can file an issue with the real failure instead of a retelling.
@@ -978,7 +1018,7 @@ fn reconnect_setup_retry(status: &crate::types::StatusResponse) -> Option<(u64, 
 /// person's live panel and the device-service calls that need no runner
 /// (home layout, apps, install, location) never wake a phone.
 const RECONNECT_ON_USE_TOOLS: &[&str] = &[
-    "phone_screenshot", "phone_tap", "phone_scroll", "phone_type", "phone_key", "phone_shortcut",
+    "phone_ocr", "phone_screenshot", "phone_tap", "phone_scroll", "phone_type", "phone_key", "phone_shortcut",
     "phone_run_steps", "phone_read_value", "phone_subtree", "phone_elements", "phone_tap_element",
     "phone_tap_label", "phone_collect_list", "phone_scroll_find", "phone_login", "phone_flow_run",
     "phone_jev_run", "phone_record",
@@ -1353,6 +1393,7 @@ impl PhoneHandler {
     ) -> Self {
         Self {
             daemon,
+            shot_files: Default::default(),
             last_flow_failure: std::sync::Arc::new(std::sync::Mutex::new(None)),
             progress: std::sync::Arc::default(),
             profile,
@@ -1752,7 +1793,7 @@ impl PhoneHandler {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "One screen as an image/png block, when pixels matter; phone_elements for text/targets, \
+        description = "One PNG image (inline=false returns only a temporary host path and dimensions); phone_elements for text/targets, \
         phone_screen for the person's live panel. Reuses the settled frame after an observed action. \
         max_side default 1200 (0 = full resolution; an oversized image is stepped down to fit 1.5 \
         MB); overlay=true draws interactive frames with their phone_elements indexes. Capture only \
@@ -1761,7 +1802,7 @@ impl PhoneHandler {
     )]
     async fn phone_screenshot(
         &self,
-        Parameters(ScreenshotParams { max_side, overlay }): Parameters<ScreenshotParams>,
+        Parameters(ScreenshotParams { max_side, overlay, inline }): Parameters<ScreenshotParams>,
     ) -> CallToolResult {
         let requested = match max_side {
             None => Some(DEFAULT_SCREENSHOT_MAX_SIDE),
@@ -1771,6 +1812,12 @@ impl PhoneHandler {
         let overlay = overlay.unwrap_or(false);
         let mut max_side = requested;
         let mut shot = self.daemon.screenshot_with(max_side, overlay).await;
+        if inline == Some(false) {
+            return match shot.and_then(|bytes| self.shot_files.save(&bytes)) {
+                Ok(meta) => CallToolResult::success(vec![ContentBlock::text(meta.to_string())]),
+                Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("screenshot failed: {e:#}"))]),
+            };
+        }
         // Over budget (a dense full-resolution capture): step the long side
         // down rather than hand the client an image it will truncate or drop.
         while let Ok(bytes) = &shot {
@@ -1810,8 +1857,24 @@ impl PhoneHandler {
     }
 
     // -----------------------------------------------------------------------
-    // phone_tap
+    // phone_ocr
     // -----------------------------------------------------------------------
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = true),
+        description = "Read visible text using local Vision OCR without requesting the accessibility tree. Returns normalized coordinates, no image. Never infer action success from text alone."
+    )]
+    async fn phone_ocr(&self) -> CallToolResult {
+        match self.daemon.request_json(reqwest::Method::GET, "/agent/ocr", None).await {
+            Ok(response) if response.ok() && response.json.as_ref().is_some_and(|v| v["rows"].is_array()) => {
+                let value = response.json.unwrap();
+                CallToolResult::success(vec![ContentBlock::text(value.to_string())])
+            }
+            Ok(response) if response.ok() => CallToolResult::error(vec![ContentBlock::text("OCR reply missing rows")]),
+            Ok(response) => daemon_read_result(&response),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("OCR unavailable: {error:#}"))]),
+        }
+    }
 
     #[tool(
         annotations(
@@ -2121,7 +2184,11 @@ impl PhoneHandler {
         keep_runner_alive. Act only on drivable=true; otherwise relay next_step and stop. Never ask \
         for a passcode; pause reads while one is entered."
     )]
-    async fn phone_status(&self) -> CallToolResult {
+    async fn phone_status(&self, Parameters(StatusFields { fields }): Parameters<StatusFields>) -> CallToolResult {
+        if fields.as_ref().is_some_and(|keys| keys.is_empty() || keys.len() > 32 ||
+            keys.iter().any(|key| key.is_empty() || key.len() > 80)) {
+            return CallToolResult::error(vec![ContentBlock::text("fields needs 1 to 32 nonempty field names")]);
+        }
         match self.daemon.status().await {
             Ok(s) => {
                 // Health checks stay read-only by default. Pre-warming a
@@ -2135,7 +2202,7 @@ impl PhoneHandler {
                     });
                 }
                 let json =
-                    serde_json::to_string(&s).unwrap_or_else(|_| r#"{"ok":true}"#.to_string());
+                    status_fields(serde_json::json!(s), fields.as_deref()).to_string();
                 crate::screen::with_panel_session(CallToolResult::success(vec![ContentBlock::text(
                     json,
                 )]))
@@ -2378,7 +2445,7 @@ impl PhoneHandler {
                     }
                 }
                 CallToolResult::error(vec![ContentBlock::text(format!(
-                    "elements failed: {e:#}. Call phone_status and follow its `hint`; do not retry \
+                    "elements failed: {e:#}. Check phone_status first. For a canvas without a tree, try phone_ocr or phone_screenshot(inline:false) when permitted. Do not retry \
                      in a loop."
                 ))])
             }
@@ -4027,7 +4094,7 @@ impl ServerHandler for PhoneHandler {
                 Ok(note) => reconnected = note,
                 Err(stopped) => {
                     let mut result = finish_result(&name, stopped, StructuredMode::from_env());
-                    if let Some(instance) = &instance {
+                    if let Some(instance) = instance.as_deref().filter(|name| *name != "default") {
                         result.content.insert(0, ContentBlock::text(format!("instance: {instance}")));
                     }
                     return Ok(result.into());
@@ -4067,7 +4134,7 @@ impl ServerHandler for PhoneHandler {
             finish_result(&name, result, StructuredMode::from_env()),
             codex_client,
         );
-        if let Some(instance) = &instance {
+        if let Some(instance) = instance.as_deref().filter(|name| *name != "default") {
             result.content.insert(0, ContentBlock::text(format!("instance: {instance}")));
         }
         Ok(result.into())
@@ -6185,7 +6252,7 @@ mod tests {
 
     /// The tools that only read: no phone input, no outward-facing writes.
     /// `IPHONE_USE_MCP_TOOLS=readonly` exposes exactly these.
-    const READ_ONLY_TOOLS: [&str; 17] = [
+    const READ_ONLY_TOOLS: [&str; 18] = [
         "phone_apps",
         "phone_capabilities",
         "phone_crashes",
@@ -6196,6 +6263,7 @@ mod tests {
         "phone_home_layout",
         "phone_instances",
         "phone_metrics",
+        "phone_ocr",
         "phone_read_value",
         "phone_run_trace",
         "phone_screen",
@@ -7900,9 +7968,49 @@ mod tests {
     }
 
     #[test]
+    fn path_only_shots_are_private_bounded_and_released() {
+        let store = ShotFiles::default();
+        let header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x20";
+        assert!(store.save(b"bad").is_err());
+        let first = store.save(header).unwrap();
+        assert_eq!(first["width"],16);
+        assert_eq!(first["height"],32);
+        let path = std::path::Path::new(first["path"].as_str().unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), header);
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        let mut last = first.clone();
+        for _ in 0..8 { last = store.save(header).unwrap(); }
+        assert!(!path.exists());
+        drop(store);
+        assert!(!std::path::Path::new(last["path"].as_str().unwrap()).exists());
+    }
+
+    #[test]
+    fn status_projection_keeps_false_and_excludes_unrequested_values() {
+        let original = serde_json::json!({"drivable":false,"owner":"other"});
+        assert_eq!(status_fields(original.clone(), None), original);
+        assert_eq!(status_fields(original, Some(&["drivable".into(),"hint".into()])),
+                   serde_json::json!({"drivable":false,"hint":null}));
+    }
+
+    #[test]
+    fn standalone_ocr_uses_only_the_read_endpoint() {
+        let (result, line, _, _) = device_call("200 OK", r#"{"ok":true,"rows":[{"text":"Save","x":0.5,"y":0.5}]}"#, |h| async move {
+            h.phone_ocr().await
+        });
+        assert_eq!(line, "GET /agent/ocr HTTP/1.1");
+        assert_eq!(result.content.len(), 1);
+        assert!(result.content[0].as_text().unwrap().text.contains("Save"));
+    }
+
+    #[test]
     fn phone_screenshot_asks_for_the_overlay() {
         let (result, line, _, _) = device_call("200 OK", "PNGDATA", |h| async move {
             h.phone_screenshot(Parameters(ScreenshotParams {
+                inline: None,
                 max_side: None,
                 overlay: Some(true),
             }))

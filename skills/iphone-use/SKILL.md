@@ -376,3 +376,7 @@ run. Read it with `phone_run_trace(run_id)` and close with `phone_run_end`.
 It is bounded memory, lost on restart, and contains no input values, labels,
 URLs or screenshots. It supports inspection, never automatic action replay.
 Native per-element enabled/editable/frame checks require an updated runner.
+
+### Compact reads
+
+For status polling request only the fields you need, e.g. `phone_status({"fields":["drivable","hint"]})`. For an unreadable tree, if screen capture is permitted, `phone_ocr` returns text with normalized center coordinates without inline images. `phone_screenshot({"inline":false})` returns a private temporary path on the MCP host. The newest eight paths per instance last until normal exit. A delivery receipt without a visible change does not prove success. Verify before repeating. For full structured error details use `IPHONE_USE_MCP_STRUCTURED=full`.
