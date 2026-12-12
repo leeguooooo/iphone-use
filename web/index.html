@@ -982,6 +982,12 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
         <span class="lbl">搜索</span><kbd>S</kbd>
       </button>
+      <!-- Shown only when status names a hardware bridge (`hardware`): the
+           runner cannot open the App Switcher, the bridge presses Home twice. -->
+      <button id="btnSwitcher" class="tbtn" title="App 切换器（经硬件桥）" type="button" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="7" width="5" height="10" rx="1.2"/><rect x="9.5" y="5" width="5" height="14" rx="1.2"/><rect x="16.5" y="7" width="5" height="10" rx="1.2"/></svg>
+        <span class="lbl">切换器</span>
+      </button>
     </div>
     <div class="tb-section" role="group" aria-labelledby="tbhInput">
       <span class="tb-heading" id="tbhInput">输入</span>
@@ -1240,6 +1246,8 @@ const I18N_EN = {
   '手机': 'Phone',
   '回到主屏幕 (H 或 ⌘⇧H)': 'Go to Home Screen (H or ⌘⇧H)',
   'Spotlight 搜索 (S 或 ⌘⇧S)': 'Spotlight search (S or ⌘⇧S)',
+  'App 切换器（经硬件桥）': 'App Switcher (through the hardware bridge)',
+  '切换器': 'Switcher',
   '搜索': 'Search',
   '输入': 'Input',
   '输入一段文字 (K)': 'Type some text (K)',
@@ -1602,6 +1610,7 @@ const I18N_EN = {
   '已清空这次录制': 'Recording cleared',
   '已返回主屏幕': 'Went to Home Screen',
   '已打开搜索': 'Opened search',
+  '已打开 App 切换器': 'Opened the App Switcher',
   '发送中…': 'Sending…',
   '输入失败，文字已保留': 'Typing failed; your text is kept',
   '文字已变成运行参数；刚才输入的原文没有保存': 'Text became a run input; what you typed was not saved',
@@ -2470,6 +2479,7 @@ async function pollAgentMode() {
     syncPrivateCover(s);
     syncLockNotice(s);
     syncDeviceIdentity(s);
+    document.getElementById('btnSwitcher').hidden = !s.hardware;
 
     updateMjpegActivityFromStatus(s, polledStreamId);
     const directPageVisible = document.visibilityState === 'visible';
@@ -3453,7 +3463,7 @@ function syncDirectControlAvailability() {
   if (unavailable && elementPanel.classList.contains('open')) {
     closeElementPanel({ restoreFocus: false });
   }
-  for (const id of ['btnHome', 'btnSearch', 'btnGrid', 'btnElements', 'btnKeyboard', 'btnPaste']) {
+  for (const id of ['btnHome', 'btnSearch', 'btnSwitcher', 'btnGrid', 'btnElements', 'btnKeyboard', 'btnPaste']) {
     const control = document.getElementById(id);
     if (control) control.disabled = unavailable;
   }
@@ -5382,6 +5392,9 @@ document.getElementById('btnHome').addEventListener('click', () => {
 });
 document.getElementById('btnSearch').addEventListener('click', () => {
   void runShortcut('spotlight', t('已打开搜索'));
+});
+document.getElementById('btnSwitcher').addEventListener('click', () => {
+  void runShortcut('switcher', t('已打开 App 切换器'));
 });
 
 const btnGrid = document.getElementById('btnGrid');

@@ -2876,23 +2876,27 @@ impl RunnerClient {
     fn mark_post(&mut self, url: &str) {
         let path = url.split('?').next().unwrap_or(url);
         if post_mutates_screen(path) {
-            self.pending_input.clear();
-            // A new app or the Home Screen is a screen of unknown size.
-            if path.ends_with("/wda/apps/launch")
+            let app_switched = path.ends_with("/wda/apps/launch")
                 || path.ends_with("/wda/apps/activate")
                 || path.ends_with("/wda/pressButton")
                 || path.ends_with("/wda/homescreen")
-                || path.ends_with("/url")
-            {
-                self.probe.app_switched = true;
-                // Another app may be drawn in another orientation.
-                self.window = None;
-                self.window_read = None;
-            }
-            self.posted_at = Some(std::time::Instant::now());
-            // Shows a screen that is about to change; free it now.
-            self.settled_frame = None;
+                || path.ends_with("/url");
+            self.mark_screen_mutation(app_switched);
         }
+    }
+
+    /// Used by both the Runner and the independent hardware key transport so
+    /// cancellation after dispatch never reports that no input was sent.
+    pub(crate) fn mark_screen_mutation(&mut self, app_switched: bool) {
+        self.pending_input.clear();
+        if app_switched {
+            self.probe.app_switched = true;
+            // A hardware shortcut can change orientation just like a runner action.
+            self.window = None;
+            self.window_read = None;
+        }
+        self.posted_at = Some(std::time::Instant::now());
+        self.settled_frame = None;
     }
 
     /// Find an element by its visible label and tap it. Tries the

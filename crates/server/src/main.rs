@@ -178,6 +178,13 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<std::ffi::OsString>,
     },
+    /// Drive the phone as a keyboard and mouse through an Android or ESP32
+    /// bridge, without the device runner (`iphone-use hid --help`).
+    #[command(disable_help_flag = true)]
+    Hid {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Stop a running daemon (best-effort; kills the recorded pid).
     ///
     /// An installed daemon runs as a launchd KeepAlive job, so launchd starts
@@ -900,6 +907,7 @@ fn main() -> Result<()> {
     let result = match command {
         Command::Serve => serve(),
         Command::Files { args } => std::process::exit(server::file_handoff::main(&args)),
+        Command::Hid { args } => std::process::exit(server::hid::cli::main(&args)),
         Command::Stop => {
             let result = stop();
             // The daily "new version" line (stderr only). `serve` gets the same

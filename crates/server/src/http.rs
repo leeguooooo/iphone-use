@@ -3927,6 +3927,13 @@ async fn agent_status(
         ("agent_focus", serde_json::json!(agent_focus)),
         ("phone_daemon", serde_json::json!(phone_daemon)),
         ("remote", serde_json::json!(remote)),
+        // The configured hardware bridge (`android`, `esp32-serial`,
+        // `esp32-wifi`) or null: what `shortcut: switcher` and the Home
+        // fallback go through. Config only; the bridge is not contacted.
+        (
+            "hardware",
+            serde_json::json!(crate::hid::backend::configured(&crate::instance::current().name)),
+        ),
     ] {
         fields.insert(key.to_string(), value);
     }
@@ -7985,6 +7992,7 @@ enum RunnerControlOutcome {
     /// Authorization stopped a compound action before its next transport request.
     /// Earlier requests may have acted; this is not a Runner health failure.
     ScopeInterrupted,
+    HardwarePressUncertain,
     Failed,
 }
 
@@ -11223,6 +11231,7 @@ async fn runner_control_with_client(
     use std::sync::atomic::Ordering;
     w.activity_rebound_rect=None;
     let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let before_action = w.last_post();
     let r: anyhow::Result<()> = match typ {
         "tap" if v.get("label").is_some() => {
             let Some(label) = v
@@ -11520,10 +11529,22 @@ async fn runner_control_with_client(
         },
         "keyboard" => w.dismiss_keyboard().await,
         "keyboard_dismiss_only" => w.dismiss_keyboard_only().await,
-        "home" => w.press_home().await,
+        "home" => match w.press_home().await {
+            Ok(()) => Ok(()),
+            Err(error) => match hardware_home_fallback(w, before_action, dispatch_allowed, &error, detail).await {
+                Some(outcome) => return outcome,
+                None => Err(error),
+            },
+        },
         "back" => w.back().await,
         "shortcut" => match v.get("name").and_then(|n| n.as_str()) {
-            Some("home") => w.press_home().await,
+            Some("home") => match w.press_home().await {
+                Ok(()) => Ok(()),
+                Err(error) => match hardware_home_fallback(w, before_action, dispatch_allowed, &error, detail).await {
+                    Some(outcome) => return outcome,
+                    None => Err(error),
+                },
+            },
             Some("lock") => match w.lock().await {
                 Ok(()) => {
                     actionable.store(false, Ordering::Release);
@@ -11563,11 +11584,13 @@ async fn runner_control_with_client(
             },
             // App switcher: the swipe-up-from-the-home-indicator is a system
             // gesture runner can't synthesize (hardware-verified: from Home it goes
-            // Home, from an app the swipe is absorbed — the switcher never opens).
-            // There is no runner element to tap either, so it's unreachable in agent
-            // mode. Report unhandled; the web client shows a hint instead of
-            // sending a no-op.
-            Some("switcher") => return RunnerControlOutcome::Unsupported,
+            // Home, from an app the swipe is absorbed — the switcher never opens),
+            // and there is no runner element to tap. A hardware bridge opens it
+            // with two Home key presses, AssistiveTouch not needed; without one
+            // the request is refused with what to add.
+            Some("switcher") => {
+                return hardware_press(w, crate::hid::backend::Press::AppSwitcher, detail).await
+            }
             _ => return RunnerControlOutcome::Unsupported,
         },
         // A whole swipe gesture as ONE on-device drag (start→end). The web client
@@ -11667,6 +11690,140 @@ async fn runner_control_with_client(
             RunnerControlOutcome::NotSent
         }
         Err(e) => runner_failure_outcome(w, actionable, &e, typ, detail),
+    }
+}
+
+/// Press a key through this phone's hardware bridge (`hid::backend`): the
+/// App Switcher, which the runner cannot open. `detail.via` says so.
+async fn hardware_press(
+    w: &mut crate::runner::RunnerClient,
+    what: crate::hid::backend::Press,
+    detail: &mut Option<serde_json::Value>,
+) -> RunnerControlOutcome {
+    use crate::hid::backend::Refusal;
+    match crate::hid::backend::press_tracked(&crate::instance::current().name, what, || w.mark_screen_mutation(true)).await {
+        Ok(()) => {
+            *detail = Some(serde_json::json!({"via": "hardware"}));
+            RunnerControlOutcome::Applied
+        }
+        Err(Refusal::NotConfigured) => RunnerControlOutcome::Refused(
+            "needs_hardware_bridge",
+            "this needs a hardware bridge (an ESP32 board or an Android phone paired with the iPhone as a keyboard; docs/hid-input.md); nothing was sent",
+        ),
+        Err(refusal @ Refusal::NotLinked(_)) => {
+            tracing::warn!("hardware press {what:?} refused: {refusal}");
+            *detail = Some(serde_json::json!({"hardware_error": refusal.to_string()}));
+            RunnerControlOutcome::Refused(
+                "hardware_bridge_not_linked",
+                "the hardware bridge is not connected to this iPhone (see `iphone-use hid status`); nothing was sent",
+            )
+        }
+        Err(refusal @ Refusal::Unavailable(_)) => {
+            tracing::warn!("hardware press {what:?} not sent: {refusal}");
+            *detail = Some(serde_json::json!({"hardware_error": refusal.to_string()}));
+            RunnerControlOutcome::Refused(
+                "hardware_bridge_unavailable",
+                "the hardware bridge did not answer (is the board plugged into this Mac, or the Android bridge attached?); nothing was sent",
+            )
+        }
+        Err(refusal @ Refusal::SendFailed(_)) => {
+            tracing::warn!("hardware press {what:?} uncertain: {refusal}");
+            *detail = Some(serde_json::json!({"hardware_error": refusal.to_string()}));
+            RunnerControlOutcome::HardwarePressUncertain
+        }
+    }
+}
+
+/// Two closely spaced Home presses can open the app switcher. Never send
+/// another Home when the first press might have reached the phone.
+fn home_fallback_allowed(dispatched: bool, error: &anyhow::Error) -> bool {
+    !dispatched || error_never_reached_runner(error)
+}
+
+async fn hardware_home_fallback(
+    w: &mut crate::runner::RunnerClient,
+    before_action: Option<std::time::Instant>,
+    dispatch_allowed: Option<&(dyn Fn() -> bool + Sync)>,
+    error: &anyhow::Error,
+    detail: &mut Option<serde_json::Value>,
+) -> Option<RunnerControlOutcome> {
+    if !home_fallback_allowed(w.last_post() != before_action, error)
+        || dispatch_allowed.is_some_and(|allowed| !allowed())
+    {
+        return None;
+    }
+    let instance = &crate::instance::current().name;
+    crate::hid::backend::configured(instance)?;
+    let pressed = crate::hid::backend::press_tracked(instance, crate::hid::backend::Press::Home, || w.mark_screen_mutation(true)).await;
+    home_fallback_outcome(error, pressed, detail)
+}
+
+fn home_fallback_outcome(
+    error: &anyhow::Error,
+    pressed: Result<(), crate::hid::backend::Refusal>,
+    detail: &mut Option<serde_json::Value>,
+) -> Option<RunnerControlOutcome> {
+    match pressed {
+        Ok(()) => {
+            tracing::warn!("runner home failed ({error:#}); pressed Home through the hardware bridge");
+            *detail = Some(serde_json::json!({"via": "hardware", "runner_error": format!("{error:#}")}));
+            Some(RunnerControlOutcome::Applied)
+        }
+        Err(refusal @ crate::hid::backend::Refusal::SendFailed(_)) => {
+            tracing::warn!("hardware Home may have been sent after runner Home failed ({error:#}): {refusal}");
+            Some(RunnerControlOutcome::HardwarePressUncertain)
+        }
+        Err(refusal) => {
+            tracing::warn!("runner home failed ({error:#}); hardware bridge did not press either: {refusal}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod hardware_home_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn a_timed_out_home_does_not_trigger_a_second_press() {
+        let timeout = anyhow::anyhow!("POST /wda/pressButton home: timed out");
+        assert!(!home_fallback_allowed(true, &timeout));
+        assert!(home_fallback_allowed(false, &timeout));
+    }
+
+    #[test]
+    fn a_bridge_press_stands_in_for_the_runner_and_says_so() {
+        let runner = anyhow::anyhow!("pressButton home: 500");
+        let mut detail = None;
+        let outcome = home_fallback_outcome(&runner, Ok(()), &mut detail);
+        assert!(matches!(outcome, Some(RunnerControlOutcome::Applied)));
+        let detail = detail.expect("detail");
+        assert_eq!(detail["via"], "hardware");
+        assert!(detail["runner_error"].as_str().unwrap().contains("pressButton home"));
+    }
+
+    #[test]
+    fn an_unacknowledged_hardware_home_cannot_be_replayed() {
+        let runner = anyhow::anyhow!("runner refused Home before delivery");
+        let bridge = crate::hid::backend::Refusal::SendFailed(anyhow::anyhow!("connection lost"));
+        let receipt = home_fallback_outcome(&runner, Err(bridge), &mut None);
+        assert_eq!(receipt, Some(RunnerControlOutcome::HardwarePressUncertain));
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            let (response, value) = read_json_response(hardware_press_uncertain_response()).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let value = value.unwrap();
+            assert_eq!(value["outcome"], "unknown");
+            assert_eq!(value["retry_safe"], false);
+        });
+    }
+
+    #[test]
+    fn a_refused_bridge_leaves_the_runner_error_standing() {
+        let runner = anyhow::anyhow!("pressButton home: 500");
+        let mut detail = None;
+        let refused = Err(crate::hid::backend::Refusal::NotLinked("another iPhone".into()));
+        assert!(home_fallback_outcome(&runner, refused, &mut detail).is_none());
+        assert!(detail.is_none());
     }
 }
 
@@ -11874,6 +12031,15 @@ async fn with_app_lifecycle_receipt(response: Response, detail: Option<&serde_js
     let (mut parts, _) = response.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(body.to_string()))
+}
+
+const HARDWARE_UNCERTAIN: &str = "hardware_press_uncertain";
+
+fn hardware_press_uncertain_response() -> Response {
+    json_response(StatusCode::BAD_GATEWAY, serde_json::json!({
+        "ok": false, "error": HARDWARE_UNCERTAIN, "outcome": "unknown", "retry_safe": false,
+        "hint": "The bridge may have sent the key. Check the screen before any further input."
+    }))
 }
 
 fn control_scope_interrupted_response() -> Response {
@@ -13101,6 +13267,7 @@ async fn direct_control(
                 hint,
             );
         }
+        RunnerControlOutcome::HardwarePressUncertain => return hardware_press_uncertain_response(),
         RunnerControlOutcome::NoEffect(error, hint) => {
             return hinted_control_response(StatusCode::CONFLICT, error, "no_effect", hint);
         }
@@ -13937,9 +14104,9 @@ fn validate_agent_action_value(
             if !action
                 .get("name")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|name| matches!(name, "home" | "spotlight" | "save_screenshot" | "volume_up" | "volume_down" | "lock"))
+                .is_some_and(|name| matches!(name, "home" | "spotlight" | "lock" | "switcher" | "save_screenshot" | "volume_up" | "volume_down"))
             {
-                return invalid("shortcut must be home, spotlight, save_screenshot, volume_up, volume_down or lock");
+                return invalid("shortcut must be home, spotlight, lock, switcher, save_screenshot, volume_up or volume_down");
             }
         }
         "drag" if action.contains_key("points") => {
@@ -15505,6 +15672,8 @@ async fn agent_actions_scoped(
                             "not_sent",
                             true,
                         ),
+                        RunnerControlOutcome::HardwarePressUncertain =>
+                            (StatusCode::BAD_GATEWAY, HARDWARE_UNCERTAIN, "unknown", false),
                         RunnerControlOutcome::ScopeInterrupted =>
                             (StatusCode::CONFLICT, "control_scope_changed", "unknown", false),
                         RunnerControlOutcome::AppLaunchInterrupted =>
@@ -18316,6 +18485,11 @@ async fn agent_input_inner(
             if let Some(replacement) = detail.as_ref().and_then(|detail| detail.get("replacement")) {
                 blocks.push(("replacement", replacement.clone()));
             }
+            // `hardware`: the press went through the phone's hardware bridge
+            // (the App Switcher, or Home after the runner's press failed).
+            if let Some(via) = detail.as_ref().and_then(|detail| detail.get("via")) {
+                blocks.push(("via", via.clone()));
+            }
             if let Some(block) = recover(state.agent_focus.lock()).take_notice() {
                 blocks.push(("agent_focus", block));
             }
@@ -18367,6 +18541,7 @@ async fn agent_input_inner(
         RunnerControlOutcome::InvalidValue(hint) => hinted_control_response(
             StatusCode::UNPROCESSABLE_ENTITY, "invalid_value", "not_sent", hint,
         ),
+        RunnerControlOutcome::HardwarePressUncertain => hardware_press_uncertain_response(),
         RunnerControlOutcome::NoEffect(error, hint) => {
             hinted_control_response(StatusCode::CONFLICT, error, "no_effect", hint)
         }
