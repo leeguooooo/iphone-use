@@ -595,6 +595,9 @@ pub struct AppState {
     /// [`write_and_bootstrap_runner_agent`]; tests substitute a fake so a
     /// reconnect can run without touching launchd.
     pub runner_bootstrap: fn(&str, &str, &str) -> bool,
+    /// The account this daemon is signed in to (`iphone-use login --account`),
+    /// for the device directory and `POST /pair` with an `account_token`.
+    pub account: Arc<crate::account::Account>,
 }
 
 /// The current phone owner: a client-chosen name and when it last acted.
@@ -1551,6 +1554,8 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/agent/owner", post(agent_owner))
         .route("/agent/prewarm", post(agent_prewarm))
         .route("/agent/login-link", post(agent_login_link))
+        .route("/agent/account", get(agent_account))
+        .route("/agent/account/logout", post(agent_account_logout))
         .route("/agent/phone-daemon/pair", post(crate::phone_daemon::pair))
         .route("/agent/capabilities", get(agent_capabilities))
         .route("/agent/metrics", get(agent_metrics))
@@ -2112,6 +2117,45 @@ async fn pair_new(
     )
 }
 
+/// The account routes take the agent bearer only (as `/agent/login-link`),
+/// not a paired app's session: `Some(response)` when the request may not go on.
+fn account_route_refusal(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    match agent_auth(state, headers) {
+        AgentAuth::Locked => Some(with_security_headers(
+            (StatusCode::TOO_MANY_REQUESTS, "too many attempts").into_response(),
+        )),
+        AgentAuth::Denied => Some(with_security_headers(
+            (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+        )),
+        AgentAuth::Ok => None,
+    }
+}
+
+/// `GET /agent/account` — who this daemon is signed in as (never a token),
+/// for `iphone-use account`.
+async fn agent_account(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(refusal) = account_route_refusal(&state, &headers) {
+        return refusal;
+    }
+    state.account.reload_if_changed();
+    pair_json(StatusCode::OK, state.account.status_json())
+}
+
+/// `POST /agent/account/logout` — `iphone-use logout` asks the running
+/// daemon, the only process that refreshes the account's token, to remove
+/// this device from the directory, revoke the token and delete
+/// `account.json`.
+async fn agent_account_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(refusal) = account_route_refusal(&state, &headers) {
+        return refusal;
+    }
+    if !has_phone_control_header(&headers) {
+        return missing_phone_control_header_response();
+    }
+    state.account.reload_if_changed();
+    pair_json(StatusCode::OK, state.account.logout().await)
+}
+
 /// `POST /agent/login-link` — one-time sign-in links for the installer and
 /// `iphone-use login`, so nobody copies the password: `url` signs this Mac's
 /// browser in (loopback, opened locally), `lan_url` is the same scan-to-connect
@@ -2292,6 +2336,10 @@ struct PairJson {
     code: Option<String>,
     #[serde(default)]
     device_token: Option<String>,
+    /// The iPhone app's access token from the account this daemon is signed
+    /// in to (docs/design/accounts.md, "App ↔ Mac without pairing").
+    #[serde(default)]
+    account_token: Option<String>,
 }
 
 /// `POST /pair` — a form post from the landing page (code → cookie → /phone),
@@ -2370,10 +2418,36 @@ async fn pair_submit(
             crate::pairing::DEVICE_TOKEN_TTL_SECS,
             now_secs(),
         ))
+    } else if let Some(token) = req.account_token.as_deref() {
+        // Same account on both ends: the app's token stands in for a
+        // scanned code. No std lock is held across this await.
+        match state.account.verify_app_token(token).await {
+            Ok(_) => {}
+            Err(crate::account::VerifyError::NotSignedIn) => {
+                record_auth_failure(&state, &headers, "pair_account_not_signed_in");
+                return pair_json(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::json!({"ok": false, "error": "account_not_signed_in", "hint": "this computer is not signed in to an account; run iphone-use login --account on it, or scan its QR code"}),
+                );
+            }
+            Err(crate::account::VerifyError::Invalid(reason)) => {
+                record_auth_failure(&state, &headers, "pair_account_token");
+                tracing::info!("pair: account token refused: {reason}");
+                return pair_json(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::json!({"ok": false, "error": "account_token_invalid", "hint": format!("the account token was not accepted ({reason}); sign in again in the app, or scan the QR code")}),
+                );
+            }
+        }
+        Some(core::auth::make_token(
+            &device_key(&state),
+            crate::pairing::DEVICE_TOKEN_TTL_SECS,
+            now_secs(),
+        ))
     } else {
         return pair_json(
             StatusCode::BAD_REQUEST,
-            serde_json::json!({"ok": false, "error": "invalid_request", "hint": "send {\"code\"} or {\"device_token\"}"}),
+            serde_json::json!({"ok": false, "error": "invalid_request", "hint": "send {\"code\"}, {\"device_token\"} or {\"account_token\"}"}),
         );
     };
     state.auth_limiter.lock().unwrap().record_success();

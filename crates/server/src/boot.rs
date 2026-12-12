@@ -94,6 +94,7 @@ pub fn app_state(inputs: StateInputs<'_>) -> Arc<AppState> {
         snapshot_generations: Arc::new(Mutex::new(std::collections::HashMap::new())),
         owner_lease_secs: inputs.cfg.owner_lease_secs,
         runner_bootstrap: crate::http::write_and_bootstrap_runner_agent,
+        account: Arc::new(crate::account::Account::new(crate::instance::current().state_dir.clone())),
     })
 }
 
@@ -255,11 +256,16 @@ pub fn serve_embedded(options: EmbeddedOptions) -> Result<()> {
         // The relay address is read on every dial so a `relay.json` dropped
         // later is picked up; the password is the daemon's for its lifetime,
         // so it decides here whether the relay runs at all.
+        // A signed-in account's relay comes after both; `off` turns it all off.
         let relay_url = {
             let documents = documents.clone();
             let password_set = cfg.password.is_some();
+            let account = state.account.clone();
             move || {
-                let url = relay_url(documents.as_deref());
+                if crate::account::relay_env() == crate::account::RelayEnv::Off {
+                    return None;
+                }
+                let url = relay_url(documents.as_deref()).or_else(|| account.relay());
                 crate::remote::relay_allowed(password_set, url.as_deref()).then_some(url).flatten()
             }
         };
@@ -268,6 +274,7 @@ pub fn serve_embedded(options: EmbeddedOptions) -> Result<()> {
         } else {
             tracing::warn!("cloud relay off: {}", crate::remote::REQUIRES_PASSWORD);
         }
+        crate::account::spawn(state.clone(), crate::account::Describe::phone(), relay_url.clone());
         if let Some(documents) = documents {
             let pairing = state.pairing.clone();
             let port = cfg.port;

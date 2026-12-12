@@ -1,3 +1,4 @@
+pub mod account;
 pub mod action_feedback;
 pub mod action_trace;
 pub mod activity;
@@ -22,6 +23,7 @@ pub mod home_layout;
 pub mod http;
 pub mod input_continuation;
 pub mod instance;
+pub mod jwt;
 pub mod keep_awake;
 pub mod keep_runner;
 pub mod lease_identity;

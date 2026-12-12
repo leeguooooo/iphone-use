@@ -397,6 +397,40 @@ Then:
   `~/.iphone-use/remote/` (`tailnet.log`, `cloudflared.log`); the Tailscale helper
   does not upload logs to Tailscale.
 
+## Sign in to an account (the app finds this Mac without a QR code)
+
+Optional. Sign this Mac in to the same iphone-use account as the Phone Use Remote app, and
+the app lists it under your devices and connects without scanning anything. The QR code
+pairing keeps working with or without an account.
+
+```bash
+iphone-use login --account            # shows a link and a code; confirm them in the browser
+iphone-use account                    # who this Mac is signed in as, and its device id
+iphone-use logout                     # remove it from your devices and sign out
+```
+
+Plain `iphone-use login` still makes the one-time browser link described above; `--account`
+(or `--relay <url>`) is what signs in to an account. `--instance NAME` signs in one named
+instance. The sign-in is saved in `~/.iphone-use/account.json` (readable only by you) and
+the running daemon picks it up within a few seconds. From then on the daemon:
+
+- keeps this Mac in your device list with its name and addresses (LAN, the relay, and
+  `IPHONE_USE_PUBLIC_URL` when set), updated every 10 minutes and when they change;
+- turns the cloud relay on with the account's relay, unless `IPHONE_USE_RELAY_URL` names
+  another one or is `off`. Like every remote access, the relay needs the daemon password;
+- lets the app connect with its account sign-in instead of a pairing code, but only an app
+  signed in as the same person.
+
+If the account server ends the sign-in (you signed out everywhere, or it expired),
+`iphone-use account` says so and the app can no longer connect to this Mac through the
+account; run `iphone-use login --account` again.
+
+**Your own server.** The relay tells the daemon which sign-in server to use, so a
+self-hosted setup only needs your relay's address:
+`iphone-use login --account --relay https://relay.example.com` (or set
+`IPHONE_USE_RELAY_URL`). What the relay and the sign-in server need is in
+[docs/design/accounts.md](design/accounts.md).
+
 ## Agent API
 
 Full reference: **[`docs/agent-api.html`](agent-api.html)**. The bundled skill

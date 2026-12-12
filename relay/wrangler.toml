@@ -17,6 +17,23 @@ routes = [{ pattern = "iphone-use-relay.leeguoo.com", custom_domain = true }]
 name = "PHONES"
 class_name = "Phone"
 
+[[durable_objects.bindings]]
+name = "ACCOUNTS"
+class_name = "Account"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Phone"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Account"]
+
+# Accounts (docs/design/accounts.md): leave OIDC_ISSUER empty to run without
+# accounts. Point these at your own OpenID Connect provider when self-hosting.
+[vars]
+OIDC_ISSUER = "https://account.leeguoo.com"
+OIDC_APP_CLIENT_ID = "leeguoo-iphone-use-ios"
+OIDC_CLI_CLIENT_ID = "leeguoo-iphone-use-cli"
+OIDC_TENANT = "tenant-iphone-use"
+ACCOUNT_DELETE_URL = "https://account.leeguoo.com/api/account"

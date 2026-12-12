@@ -76,6 +76,8 @@ fn fixture_app_state(password: Option<&str>) -> Arc<AppState> {
         owner_lease_secs: 300,
         // Never launchd: a test that reconnects swaps in its own fake.
         runner_bootstrap: |_, _, _| false,
+        // Never signed in; a test that needs an account swaps in its own.
+        account: std::sync::Arc::new(srv::account::Account::disabled()),
     })
 }
 

@@ -1,6 +1,6 @@
 # Phone Use Remote — Privacy Policy
 
-Last updated: 2026-12-02 · [中文](privacy.zh-CN.md)
+Last updated: 2026-12-12 · [中文](privacy.zh-CN.md)
 
 This policy covers the **Phone Use Remote** iOS app (bundle `com.leeguoo.iphone-use.remote`) and the
 source-available [iphone-use](https://github.com/leeguooooo/iphone-use) software it connects to.
@@ -17,6 +17,7 @@ guidance from the viewer.
 You do not need an account with the developer. The app has no analytics, crash-reporting,
 advertising or tracking SDKs. We do not sell your data. The services that receive data depend
 on the features you use.
+Signing in is optional. See “Signing in” below for account data and deletion.
 
 ## Where your data goes
 
@@ -54,6 +55,27 @@ broadcast (red status-bar indicator, Control Center or the app), or when the vie
   protect their content (for example password fields or DRM video) may appear black.
 - The invite works once, for 15 minutes; when the share ends, the viewer's app drops the picture and the
   invite's keys.
+
+## Signing in (optional)
+
+Signing in lets your own devices find each other, so phone-to-phone viewing and connecting to your
+Mac need no QR code. It uses the developer's account service (`account.leeguoo.com`), shared with the
+developer's other apps; a self-hosted relay can point at your own identity provider instead.
+
+- **The account service** keeps your email address, the name you give, how you sign in (password,
+  Sign in with Apple, Google or GitHub) and your sign-in sessions.
+- **The relay's device list** keeps, for each signed-in device: a random device id, the name you give
+  it, the device model, iOS or macOS version and app version, the time it was last seen, and for a
+  Mac the addresses where its iphone-use answers (local network addresses, its relay address, and a
+  public address if you set one). While you offer your screen to your own devices it also holds that
+  share's id and a one-time public key. It never holds a key that decrypts anything, and no tokens.
+- The app keeps your sign-in tokens in the iOS Keychain on this device.
+- **Signing out** removes this device from the list. A device that is not seen for 90 days is removed.
+- **Delete Account** (Settings › Account) deletes the account at the account service, in every app
+  that uses it, and the whole device list. It cannot be undone.
+- Being on the same account is not permission to watch: the sharing phone still approves every
+  viewer, the picture stays end-to-end encrypted (the key is agreed between the two phones and never
+  stored), and both phones show the same check code.
 
 ## The Mac daemon's usage counts
 

@@ -250,6 +250,39 @@ struct ShareHint: Codable, Equatable, Sendable {
     }
 }
 
+/// The shared secret of an account share (no QR code). Both phones make an
+/// ephemeral P-256 key; the secret is HKDF over their ECDH result, bound to
+/// the tunnel id and both public keys. A directory that swapped a key would
+/// end up with different secrets on the two phones, so the check codes differ.
+enum ShareAccountKey {
+    static let info = Data("iphone-use/share/account/v1".utf8)
+
+    static func derive(_ shared: SharedSecret, tunnel: String, sharerPublic: Data, viewerPublic: Data) -> Data {
+        let key = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(tunnel.utf8),
+                                                 sharedInfo: info + sharerPublic + viewerPublic, outputByteCount: 32)
+        return key.withUnsafeBytes { Data($0) }
+    }
+
+    /// The viewer's side: the secret and the public key to send as `x-share-epk`.
+    static func viewer(offerPublic: String, tunnel: String) -> (secret: Data, publicKey: String)? {
+        guard let sharerPublic = Data(shareBase64URL: offerPublic),
+              let peer = try? P256.KeyAgreement.PublicKey(x963Representation: sharerPublic) else { return nil }
+        let own = P256.KeyAgreement.PrivateKey()
+        guard let shared = try? own.sharedSecretFromKeyAgreement(with: peer) else { return nil }
+        let viewerPublic = own.publicKey.x963Representation
+        return (derive(shared, tunnel: tunnel, sharerPublic: sharerPublic, viewerPublic: viewerPublic), viewerPublic.shareBase64URL)
+    }
+
+    /// The sharer's side, once a viewer's key arrives.
+    static func sharer(offerKey: Data, viewerPublic: String, tunnel: String) -> Data? {
+        guard let own = try? P256.KeyAgreement.PrivateKey(rawRepresentation: offerKey),
+              let viewerData = Data(shareBase64URL: viewerPublic),
+              let peer = try? P256.KeyAgreement.PublicKey(x963Representation: viewerData),
+              let shared = try? own.sharedSecretFromKeyAgreement(with: peer) else { return nil }
+        return derive(shared, tunnel: tunnel, sharerPublic: own.publicKey.x963Representation, viewerPublic: viewerData)
+    }
+}
+
 /// The sharing phone's session, kept in the shared Keychain group so the
 /// broadcast extension (a separate process) can read it.
 struct ShareRecord: Codable, Equatable, Sendable {
@@ -277,10 +310,31 @@ struct ShareRecord: Codable, Equatable, Sendable {
     var endedReason: String?
     /// Guidance received during the share, newest last (at most 20).
     var hints: [String]? = nil
+    /// Offered to the person's own signed-in devices instead of a QR code
+    /// (docs/design/accounts.md). Until a viewer arrives `secret` is empty
+    /// and this holds the sharer's ephemeral P-256 private key.
+    var offerKey: Data? = nil
+    var viaAccount: Bool? = nil
 
     static func new(relay: URL, sharerName: String) -> ShareRecord {
         ShareRecord(id: shareRandomHex(16), tunnelKey: shareRandomHex(32), secret: shareRandomBytes(32),
                     relay: relay, sharerName: sharerName, createdAt: Date())
+    }
+
+    /// A share offered through the account directory: the secret is agreed
+    /// with the first viewer (ECDH), so the directory never holds it.
+    static func newAccountOffer(relay: URL, sharerName: String) -> ShareRecord {
+        var record = new(relay: relay, sharerName: sharerName)
+        record.secret = Data()
+        record.offerKey = P256.KeyAgreement.PrivateKey().rawRepresentation
+        record.viaAccount = true
+        return record
+    }
+
+    /// The public half of `offerKey`, as published in the directory.
+    var offerPublicKey: String? {
+        guard let offerKey, let key = try? P256.KeyAgreement.PrivateKey(rawRepresentation: offerKey) else { return nil }
+        return key.publicKey.x963Representation.shareBase64URL
     }
 
     var invite: ShareInvite { ShareInvite(relay: relay, id: id, secret: secret, sharerName: sharerName) }

@@ -258,11 +258,43 @@ final class AppModel: ObservableObject {
     /// instead of adding a twin.
     @discardableResult
     func pair(_ link: PairLink) async -> AddOutcome {
+        await pairing(base: link.base, retryCode: link.code) { client in try await client.pair(code: link.code) }
+    }
+
+    /// Connects a Mac signed in to the same account: no scan, the daemon
+    /// takes this account's token instead of a pairing code.
+    @discardableResult
+    func pair(account mac: AccountDevice) async -> AddOutcome {
+        // The account token only travels over HTTPS (its relay or public address).
+        let candidates = mac.accountPairAddresses
+        // A Mac saved before under one of those addresses keeps its entry.
+        let known = candidates.first { url in devices.contains { $0.address == url.absoluteString } }
+        guard let base = known ?? candidates.first else {
+            let message = mac.daemonAddresses.isEmpty
+                ? String(localized: "这台 Mac 还没有可用的地址。确认它上面的 iphone-use 在运行。")
+                : String(localized: "这台 Mac 只有局域网地址，账号登录信息不能明文发过去。请扫码连接，或让它的 iphone-use 打开中继后再试。")
+            let outcome = AddOutcome.rejected(message, canSaveAnyway: false)
+            addError = Self.message(outcome)
+            return outcome
+        }
+        let isNew = !devices.contains { $0.address == base.absoluteString }
+        let outcome = await pairing(base: base, retryCode: nil) { client in
+            let token = try await AccountModel.shared.accessToken()
+            return try await client.pair(accountToken: token)
+        }
+        if isNew, let record = devices.first(where: { $0.address == base.absoluteString }) {
+            rename(record.id, to: mac.name)
+        }
+        return outcome
+    }
+
+    private func pairing(base: URL, retryCode: String?,
+                         redeem: @escaping (DaemonClient) async throws -> String) async -> AddOutcome {
         adding = true
         addError = nil
         defer { adding = false }
-        let address = link.base.absoluteString
-        let client = DaemonClient(base: link.base)
+        let address = base.absoluteString
+        let client = DaemonClient(base: base)
         let (list, record) = DeviceStore.upsert(address, into: devices)
         let existing = sessions[record.id]
         let session = existing ?? DeviceSession(record: record)
@@ -281,7 +313,7 @@ final class AppModel: ObservableObject {
         }
         if session.phase != .connected { session.phase = .connecting }
         do {
-            let token = try await client.pair(code: link.code)
+            let token = try await redeem(client)
             // Kept before anything else can fail: the code is spent now.
             Keychain.save(password: token, for: DeviceSession.deviceAccount(address))
             session.pendingPair = nil
@@ -300,8 +332,8 @@ final class AppModel: ObservableObject {
                 show(problem.sentence)
                 return .saved(record.id, problem)
             }
-            if problem.retryable {
-                session.pendingPair = .init(code: link.code, scannedAt: Date())
+            if problem.retryable, let retryCode {
+                session.pendingPair = .init(code: retryCode, scannedAt: Date())
             }
             session.fail(problem)
             show(String(localized: "已保存这台 Mac，但现在没连上：\(problem.title)"))
