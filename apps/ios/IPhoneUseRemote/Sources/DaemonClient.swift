@@ -360,12 +360,18 @@ final class DaemonClient: @unchecked Sendable {
     }
 
     private func postPair(_ body: [String: String]) async throws -> (Data, HTTPURLResponse) {
-        try await prepareAuthenticationRoute()
-        var request = URLRequest(url: base.appendingPathComponent( "pair"))
+        let byAccount = body["account_token"] != nil
+        if !byAccount { try await prepareAuthenticationRoute() }
+        let endpoint = byAccount ? publicBase : base
+        if byAccount {
+            guard endpoint.scheme?.lowercased() == "https", endpoint.host != nil,
+                  endpoint.user == nil, endpoint.password == nil else { throw DaemonError.notIphoneUse }
+        }
+        var request = URLRequest(url: endpoint.appendingPathComponent("pair"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await send(request)
+        let (data, response) = try await send(request, followRedirects: !byAccount, repeatable: !byAccount)
         switch response.statusCode {
         case 200:
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -691,7 +697,7 @@ extension Data {
 }
 
 /// Keeps `/login`'s 303 visible so its Set-Cookie is read and the status checked.
-private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+final class NoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest) async -> URLRequest? {

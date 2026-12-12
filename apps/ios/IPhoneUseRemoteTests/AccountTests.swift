@@ -94,6 +94,11 @@ final class AccountTests: XCTestCase {
         """
         let server = try XCTUnwrap(AccountServer.parse(Data(body.utf8), relay: relay))
         XCTAssertEqual(server.clientID, "app")
+        for endpoint in ["http://id.example/token", "https://user@id.example/token", "/token"] {
+            let unsafe = body.replacingOccurrences(of: "https://id.example/token", with: endpoint)
+            XCTAssertNil(AccountServer.parse(Data(unsafe.utf8), relay: relay))
+        }
+        XCTAssertNil(AccountServer.parse(Data(body.utf8), relay: URL(string: "http://relay.example")!))
         XCTAssertNil(server.revocationEndpoint)
         XCTAssertEqual(server.deleteURL?.absoluteString, "https://id.example/api/account")
         XCTAssertNil(AccountServer.parse(Data(#"{"version":1,"accounts":null}"#.utf8), relay: relay))

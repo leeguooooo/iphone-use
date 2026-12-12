@@ -39,6 +39,14 @@ struct AccountServer: Codable, Equatable, Sendable {
               let authorize = (a["authorization_endpoint"] as? String).flatMap(URL.init(string:)),
               let token = (a["token_endpoint"] as? String).flatMap(URL.init(string:)) else { return nil }
         func url(_ key: String) -> URL? { (a[key] as? String).flatMap(URL.init(string:)) }
+        guard let issuerURL = URL(string: issuer) else { return nil }
+        let endpoints = [relay, issuerURL, authorize, token] + [
+            url("revocation_endpoint"), url("account_url"), url("account_delete_url")
+        ].compactMap { $0 }
+        guard endpoints.allSatisfy({ endpoint in
+            endpoint.scheme?.lowercased() == "https" && endpoint.host?.isEmpty == false &&
+                endpoint.user == nil && endpoint.password == nil
+        }) else { return nil }
         return AccountServer(relay: relay, issuer: issuer, clientID: client,
                              scopes: (a["scopes"] as? String) ?? "openid profile email",
                              authorizationEndpoint: authorize, tokenEndpoint: token,
@@ -342,7 +350,7 @@ final class AccountModel: ObservableObject {
             var request = URLRequest(url: deleteURL)
             request.httpMethod = "DELETE"
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await URLSession.shared.data(for: request, delegate: NoRedirect())
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status) else {
                 let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -479,7 +487,7 @@ final class AccountModel: ObservableObject {
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             }
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await URLSession.shared.data(for: request, delegate: NoRedirect())
                 return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
             } catch {
                 throw AccountError.network(error.localizedDescription)
@@ -496,7 +504,7 @@ final class AccountModel: ObservableObject {
         let data: Data
         let status: Int
         do {
-            let (body, response) = try await URLSession.shared.data(from: url)
+            let (body, response) = try await URLSession.shared.data(from: url, delegate: NoRedirect())
             data = body
             status = (response as? HTTPURLResponse)?.statusCode ?? 0
         } catch {
@@ -518,7 +526,7 @@ final class AccountModel: ObservableObject {
         c.queryItems = fields.map { URLQueryItem(name: $0.key, value: $0.value) }
         request.httpBody = (c.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await URLSession.shared.data(for: request, delegate: NoRedirect())
             return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
         } catch {
             throw AccountError.network(error.localizedDescription)
