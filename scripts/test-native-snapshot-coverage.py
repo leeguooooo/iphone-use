@@ -19,6 +19,7 @@ prefix = r'''
 @interface IPURBridge : NSObject
 + (id)requestSnapshotForElement:(id)e maxDepth:(NSInteger)d maxNodes:(NSInteger)n error:(NSString **)err;
 + (NSString *)elementTypeName:(NSInteger)t;
++ (int)pidForAXElement:(id)e;
 + (NSDictionary *)runnerTreeForAXElement:(id)e maxDepth:(NSInteger)d maxNodes:(NSInteger)n extensionCallLimit:(NSInteger)c rememberKey:(NSString *)k;
 + (NSDictionary *)runnerTreeForAXElement:(id)e maxDepth:(NSInteger)d maxNodes:(NSInteger)n extensionCallLimit:(NSInteger)c rememberKey:(NSString *)k includeElements:(BOOL)b;
 + (NSDictionary *)runnerTreeForAXElement:(id)e maxDepth:(NSInteger)d maxNodes:(NSInteger)n extensionCallLimit:(NSInteger)c rememberKey:(NSString *)k includeElements:(BOOL)b budgetMs:(NSInteger)ms;
@@ -40,7 +41,8 @@ static NSTimeInterval testUptime = 100;
 constants = '\n'.join(line for line in src.splitlines() if line.startswith('NSString *const IPUR'))
 types = between('@interface IPURFrontier', '@implementation IPURBridge')
 types += next(line for line in src.splitlines() if line.startswith('static NSInteger const IPURDepthLadder'))+'\n'
-helpers = between('static id IPURKVC', 'static NSDictionary *IPURRect')
+# The definition, not the forward declaration IPURHostedHitOwners needs.
+helpers = between('static id IPURKVC(id snapshot, NSString *key)\n{', 'static NSDictionary *IPURRect')
 helpers += 'static NSDictionary *IPURRect(id snapshot) { return @{}; }\n'
 helpers += between('static NSString *IPURBoolString', '+ (NSDictionary<NSString *, id> *)runnerTreeForAXElement:')
 method_start = src.index('+ (NSDictionary<NSString *, id> *)runnerTreeForAXElement:')

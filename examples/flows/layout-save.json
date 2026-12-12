@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "app": "com.example.game",
+  "category": "games",
+  "guard_app": true,
+  "name": "Layout: save",
+  "risk": "side_effect",
+  "description": "Template. Press the layout's save button and wait until the saved state shows. Run it on its own, after the moves.",
+  "steps": [
+    {
+      "kind": "tap_locator",
+      "locator": {
+        "label": "Save"
+      },
+      "require": {
+        "kind": "wait_for",
+        "expect": {
+          "present": [
+            {
+              "label": "Save",
+              "enabled": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "kind": "wait_for",
+      "expect": {
+        "absent": [
+          {
+            "label": "Save"
+          }
+        ]
+      },
+      "timeout_ms": 10000
+    }
+  ]
+}

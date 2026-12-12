@@ -27,8 +27,8 @@
 //!   testmanagerd connection that started it, i.e. as long as the launcher
 //!   process. Launched over USB it ends when the cable is pulled (iPhone 12
 //!   mini, iOS 15.4.1); launched over Wi-Fi it keeps running with no cable. So
-//!   setup launches over Wi-Fi whenever the phone's lockdownd answers on its
-//!   LAN address, and over USB otherwise.
+//!   when USB is also available, setup prefers Wi-Fi only after the paired
+//!   image-mounter path answers on the phone's LAN address.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -285,18 +285,63 @@ pub fn launch_argv(udid: &str, host: Option<&str>, bundle: &str) -> Vec<String> 
     args
 }
 
-/// Run the launcher to completion, bounded: (stdout + stderr, exit code).
-pub fn run_launcher(launcher: &Path, args: &[String], limit: Duration) -> (String, Option<i32>) {
+/// How a bounded launcher run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherExit {
+    Code(i32),
+    /// Ended by this signal (SIGKILL, SIGTERM, a crash, ...).
+    Signal(i32),
+    /// Still running at the time limit, so it was killed.
+    TimedOut,
+    /// Never ran: the output file or the process could not be created.
+    NotStarted,
+}
+
+impl LauncherExit {
+    pub fn success(self) -> bool {
+        self == Self::Code(0)
+    }
+
+    pub fn code(self) -> Option<i32> {
+        match self {
+            Self::Code(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    fn describe(self) -> String {
+        match self {
+            Self::Code(code) => format!("launcher exit {code}"),
+            Self::Signal(signal) => format!("launcher ended by signal {signal}"),
+            Self::TimedOut => "launcher timed out and was killed".to_string(),
+            Self::NotStarted => "launcher did not start".to_string(),
+        }
+    }
+
+    fn from_status(status: std::process::ExitStatus) -> Self {
+        use std::os::unix::process::ExitStatusExt;
+        match (status.code(), status.signal()) {
+            (Some(code), _) => Self::Code(code),
+            (None, Some(signal)) => Self::Signal(signal),
+            // Neither is possible on Unix; keep it distinguishable anyway.
+            (None, None) => Self::Code(-1),
+        }
+    }
+}
+
+/// Run the launcher to completion, bounded: (stdout + stderr, how it ended).
+pub fn run_launcher(launcher: &Path, args: &[String], limit: Duration) -> (String, LauncherExit) {
+    let not_started = || (String::new(), LauncherExit::NotStarted);
     let Ok(output_file) = tempfile::NamedTempFile::new() else {
-        return (String::new(), None);
+        return not_started();
     };
     // One open file description for both streams, so their writes append
     // to the same offset instead of overwriting each other.
     let Ok(out) = output_file.reopen() else {
-        return (String::new(), None);
+        return not_started();
     };
     let Ok(err) = out.try_clone() else {
-        return (String::new(), None);
+        return not_started();
     };
     let Ok(mut child) = std::process::Command::new(launcher)
         .args(args)
@@ -305,25 +350,32 @@ pub fn run_launcher(launcher: &Path, args: &[String], limit: Duration) -> (Strin
         .stderr(err)
         .spawn()
     else {
-        return (String::new(), None);
+        return not_started();
     };
     let deadline = std::time::Instant::now() + limit;
-    let code = loop {
+    let exit = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status.code(),
+            Ok(Some(status)) => break LauncherExit::from_status(status),
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(100))
             }
-            _ => {
+            Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                break LauncherExit::TimedOut;
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break child
+                    .wait()
+                    .map(LauncherExit::from_status)
+                    .unwrap_or(LauncherExit::Code(-1));
             }
         }
     };
     (
         std::fs::read_to_string(output_file.path()).unwrap_or_default(),
-        code,
+        exit,
     )
 }
 
@@ -335,6 +387,34 @@ pub enum Mount {
     /// remount: only restarting the phone helps.
     NeedsReboot,
     Failed(String),
+}
+
+/// With a physical cable available, only commit to a Wi-Fi launch after the
+/// selected phone answers the image-service probe. Off cable, let mount
+/// report the real Wi-Fi failure rather than selecting a nonexistent USB path.
+pub fn select_launch_host(
+    launcher: &Path,
+    udid: &str,
+    wifi: Option<String>,
+    on_usb: bool,
+) -> Option<String> {
+    wifi.filter(|host| {
+        if !on_usb {
+            return true;
+        }
+        let mut args = vec!["probe-mounter".to_string()];
+        args.extend(target_args(udid, Some(host)));
+        run_launcher(launcher, &args, Duration::from_secs(15)).1.success()
+    })
+}
+
+/// After a mount over USB: true when testmanagerd also starts over Wi-Fi at
+/// `host` (an `InvalidService` answer counts as not answering).
+pub fn wifi_services_answer(launcher: &Path, udid: &str, host: &str) -> bool {
+    let mut args = vec!["probe-mounter".to_string()];
+    args.extend(target_args(udid, Some(host)));
+    args.push("--require-services".to_string());
+    run_launcher(launcher, &args, Duration::from_secs(15)).1.success()
 }
 
 /// Mount the Developer Disk Image unless one is, and prove testmanagerd
@@ -349,11 +429,11 @@ pub fn mount(launcher: &Path, udid: &str, host: Option<&str>, dmg: &Path, sig: &
         sig.to_string_lossy().into_owned(),
         "--remount".to_string(),
     ]);
-    let (out, code) = run_launcher(launcher, &args, Duration::from_secs(120));
-    match code {
+    let (out, exit) = run_launcher(launcher, &args, Duration::from_secs(120));
+    match exit.code() {
         Some(0) => Mount::Ready,
         Some(3) => Mount::NeedsReboot,
-        _ => Mount::Failed(last_error(&out)),
+        _ => Mount::Failed(launcher_failure(&out, exit)),
     }
 }
 
@@ -362,12 +442,28 @@ pub fn install(launcher: &Path, udid: &str, host: Option<&str>, app: &Path) -> R
     let mut args = vec!["install".to_string()];
     args.extend(target_args(udid, host));
     args.extend(["--app".to_string(), app.to_string_lossy().into_owned()]);
-    let (out, code) = run_launcher(launcher, &args, Duration::from_secs(240));
-    if code == Some(0) {
+    let (out, exit) = run_launcher(launcher, &args, Duration::from_secs(240));
+    if exit.success() {
         Ok(())
     } else {
-        Err(last_error(&out))
+        Err(launcher_failure(&out, exit))
     }
+}
+
+/// Every `error:` line the launcher printed (the underlying cause usually
+/// comes before the summary line), else its last line, plus how it ended.
+/// A launcher ended by a signal prints no `error:` line at all.
+pub fn launcher_failure(output: &str, exit: LauncherExit) -> String {
+    let errors: Vec<&str> = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("error: "))
+        .collect();
+    let detail = if errors.is_empty() {
+        format!("no error reported; last output: {}", last_error(output))
+    } else {
+        errors.join("; ")
+    };
+    format!("{detail} ({})", exit.describe())
 }
 
 /// The launcher's last `error:` line, else its last line.
@@ -915,6 +1011,70 @@ mod tests {
         assert_eq!(usb, ["launch", "--udid", "00008101-000409443404001E", "--bundle-id", "com.leeguoo.iphone-use.runner.6zpxg4kvvs.xctrunner"]);
         let wifi = launch_argv("U", Some("192.168.0.59"), "b");
         assert_eq!(wifi, ["launch", "--udid", "U", "--host", "192.168.0.59", "--bundle-id", "b.xctrunner"]);
+    }
+
+    #[test]
+    fn cable_fallback_requires_a_successful_wifi_image_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("launcher");
+        let calls = dir.path().join("launcher.calls");
+        std::fs::write(
+            &launcher,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.calls"
+test -f "$0.ready"
+"#,
+        ).unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let available_wifi = Some("192.0.2.130".to_string());
+        // iOS 16.5 regression: a cached Wi-Fi address accepts TCP, but its
+        // developer image service does not answer. Choose the attached cable.
+        assert_eq!(select_launch_host(&launcher, "IX", available_wifi.clone(), true), None);
+        let expected = "probe-mounter --udid IX --host 192.0.2.130\n";
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected);
+
+        // With no cable, there is no fallback; an explicit USB configuration
+        // supplies no Wi-Fi candidate. Neither case needs the extra probe.
+        assert_eq!(select_launch_host(&launcher, "IX", available_wifi.clone(), false), available_wifi);
+        assert_eq!(select_launch_host(&launcher, "IX", None, true), None);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected);
+        std::fs::write(launcher.with_extension("ready"), "").unwrap();
+        assert_eq!(select_launch_host(&launcher, "IX", available_wifi.clone(), true), available_wifi);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), expected.repeat(2));
+    }
+
+    #[test]
+    fn launcher_failure_keeps_every_error_and_the_exit() {
+        let wifi = "+2.31s heartbeat up (interval 10s)\nerror: AFC file descriptor dropped (PublicStaging/x)\nerror: install /a.app: device socket io failed\n";
+        assert_eq!(
+            launcher_failure(wifi, LauncherExit::Code(1)),
+            "AFC file descriptor dropped (PublicStaging/x); install /a.app: device socket io failed (launcher exit 1)"
+        );
+        assert_eq!(
+            launcher_failure("+2.99s heartbeat up (interval 10s)\n", LauncherExit::Signal(9)),
+            "no error reported; last output: +2.99s heartbeat up (interval 10s) (launcher ended by signal 9)"
+        );
+        assert_eq!(launcher_failure("", LauncherExit::NotStarted), "no error reported; last output: no output (launcher did not start)");
+    }
+
+    #[test]
+    fn run_launcher_reports_how_the_launcher_ended() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let limit = Duration::from_secs(5);
+        assert_eq!(run_launcher(&script("ok", "echo hi"), &[], limit), ("hi\n".to_string(), LauncherExit::Code(0)));
+        assert_eq!(run_launcher(&script("fail", "exit 4"), &[], limit).1, LauncherExit::Code(4));
+        assert_eq!(run_launcher(&script("term", "kill -TERM $$"), &[], limit).1, LauncherExit::Signal(15));
+        assert_eq!(run_launcher(&script("slow", "sleep 5"), &[], Duration::from_millis(300)).1, LauncherExit::TimedOut);
+        assert_eq!(run_launcher(&dir.path().join("missing"), &[], limit).1, LauncherExit::NotStarted);
     }
 
     #[test]

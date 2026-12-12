@@ -245,10 +245,7 @@ pub(crate) async fn with_dispatch_probe<T>(
     DISPATCH_PROBE.scope((route, dispatched), work).await
 }
 
-pub(crate) async fn execute_timed(
-    client: reqwest::Client,
-    request: reqwest::Request,
-) -> reqwest::Result<reqwest::Response> {
+async fn check_control_permit() {
     let control_revoked = CONTROL_PERMIT.try_with(|permit| {
         if permit.current() { return false; }
         permit.revoke();
@@ -257,8 +254,25 @@ pub(crate) async fn execute_timed(
     if control_revoked {
         // Only with_control_permit installs this task local. Its select cancels
         // this future; never resume the caller with a synthetic transport error.
-        return std::future::pending().await;
+        std::future::pending::<()>().await;
     }
+}
+
+fn admit_control_mutation() {
+    let _ = CONTROL_PERMIT.try_with(|permit| permit.admit_mutation());
+}
+
+/// A hardware key is a screen mutation on a transport outside the Runner.
+pub(crate) async fn admit_hardware_mutation() {
+    check_control_permit().await;
+    admit_control_mutation();
+}
+
+pub(crate) async fn execute_timed(
+    client: reqwest::Client,
+    request: reqwest::Request,
+) -> reqwest::Result<reqwest::Response> {
+    check_control_permit().await;
     if REQUEST_PERMIT.try_with(|permit| permit()).is_ok_and(|allowed| !allowed) {
         let mut response = axum::http::Response::new(bytes::Bytes::from_static(
             br#"{"value":{"error":"observation_scope_changed","message":"observation authorization changed; no request sent"}}"#));
@@ -285,7 +299,7 @@ pub(crate) async fn execute_timed(
         _ => true,
     };
     if mutating {
-        let _ = CONTROL_PERMIT.try_with(|permit| permit.admit_mutation());
+        admit_control_mutation();
     }
     let response = match client.execute(request).await {
         Ok(response) => response,

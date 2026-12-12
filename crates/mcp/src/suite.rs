@@ -248,6 +248,7 @@ fn compile_step(
     origin: String,
     role: &'static str,
 ) -> Result<CompiledStep> {
+    crate::server::refuse_batch_only_step(value).with_context(|| format!("{origin}: invalid step"))?;
     let step: PhoneStep =
         serde_json::from_value(value.clone()).with_context(|| format!("{origin}: invalid step"))?;
     let request = phone_steps_request(vec![step]).map_err(|e| anyhow::anyhow!("{origin}: {e}"))?;

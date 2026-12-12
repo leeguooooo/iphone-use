@@ -1,4 +1,7 @@
+# Forks (repository owner other than leeguooooo) always run on GitHub-hosted runners: the build Mac is not theirs.
 name: Release Binaries
+# Runners: jobs moved off GitHub-hosted runners follow the repository variable USE_HOSTED_RUNNERS
+# (self-hosted `build` Mac by default, "true" = GitHub-hosted); the older jobs follow SELF_HOSTED_RUNNER.
 
 # Trigger on version tags (e.g. v0.2.0) pushed to the repo,
 # OR manually via the Actions UI (workflow_dispatch).
@@ -23,12 +26,14 @@ jobs:
   build-macos:
     name: Build macOS binary & create release
     if: inputs.registry_release == ''
-    runs-on: macos-15
+    runs-on: ${{ (vars.USE_HOSTED_RUNNERS == 'true' || github.repository_owner != 'leeguooooo') && 'macos-15' || fromJSON('["self-hosted","build"]') }}
     # The `secrets` context is NOT available in step `if:` expressions (GitHub
     # rejects the workflow at parse time). Map the gate secrets into job-level
     # env (job env CAN reference secrets); steps gate on `env.*` instead.
     env:
-      DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
+      CARGO_BUILD_JOBS: "2"
+      # The self-hosted build Mac has only its default Xcode.
+      DEVELOPER_DIR: ${{ (vars.USE_HOSTED_RUNNERS == 'true' || github.repository_owner != 'leeguooooo') && '/Applications/Xcode_16.2.app/Contents/Developer' || '/Applications/Xcode.app/Contents/Developer' }}
       HAS_SIGNING: ${{ secrets.APPLE_SIGNING_CERTIFICATE != '' && secrets.APPLE_SIGNING_CERTIFICATE_PASSWORD != '' }}
       # Notarization accepts either an App Store Connect API key (preferred:
       # no Apple ID password, no 2FA, revocable per key) or an Apple ID with
@@ -111,12 +116,17 @@ jobs:
 
       # ── Rust toolchain ───────────────────────────────────────────────────────
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; explicit stable toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; explicit stable toolchain
         with:
           toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios
           components: llvm-tools-preview
 
+      - name: Keep Cargo downloads separate from other repositories on build
+        if: runner.environment == 'self-hosted'
+        run: |
+          mkdir -p "$HOME/.cache/iphone-use/cargo"
+          echo "CARGO_HOME=$HOME/.cache/iphone-use/cargo" >> "$GITHUB_ENV"
       - name: Cache Rust build artefacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -339,8 +349,22 @@ jobs:
         run: |
           KEYCHAIN="build.keychain"
           KEYCHAIN_PASS="$(openssl rand -hex 16)"
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
-          security default-keychain -s "$KEYCHAIN"
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            # Persistent build Mac: leave the user's default keychain alone; put a fresh throwaway
+            # keychain in front of the search list ("Remove the signing keychain" deletes it).
+            security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+            orig_kcs=()
+            while IFS= read -r k; do k="${k#"${k%%[![:space:]]*}"}"; k="${k#\"}"; orig_kcs+=("${k%\"}"); done < <(security list-keychains -d user)
+            security list-keychains -d user -s "$KEYCHAIN" "${orig_kcs[@]}"
+            # Hosted images ship Apple's Developer ID G2 intermediate; the build Mac does not, and codesign
+            # then fails with errSecInternalComponent ("unable to build chain to self-signed root").
+            curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+            security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$KEYCHAIN" || true
+          else
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+            security default-keychain -s "$KEYCHAIN"
+          fi
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
           echo "$APPLE_SIGNING_CERTIFICATE" | base64 --decode > /tmp/signing_cert.p12
           security import /tmp/signing_cert.p12 \
@@ -467,7 +491,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install xcodegen >/dev/null
+          command -v xcodegen >/dev/null || brew install xcodegen >/dev/null
           bash scripts/build-browser-session.sh device
           browser=apps/ios/SessionLibraries/iphoneos/libipu_browser_session.a
           (cd experiments/phone-self-host/launcher && sh build.sh)
@@ -540,7 +564,7 @@ jobs:
       # artifact instead to allow smoke-testing without creating a release.
       - name: Create GitHub Release and upload assets
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           files: |
             iPhoneUse.app.zip
@@ -561,6 +585,8 @@ jobs:
 
       - name: Upload artifact (dry-run / workflow_dispatch)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        # Artifact storage is unavailable on this account for now; the dry run still counts.
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: iPhoneUse-dry-run
@@ -577,6 +603,11 @@ jobs:
             browser-use-bridge-macos-universal.tar.gz.sha256
           retention-days: 7
 
+      # The throwaway signing keychain must not outlive the job on a self-hosted runner.
+      - name: Remove the signing keychain
+        if: always() && env.HAS_SIGNING == 'true' && runner.environment == 'self-hosted'
+        run: security delete-keychain build.keychain 2>/dev/null || true
+
   # List the release in the official MCP Registry (registry.modelcontextprotocol.io).
   # GitHub OIDC proves the io.github.leeguooooo namespace, so no secret is
   # needed. Run explicitly only after draft assets pass verification and the
@@ -587,6 +618,7 @@ jobs:
     if: >-
       always() &&
       github.event_name == 'workflow_dispatch' && inputs.registry_release != ''
+    # Stays GitHub-hosted: it runs the pinned Linux mcp-publisher binary.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true

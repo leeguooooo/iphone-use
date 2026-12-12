@@ -69,3 +69,41 @@ pub fn png_dimensions(bytes: &[u8], max_pixels: u64) -> Option<(u32, u32)> {
     (w > 0 && h > 0 && w <= 8192 && h <= 8192 && (w as u64) * (h as u64) <= max_pixels)
         .then_some((w, h))
 }
+
+/// Find a reference picture inside a region of a fresh frame (`locate_image`).
+/// Exactly one match binds its centre to a name later steps tap or drag `at`;
+/// none or several stop the batch before the next input.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ImageLocate {
+    /// PNG of the thing to find, cut from a full-frame screenshot (base64, at most 48 KiB encoded).
+    pub reference_png: String,
+    /// Pixel width of the full screenshot the reference was cut from, so it
+    /// is scaled to the live frame.
+    pub frame_width: u32,
+    /// Normalized [x,y,width,height] to search, top-left origin; default whole frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<[f64; 4]>,
+    /// Minimum similarity of a candidate, 0.5..1, default 0.9.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_similarity: Option<f64>,
+}
+impl ImageLocate {
+    pub fn as_assertion(&self) -> ImageAssertion {
+        ImageAssertion {
+            reference_png: self.reference_png.clone(),
+            region: self.region,
+            min_similarity: Some(self.threshold()),
+        }
+    }
+    pub fn threshold(&self) -> f64 {
+        self.min_similarity.unwrap_or(0.9)
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if !(16..=8192).contains(&self.frame_width) {
+            return Err("frame_width must be the source screenshot's pixel width (16..8192)".into());
+        }
+        self.as_assertion().validate()
+    }
+}

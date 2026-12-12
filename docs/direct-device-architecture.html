@@ -1101,9 +1101,9 @@
               <tr>
                 <td>D13</td>
                 <td>Switcher</td>
-                <td>检查工具栏并发送 switcher 负向请求。</td>
-                <td>工具栏没有 Switcher 按钮；服务返回 unsupported，不假成功。</td>
-                <td>页面截图、422 响应。</td>
+                <td>检查工具栏并发送 switcher 请求，分别在有、无硬件桥时。</td>
+                <td>没有硬件桥：工具栏没有 Switcher 按钮，服务返回 <code>needs_hardware_bridge</code>，不假成功。有硬件桥：按钮出现，App 切换器打开，回复带 <code>via: hardware</code>。</td>
+                <td>页面截图、两种回复。</td>
               </tr>
               <tr>
                 <td>D14</td>

@@ -2084,7 +2084,7 @@ impl Setup {
     fn launch(&mut self, xcodebuild: &Path, xctestrun: &Path, from_cache: bool) -> Step<String> {
         let probe = checks::on_usb(&self.ctx.udid, &checks::usb_udids());
         let previous_session = if probe { self.runner_session() } else { None };
-        let no_diagnostics = !runner::test_diagnostics_wanted() && xcodebuild_has_no_diagnostics(xcodebuild);
+        let no_diagnostics = !runner::test_diagnostics_wanted() && runner::xcodebuild_has_no_diagnostics(xcodebuild);
         sweep_launch_logs();
         // A launch that keeps diagnostics on for debugging gets Xcode's
         // recording back; every other launch records nothing on the phone.
@@ -3354,19 +3354,41 @@ impl Setup {
         {
             return self.locked_retry();
         }
+        // An iOS 15/16 runner ends with the connection that launched it, so
+        // turning Wi-Fi off (or pulling the cable) ends it while the phone
+        // stays here over the other path. That is a network change, not the
+        // person ending the session: start again over the path that is up.
+        let path_switch = if cause == "runner" {
+            self.legacy_ios.as_ref().and_then(|legacy| {
+                legacy_path_switch(
+                    legacy.host.is_some(),
+                    legacy_reachable_over_wifi(&self.ctx),
+                    self.legacy_on_usb(),
+                )
+            })
+        } else {
+            None
+        };
         // The person held both volume keys: iOS revoked UI automation (the
         // runner lives on, refused), or the runner process ended with the
         // phone here and unlocked. Leave the phone to them; the next request
         // brings the runner back.
-        if let Some(reason) = runner_end_reason(
-            cause,
-            runner::log_shows_automation_revoked(&self.ctx.run_log, log_mark),
-            runner::log_shows_connection_invalidated(&self.ctx.run_log, log_mark),
-            runner::log_shows_runner_crash(&self.ctx.run_log, log_mark),
-        ) {
-            return self.park_on_phone(reason);
+        if path_switch.is_none() {
+            if let Some(reason) = runner_end_reason(
+                cause,
+                runner::log_shows_automation_revoked(&self.ctx.run_log, log_mark),
+                runner::log_shows_connection_invalidated(&self.ctx.run_log, log_mark),
+                runner::log_shows_runner_crash(&self.ctx.run_log, log_mark),
+            ) {
+                return self.park_on_phone(reason);
+            }
         }
         match cause {
+            _ if path_switch.is_some() => {
+                let message = path_switch.unwrap_or_default();
+                warn(message);
+                self.phase("building", "", message);
+            }
             "unreachable" => {
                 warn(&format!(
                     "the device runner missed /status {failures} of the last {} probes while the runner and both relays stayed alive — rebuilding",
@@ -3427,6 +3449,22 @@ impl Setup {
             Role::Runner,
         );
         Err(Exit(1))
+    }
+}
+
+/// An iOS 15/16 runner lives exactly as long as the connection that launched
+/// it. When that path is gone and the other one is up, the runner ended
+/// because the network changed: say which way it restarts. `None` leaves the
+/// end to [`runner_end_reason`] (both paths up: something else ended it).
+fn legacy_path_switch(launched_over_wifi: bool, wifi_up: bool, on_usb: bool) -> Option<&'static str> {
+    match (launched_over_wifi, wifi_up, on_usb) {
+        (true, false, true) => Some(
+            "the Wi-Fi the device runner was started over went away (Wi-Fi off or another network) and the runner ended with it; restarting it over USB",
+        ),
+        (false, true, false) => Some(
+            "the cable the device runner was started over was pulled and the runner ended with it; restarting it over Wi-Fi",
+        ),
+        _ => None,
     }
 }
 
@@ -3984,6 +4022,12 @@ mod tests {
     fn session_end_evidence_never_enables_automatic_rebuild() {
         use crate::phone_exit::Reason;
         assert_eq!(runner_end_reason("revoked", false, true, false), Some(Reason::Exited));
+        // a lost launch path restarts over the other one instead of parking
+        assert!(legacy_path_switch(true, false, true).unwrap().contains("over USB"));
+        assert!(legacy_path_switch(false, true, false).unwrap().contains("over Wi-Fi"));
+        assert_eq!(legacy_path_switch(true, true, true), None, "Wi-Fi still up: not a network change");
+        assert_eq!(legacy_path_switch(false, true, true), None, "cable still in: not a network change");
+        assert_eq!(legacy_path_switch(true, false, false), None, "both gone: absent, handled before");
         assert_eq!(runner_end_reason("runner", true, true, false), Some(Reason::Exited));
         assert_eq!(runner_end_reason("runner", false, false, false), Some(Reason::Exited));
         assert_eq!(runner_end_reason("runner", false, true, false), Some(Reason::SessionInvalidated));
@@ -5356,31 +5400,6 @@ fn sweep_launch_logs() {
     }
 }
 
-/// Whether `xcodebuild` takes `-collect-test-diagnostics` (see
-/// [`runner::NO_TEST_DIAGNOSTICS`]). Asked once per supervisor run and
-/// xcodebuild; an xcodebuild whose `-help` cannot be read is treated as
-/// lacking it, so the launch keeps working on any Xcode.
-fn xcodebuild_has_no_diagnostics(xcodebuild: &Path) -> bool {
-    static CACHE: std::sync::Mutex<Option<(PathBuf, bool)>> = std::sync::Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((path, supported)) = cache.as_ref() {
-        if path == xcodebuild {
-            return *supported;
-        }
-    }
-    let supported = std::process::Command::new(xcodebuild)
-        .arg("-help")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .is_some_and(|out| {
-            runner::supports_no_test_diagnostics(&String::from_utf8_lossy(&out.stdout))
-                || runner::supports_no_test_diagnostics(&String::from_utf8_lossy(&out.stderr))
-        });
-    *cache = Some((xcodebuild.to_path_buf(), supported));
-    supported
-}
-
 /// This phone has run on the legacy path and its lockdownd answers on its
 /// recorded LAN address: setup can start it over Wi-Fi with no cable.
 pub fn legacy_reachable_over_wifi(ctx: &Ctx) -> bool {
@@ -5421,7 +5440,7 @@ impl Setup {
                 legacy.ios
             ),
             Some(legacy) => format!(
-                "device runner ready (iOS {}, started over USB because this Mac cannot reach the iPhone's lockdown over Wi-Fi): keep the cable in — the runner stops when it is pulled",
+                "device runner ready (iOS {}, started over USB): Wi-Fi can go off; pulling the cable ends this runner and it restarts over Wi-Fi on its own while the iPhone stays on this network",
                 legacy.ios
             ),
             None => "device runner and launchd supervisor verified".to_string(),
@@ -5503,8 +5522,8 @@ impl Setup {
             // what lets the next start go over the network; it needs one
             // trusted connection and survives reboots.
             let args = ["enable-wifi".to_string(), "--udid".into(), self.ctx.udid.clone()];
-            let (out, code) = legacy_ios::run_launcher(&launcher, &args, Duration::from_secs(20));
-            if code != Some(0) {
+            let (out, exit) = legacy_ios::run_launcher(&launcher, &args, Duration::from_secs(20));
+            if !exit.success() {
                 warn(&format!(
                     "could not turn on Wi-Fi lockdown for this iPhone ({}); it starts over USB",
                     legacy_ios::last_error(&out)
@@ -5522,7 +5541,8 @@ impl Setup {
                 legacy.wifi_mac = Some(mac);
             }
         }
-        let host = self.legacy_host();
+        let wifi = self.legacy_host();
+        let host = legacy_ios::select_launch_host(&launcher, &self.ctx.udid, wifi, on_usb);
         if host.is_none() && !on_usb {
             let mut message = legacy_needs_usb_message(&ios);
             if !self.ctx.wifi_tunnel_allowed() {
@@ -5543,7 +5563,7 @@ impl Setup {
                 ok(&format!("iOS {ios}: starting over USB (IPU_RUNNER_TRANSPORT=usb)"))
             }
             None => ok(&format!(
-                "iOS {ios}: starting over USB (lockdownd does not answer over Wi-Fi yet)"
+                "iOS {ios}: starting over USB (no usable Wi-Fi connection to the developer image service)"
             )),
         }
         self.phase(
@@ -5561,12 +5581,30 @@ impl Setup {
             }
         };
         let started = Instant::now();
-        match legacy_ios::mount(&launcher, &self.ctx.udid, host.as_deref(), &dmg, &signature) {
+        // After a phone restart the image (~20 MB) has to be uploaded again,
+        // and that upload dies over a slow Wi-Fi link just like the runner
+        // install. The mount belongs to the phone, not to the connection, so
+        // with the cable attached mount over USB.
+        let mount_host = if on_usb { None } else { host.as_deref() };
+        match legacy_ios::mount(&launcher, &self.ctx.udid, mount_host, &dmg, &signature) {
             legacy_ios::Mount::Ready => {
                 ok(&format!(
-                    "Developer Disk Image mounted; testmanagerd answers ({:.1}s)",
+                    "Developer Disk Image mounted over {}; testmanagerd answers ({:.1}s)",
+                    if mount_host.is_some() { "Wi-Fi" } else { "USB" },
                     started.elapsed().as_secs_f64()
                 ));
+                // Mounted over USB: the launch still needs testmanagerd to
+                // answer over Wi-Fi. The probe now sees the image and starts it.
+                if let (None, Some(ip)) = (mount_host, host.as_deref()) {
+                    if !legacy_ios::wifi_services_answer(&launcher, &self.ctx.udid, ip) {
+                        warn(&format!(
+                            "iOS {ios}: developer services do not answer over Wi-Fi; starting over USB instead (keep the cable in)"
+                        ));
+                        if let Some(legacy) = self.legacy_ios.as_mut() {
+                            legacy.host = None;
+                        }
+                    }
+                }
                 Ok(())
             }
             legacy_ios::Mount::NeedsReboot => {
@@ -5743,6 +5781,7 @@ impl Setup {
         let bundle = self.ctx.bundle_id.clone();
         let installed_file = legacy_ios::legacy_dir(&self.ctx).join("installed");
         let installed_key = format!("{udid}|{assembled_key}");
+        let on_usb = self.legacy_on_usb();
         if std::fs::read_to_string(&installed_file)
             .map(|k| k.trim().to_string())
             .ok()
@@ -5751,7 +5790,12 @@ impl Setup {
         {
             info("Installing the runner on the iPhone");
             let started = Instant::now();
-            if let Err(error) = legacy_ios::install(&launcher, &udid, host.as_deref(), &app) {
+            // The upload is ~40 MB of AFC traffic. Over a slow or lossy Wi-Fi
+            // link it dies mid-file ("device socket io failed"), so with the
+            // cable attached install over USB; the launch below still goes
+            // over Wi-Fi and survives the cable being pulled.
+            let install_host = if on_usb { None } else { host.as_deref() };
+            if let Err(error) = legacy_ios::install(&launcher, &udid, install_host, &app) {
                 self.phase(
                     "building-fail",
                     "runner",
@@ -5761,7 +5805,8 @@ impl Setup {
             }
             let _ = std::fs::write(&installed_file, format!("{installed_key}\n"));
             ok(&format!(
-                "Installed the runner ({:.1}s)",
+                "Installed the runner over {} ({:.1}s)",
+                if install_host.is_some() { "Wi-Fi" } else { "USB" },
                 started.elapsed().as_secs_f64()
             ));
         }
@@ -5770,7 +5815,9 @@ impl Setup {
         let lan_status = host
             .as_deref()
             .map(|ip| format!("http://{ip}:{RUNNER_DEVICE_PORT}/status"));
-        let on_usb = self.legacy_on_usb();
+        // Again: the install can take minutes, and a cable plugged in
+        // meanwhile lets the readiness loop below read the session over USB.
+        let on_usb = on_usb || self.legacy_on_usb();
         let started = 'launch: {
             'attempts: for attempt in 0..2 {
                 let _ = std::fs::write(&self.ctx.run_log, b"");

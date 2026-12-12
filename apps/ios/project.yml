@@ -10,6 +10,8 @@ targets:
     settings:
       base:
         CODE_SIGN_ENTITLEMENTS: IPhoneUseRemote/LocalControl.entitlements
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) IPU_SELF_HOSTED_CONTROL"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks /System/Developer/Library/Frameworks"
   PhoneLocalControlTunnel:
     type: app-extension
     platform: iOS

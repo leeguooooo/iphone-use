@@ -193,7 +193,22 @@ class Daemon:
         until = time.monotonic() + 15
         last = None
         while time.monotonic() < until:
-            last = self.metrics(nonce, identifier)
+            try:
+                last = self.metrics(nonce, identifier)
+            except urllib.error.HTTPError as error:
+                # During the fixture launch the runner can still see the prior
+                # app. Wait for proof of the new foreground; never retry input.
+                if error.code != 409 or ended:
+                    raise
+                try:
+                    refusal = json.loads(error.read(65536))
+                except (ValueError, OSError):
+                    raise error
+                finally:
+                    error.close()
+                if not isinstance(refusal, dict) or refusal.get("error") != "foreground_unproven":
+                    raise error
+                last = None
             if last is not None and (not ended or last.get("up_count", 0) > 0):
                 return last
             time.sleep(0.2)

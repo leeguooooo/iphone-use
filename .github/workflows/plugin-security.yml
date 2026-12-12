@@ -8,14 +8,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
+# Runner choice: when the repository variable SELF_HOSTED_RUNNER names a
+# self-hosted runner label (e.g. "build"), same-repository runs go there and
+# fork PRs keep the GitHub-hosted image, so outside code never executes on our
+# machine. Delete the variable to return everything to GitHub-hosted runners.
 jobs:
   scan:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && fromJSON(format('["self-hosted","{0}"]', vars.SELF_HOSTED_RUNNER)) || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: hashgraph-online/ai-plugin-scanner-action@fe3a28696ed8316792c076c495482f602a59205d # v1.2.809; scanner 3.58.0
+      - uses: hashgraph-online/ai-plugin-scanner-action@73376037d699497132dc1587f82e8abcbd426369 # v1.2.823; scanner 3.61.0
         with:
           plugin_dir: .
           min_score: 80

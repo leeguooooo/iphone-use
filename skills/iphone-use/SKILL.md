@@ -195,7 +195,7 @@ curl -s -H "$AUTH" -H "$MUTATION" -H "$OWNER" -X POST "$HOST/agent/actions" -d '
 | Take a screenshot after every step | `observe:true` / `?return=delta` returns the change |
 | One tap per call when the next steps are visible | One `phone_run_steps` / `/agent/actions` batch with `wait_for` |
 | `sleep` a fixed number of seconds | `wait_for` with `present` / `absent` / `application` (`ocr_present` when the screen is a canvas) |
-| Type a password with `phone_type` | It is refused (`secure_field_use_set_value`). MCP: use `phone_login` for an existing account; for signup/change-password, use `phone_hold(secs=120, private=true)` and let the user enter it. Wait for explicit user confirmation, then clear the hold with `phone_hold(secs=0)` before resuming screen reads. Timer expiry is not confirmation; renew the private hold without reading if entry is still in progress. `set_value` is HTTP-only (`POST /agent/input`), unavailable in `phone_run_steps`. Do not tap passwords out on the keyboard |
+| Type a password with `phone_type` | It is refused (`secure_field_use_set_value`). MCP: use `phone_login` for an existing account; for signup/change-password, use `phone_hold(secs=120, private=true)` and let the user enter it. Wait for explicit user confirmation, then clear the hold with `phone_hold(secs=0)` before resuming screen reads. Timer expiry is not confirmation; renew the private hold without reading if entry is still in progress. The `phone_run_steps` `set_value` step refuses password fields (`secure_field_use_phone_login`). Do not tap passwords out on the keyboard |
 | Search in the system file picker (Files / document picker) | Its search field takes focus in another process, so typing is refused (`no_focused_field`); open folders with element taps instead |
 | Several phone tools in parallel in one turn | One action at a time per phone: parallel calls run in no fixed order and their `observe` results overlap; put several actions in one batch |
 | A `wait_for` longer than 30 s or a `pause` longer than 3 s | Both are refused before anything is sent. `wait_for` `timeout_ms` is at most 30000 (60000 for `ocr_*`); `pause` / `after_ms` at most 3000; all waits in one batch add up to at most 60000. Split a longer wait into several batches |
@@ -273,7 +273,9 @@ reference: *Flows*.
    `value` either way.
 5. **One session per phone.** Send `X-Phone-Owner`. On `409 phone_owned`, wait;
    never take over unless the user says the other session is abandoned. Release
-   your lease when done.
+   your lease when done. `409 human_active` means a person is driving through a
+   remote viewer: nothing was sent; wait `retry_after_ms`, re-read, continue.
+   Reads never take the lease.
 6. **Log in only through `phone_login` / `iphone-use auth login --bwu`.** It
    fills the user's own vault entry inside the daemon. Never ask for, type or
    repeat a password or code yourself; never sign up, change a password or pay.

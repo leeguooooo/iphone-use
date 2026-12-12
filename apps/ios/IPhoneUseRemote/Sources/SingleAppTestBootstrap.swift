@@ -1,4 +1,6 @@
+#if IPU_SELF_HOSTED_CONTROL
 import Darwin
+#endif
 import Foundation
 
 #if DEBUG
@@ -28,6 +30,7 @@ enum DeviceQAOptions {
 /// Ordinary launches and the app's normal unit/UI tests never enter this path.
 @MainActor
 enum SingleAppTestBootstrap {
+    #if IPU_SELF_HOSTED_CONTROL
     private static var started = false
     private typealias TestMain = @convention(c) (UnsafeRawPointer?) -> Void
 
@@ -60,4 +63,8 @@ enum SingleAppTestBootstrap {
         // run-loop block instead, so XCTest's nested run loop can drain them.
         RunLoop.main.perform(inModes: [.common]) { main(nil) }
     }
+    #else
+    static let requested = false
+    static func startIfRequested() throws {}
+    #endif
 }

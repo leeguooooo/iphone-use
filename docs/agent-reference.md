@@ -206,6 +206,27 @@ A different supplied process identity cannot refresh or release a same-named
 lease. Release also checks the captured owner epoch before clearing it, so an
 old request cannot erase a successor's lease.
 
+**A person driving too.** A person's remote viewer (the iOS app, owner
+`ios-remote`; a `/phone` browser, owner `web-` plus 12 hex) never takes or
+renews the lease, and your lease never blocks it. For a short window after
+each of their gestures (`IPHONE_USE_HUMAN_ACTIVE_MS`, default 3000) your
+control calls answer `409 human_active` with `outcome:"not_sent"`,
+`retry_safe:true`, `retry_after_ms` and `Retry-After`: nothing was sent and
+your lease is unchanged. MCP waits these out (up to about 15 s) and resends; a
+plain HTTP client sleeps `retry_after_ms` and resends. A batch that is running
+when the person starts stops before its next step with the same error and the
+usual `failed_step`/`applied_actions`/`retry_safe`: never replay applied steps.
+The gesture also makes every element snapshot read before it stale: a
+snapshot-bound tap answers `stale_element_snapshot`; read `/agent/elements`
+again. Status shows `human_active`, `human_active_ms_left` and
+`last_human_input_ms_ago`. Between two agents nothing changes: one lease,
+`phone_owned` for the other.
+
+**Watching is read-only.** Status, `/agent/elements`, screenshots and the
+live view never take the lease, so a second session can watch while another
+drives. Its reads do not renew, revoke or change the owner's lease or element
+snapshots; only control calls are refused `phone_owned`.
+
 **Hold.** For a human-in-the-loop pause inside a task (operator types a PIN,
 approves a prompt, fetches a code): `POST /agent/hold {"secs":600}` / MCP
 `phone_hold(secs)` (max 14400; 0 clears). Clear it when the pause ends. A hold
@@ -345,12 +366,18 @@ cached in `~/.iphone-use/ddi/`), and mounts it (proving testmanagerd starts),
 installs and launches the runner with `iphone-use-legacy-launch` (crates/legacy-launch,
 on the MIT `idevice` crate). From there it is the usual runner on the usual ports
 and relays. `GET /agent/status` adds `legacy_ios`: `{ios, wifi_ready, lan_ip,
-launch_transport, unplug_ok}` (else `null`).
+launch_transport, unplug_ok, wifi_off_ok}` (else `null`).
 
 The runner lives as long as the launcher's testmanagerd session. Setup launches
 over Wi-Fi (lockdown at the phone's LAN address, heartbeat held) whenever that
 answers, so `unplug_ok: true` means the cable can be pulled and restarts also go
-over Wi-Fi; `launch_transport: "usb"` means pulling the cable ends the runner.
+over Wi-Fi; `launch_transport: "usb"` means pulling the cable ends the runner, and
+`wifi_off_ok: true` that Wi-Fi can go off. Losing the path the runner was started over
+(Wi-Fi off after a Wi-Fi start, the cable pulled after a USB start) ends it while the
+phone stays reachable the other way; the supervisor then starts it again over that
+path on its own (about 15 s, `device_state: reconnecting`; requests in between are
+refused `not_sent`) instead of treating it as the person ending the session. Check
+`unplug_ok` / `wifi_off_ok` before a step that drops one of them on purpose.
 This Wi-Fi start is what `IPU_RUNNER_TRANSPORT=auto` (the default) means for iOS 15/16,
 which has no CoreDevice tunnel: lockdown's TLS session with this Mac's pair record,
 not a plain LAN relay. `IPU_RUNNER_TRANSPORT=usb` turns it off (cable only). Controlling
@@ -447,7 +474,7 @@ Coordinates are normalized `[0,1]` (`0,0` top-left).
 {"type":"set_value","element":5,"snapshot":"…","value":"你好"}  // write a field directly; 409 value_not_applied → tap + text instead (web views); password fields fall back to typing by themselves
 {"type":"key","name":"return"}                          // return|enter|send|go|search fire Return; escape, space, tab, delete/backspace, arrows
 {"type":"keyboard"}                                     // dismiss the keyboard
-{"type":"shortcut","name":"home"}                       // home | spotlight | lock | save_screenshot | volume_up | volume_down (switcher is unsupported)
+{"type":"shortcut","name":"home"}                       // home | spotlight | lock | switcher | save_screenshot | volume_up | volume_down (switcher: App Switcher through a hardware bridge, see `hardware` in status; refused with needs_hardware_bridge without one)
 {"type":"scroll","x":0.5,"y":0.5,"dx":0,"dy":80}        // ≈15% of a screen; ≈400 → 75%
 {"type":"scroll","element":7,"snapshot":"…","dy":120}   // inside that element only
 {"type":"scroll","page":true,"dy":300}                  // the page scroller (long web forms); 422 no_page_scroller if none
@@ -767,8 +794,11 @@ is no longer cached). The action result and the observation are separate facts:
   `secure_field_use_set_value`. In MCP, use `phone_login` for an existing-account
   login from the user's vault. For signup, change-password or other non-login
   password entry, call `phone_hold` with `secs=120, private=true`, let the user enter it,
-  and resume after the private hold ends. `set_value` is HTTP-only, not a
-  `phone_run_steps` kind or an MCP tool. HTTP clients can send `POST /agent/input`
+  and resume after the private hold ends. The MCP `phone_run_steps` `set_value`
+  step sends `refuse_secure:true`, so a password field answers
+  `secure_field_use_phone_login` (`not_sent`) before anything is written; MCP
+  sends that step only when `GET /agent/capabilities` reports
+  `supported.set_value_refuse_secure`. HTTP clients can send `POST /agent/input`
   with `type: "set_value"`, the field's element and snapshot. When a web view ignores the direct write and the field stays empty,
   `set_value` taps the field and types the value in itself; a field still empty
   after that answers `409 value_not_applied`. A password's text never reads back
@@ -804,6 +834,12 @@ is no longer cached). The action result and the observation are separate facts:
   document picker's search field takes keyboard focus in another process, so
   typing there is refused with `no_focused_field`; open folders with element
   taps instead.
+- When the runner cannot prove which app is in front while it looks for the
+  focused field (a floating assistant or other overlay), typing answers
+  `409 foreground_unproven` with `outcome: "not_sent"`, `retry_safe: true` and
+  the runner's reason in `runner_error`: no key was sent. Close the overlay or
+  bring the app fully to the foreground, read the screen, focus the field and
+  type again.
 - Send one action at a time to a phone. Parallel calls (several tool calls in one
   turn) queue on the same device runner in no fixed order, and each one's
   `observe` result can include the others' changes. Put several actions in one
@@ -1411,9 +1447,10 @@ update / publish / report`, and the device tools `phone_logs`, `phone_crashes`,
   `Authorization: Bearer <token>` (else 401); without it only a loopback
   address is accepted. Each HTTP session presents its own owner
   (`<owner>-<n>`).
-- Not in MCP: `set_value`, `keyboard`, element/page `scroll`, uninstall
+- Not in MCP: `keyboard` (Done/Return dismissal), element/page `scroll`, uninstall
   (except `phone_install_app fresh=true`), intents. `launch_app`, `open_url`, `alert`, `picker`, `perform`, `swipe`,
-  `drag`, `longpress`, `multi_longpress`, `pinch`, `back` exist only as `phone_run_steps` step kinds.
+  `drag`, `longpress`, `multi_longpress`, `pinch`, `back`, `set_value` (password fields refused),
+  `keyboard_dismiss_only` exist only as `phone_run_steps` step kinds.
 
 ## Task metrics, runs and advice
 
@@ -1640,6 +1677,90 @@ phone. Pick the matching variant or record one (`health/export-all-zh-cn`).
 `--confirm` / `confirm=true`; confirm only after the user approved the exact
 target and inputs.
 
+
+### Finding a target: `locate_image`, `tap_at`, drag `at`
+
+`assert_image` checks one fixed region. When the camera moves, a target is
+somewhere else; search for it on the current frame instead of reusing old
+coordinates:
+
+```json
+{"steps":[
+  {"kind":"locate_image","bind":"hive","expect":{
+    "reference_png":"<base64 crop of one beehive>","frame_width":1600,
+    "region":[0.0,0.3,0.6,0.7],"min_similarity":0.9}},
+  {"kind":"tap_at","at":"hive"},
+  {"kind":"assert_image","expect":{"reference_png":"<crop of the green selection>","region":[0.1,0.3,0.5,0.6]}},
+  {"kind":"drag","points":[{"at":"hive"},{"x":0.72,"y":0.41}],"hold_ms":500,"duration_ms":400}
+]}
+```
+
+`frame_width` is the pixel width of the full screenshot the reference was cut
+from; the reference is scaled to the live frame. Exactly one candidate in the
+region binds its centre to `bind`; later `tap_at` steps and drag
+`points[].at` in the same batch use it. No candidate stops with
+`locate_not_found`, several with `locate_ambiguous`. Either way the next input
+is not sent and the observation lists up to 8 normalized candidates
+(`x`, `y`, `similarity`), the frame size and its `orientation`. Narrow the
+region until the target is unique. A name is valid only inside its batch.
+
+With `count` instead of `bind` the step checks that exactly that many copies
+are in the region (`locate_count_mismatch` otherwise). Use it to verify a
+saved layout after reopening (`"count":6` in the target area).
+
+Saved flows need `"allow_vision": true` to contain `locate_image`: set it only
+when the task allows reading the screen's pixels.
+
+## Guarded gestures: target app, orientation, preconditions
+
+`/agent/actions` takes two optional batch fields:
+
+- `expect_app` (bundle id): before every touch or text action (tap, drag,
+  swipe, longpress, pinch, scroll, type, key, back, ...) the foreground app is
+  read. If another app is in front (the game fell back to the home screen, a
+  call took over), that step and every later one are not sent; the failure is
+  `app_changed` with `expected_app`, `app`, `failed_step`, `completed` and
+  `applied_actions` (how far the batch got). `launch_app`, `home`, `open_url`,
+  shortcuts and system alerts are exempt. A foreground that cannot be read
+  fails as `foreground_unverified`.
+- `expect_orientation` (`portrait`/`landscape`): checked once before the first
+  step; a mismatch sends nothing (`orientation_changed`).
+
+A saved flow sends `expect_app` = its `app` when it sets `"guard_app": true`.
+It sends `expect_orientation` when a point input says how it was measured.
+
+In a flow, a gesture can carry its precondition: `"require"` on `tap`,
+`tap_at`, `tap_locator`, `longpress`, `swipe` or `drag` is a `wait_for`,
+`assert_image` or `locate_image` step that runs right before it. A `wait_for`
+there defaults to `timeout_ms: 0` (one read). If it fails the gesture is not
+sent. Example: drag only while the green selection marker shows:
+
+```json
+{"kind":"drag","points":[{"at":"hive"},{"input":"spot"}],
+ "require":{"kind":"assert_image","expect":{"reference_png":"<marker>","region":[0.1,0.3,0.5,0.6]}}}
+```
+
+The batch then has more steps than the flow; the run result adds
+`flow_step_of` (flow step of every batch step) and `failed_flow_step`.
+
+## Save, reopen and verify as separate runs
+
+A delivered gesture only means the phone received the touch. For a change that
+has to persist (a game layout):
+
+1. One flow moves things (`locate_image` → `tap_at` → `require` → `drag`).
+2. A separate flow saves (`tap_locator`/`tap` the save button, then `wait_for`
+   or `assert_image` for the saved state).
+3. A separate flow reopens the screen and checks the result (`locate_image`
+   with `count` in the source and target regions, `assert_image` for the
+   shape).
+
+If a save's outcome is unknown (`outcome_unknown`, a timeout, the app was
+closed), run the verify flow first and act on what it finds; never replay the
+moves blindly, or the same objects are moved twice. Game rules (which object,
+which wall, the ring, the radius) belong in the task's flows, not in the tool.
+See `examples/flows/layout-*.json`.
+
 ### Flow v1 format
 
 ```json
@@ -1665,11 +1786,20 @@ target and inputs.
 
 Top-level fields are closed (unknown fields are rejected): `version, name,
 description, inputs, steps, app, category, risk, locale, tags, verified_on,
-app_version_min, example_inputs`. Step kinds: `tap, longpress, multi_longpress, pinch, swipe, drag,
-tap_label, tap_locator, type, key, shortcut, scroll, launch_app, back, alert,
-picker, wait_for, pause`. `wait_for.expect` takes `application`, `present[]`,
-`absent[]`. Only a `type` step may reference an input (`"input":"name"`), and
-every declared input must be used. New fields wait for a client release before
+app_version_min, example_inputs, outputs, guard_app, allow_vision`. Step kinds:
+`tap, tap_at, longpress, multi_longpress, pinch, swipe, drag, tap_label,
+tap_locator, type, key, shortcut, scroll, launch_app, back, alert, picker,
+wait_for, assert_image, locate_image, pause`. `wait_for.expect` takes
+`application`, `present[]`, `absent[]`.
+
+Inputs are `"type":"string"` or `"type":"point"`. A `type` step references a
+string input (`"input":"name"`); a `tap` or `longpress` step, or a drag
+point, references a point input the same way instead of `x`/`y`. A point value
+is `x,y` or `{"x":0.31,"y":0.62,"orientation":"landscape","source":"shot-17",
+"captured_at_ms":1764650000000}` (normalized, top-left origin). A point input
+may set `max_age_ms`; older values (or values without `captured_at_ms`) are
+refused before anything is sent. `source` is echoed under `points` in the run
+result. Every declared input must be used. New fields wait for a client release before
 they can enter the registry.
 
 ### Outputs: flows that return data
@@ -2078,3 +2208,7 @@ or filling credentials. An explicit item must still match the app on screen.
 marker). These diagnostics identify what blocked autofill without returning
 field labels or values. Off-screen password fields still count, so a password
 change cannot be mistaken for an existing-account login.
+
+### External WDA on iOS 15 and 16
+
+If CoreDevice cannot list apps on an older phone, set `IPHONE_USE_LAUNCH_PREFLIGHT=0` (or `off`) **on the daemon** and restart that daemon. Only an explicitly targeted physical phone with an unmanaged runner accepts this setting. For an explicit `launch_app` bundle on that target, installation is unchecked and the runner decides the result. Use only bundle IDs you have verified. Name lookup, simulator checks, managed runners and `GET /agent/apps` are unchanged. Unset the variable to restore preflight.

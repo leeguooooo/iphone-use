@@ -943,6 +943,28 @@ pub fn runner_launch_argv(udid: &str, xctestrun: &Path) -> Vec<String> {
     ]
 }
 
+/// Apply the recording policy after resolving the product (including a caller-supplied
+/// or cached recipe), before spawning the long-lived simulator test.
+fn prepare_runner_launch(
+    udid: &str,
+    xctestrun: &Path,
+    xcodebuild: &Path,
+    diagnostics: bool,
+) -> Result<Vec<String>, String> {
+    use crate::setup::runner;
+
+    let mut args = runner_launch_argv(udid, xctestrun);
+    if diagnostics {
+        runner::set_test_recording(xctestrun, &runner::XCODE_TEST_RECORDING)?;
+    } else {
+        runner::disable_test_recording(xctestrun)?;
+        if runner::xcodebuild_has_no_diagnostics(xcodebuild) {
+            args.extend(runner::NO_TEST_DIAGNOSTICS.map(String::from));
+        }
+    }
+    Ok(args)
+}
+
 /// The runner's test environment: xcodebuild hands `TEST_RUNNER_<NAME>` to
 /// the runner as `<NAME>` (`IPU_RUNNER_PORT`, `IPU_RUNNER_MJPEG_PORT`).
 pub fn runner_port_env(port: u16, mjpeg_port: u16) -> [(&'static str, String); 2] {
@@ -1351,7 +1373,7 @@ fn start(query: &str, port: Option<u16>, xctestrun: Option<PathBuf>, instance: O
     println!("Runner product: {}", xctestrun.display());
 
     let xcodebuild = xcodebuild_path();
-    let args = runner_launch_argv(&udid, &xctestrun);
+    let args = prepare_runner_launch(&udid, &xctestrun, &xcodebuild, crate::setup::runner::test_diagnostics_wanted())?;
     let command = format!("{} {}", xcodebuild.display(), args.join(" "));
     if command.contains(['|', '\n']) {
         return Err("the runner path holds a character the pid record cannot store".into());
@@ -2310,6 +2332,47 @@ pub mod tests {
         assert!(!record.matches_daemon(501, (Some(501), lstart, "/bin/zsh")), "another program");
         let other = PidRecord { command: "/usr/bin/xcodebuild test".into(), ..record.clone() };
         assert!(!other.matches_daemon(501, (Some(501), lstart, &other.command)), "not a serve command");
+    }
+
+    #[test]
+    fn simulator_launch_sets_recording_policy_before_start() {
+        use crate::setup::runner::{NO_TEST_DIAGNOSTICS, NO_TEST_RECORDING, XCODE_TEST_RECORDING};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = dir.path().join("runner.xctestrun");
+        std::fs::write(&recipe, r#"<plist version="1.0"><dict><key>Runner</key><dict>
+            <key>TestBundlePath</key><string>__TESTROOT__/Runner.xctest</string>
+            <key>PreferredScreenCaptureFormat</key><string>screenRecording</string>
+            </dict></dict></plist>"#).unwrap();
+        let check_recipe = |expected: [(&str, &str); 3]| {
+            let plist = plist::Value::from_file(&recipe).unwrap();
+            let target = plist.as_dictionary().unwrap()["Runner"].as_dictionary().unwrap();
+            for (key, value) in expected {
+                assert_eq!(target[key].as_string(), Some(value));
+            }
+        };
+        let xcodebuild = dir.path().join("xcodebuild");
+        std::fs::write(&xcodebuild, "#!/bin/sh\n[ \"$1\" = -help ] && echo '-collect-test-diagnostics' >&2\n").unwrap();
+        std::fs::set_permissions(&xcodebuild, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let base = runner_launch_argv(UDID, &recipe);
+        let mut quiet = base.clone();
+        quiet.extend(NO_TEST_DIAGNOSTICS.map(String::from));
+        assert_eq!(prepare_runner_launch(UDID, &recipe, &xcodebuild, false).unwrap(), quiet);
+        check_recipe(NO_TEST_RECORDING);
+
+        // Reusing the same build with an explicit opt-in restores all recording keys.
+        assert_eq!(prepare_runner_launch(UDID, &recipe, &xcodebuild, true).unwrap(), base);
+        check_recipe(XCODE_TEST_RECORDING);
+
+        // A toolchain without the flag still gets recording disabled in the recipe.
+        assert_eq!(prepare_runner_launch(UDID, &recipe, Path::new("/usr/bin/false"), false).unwrap(), base);
+        check_recipe(NO_TEST_RECORDING);
+
+        // An unknown recipe layout must not fall through to a recording launch.
+        std::fs::write(&recipe, r#"<plist version="1.0"><dict/></plist>"#).unwrap();
+        assert!(prepare_runner_launch(UDID, &recipe, &xcodebuild, false).is_err());
     }
 
     #[test]

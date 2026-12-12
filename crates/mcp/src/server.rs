@@ -308,7 +308,8 @@ pub struct ReadValueParams {
 #[serde(deny_unknown_fields)]
 pub struct KeyParams {
     /// Supported names: `return`/`enter`, `escape`, `space`, `tab`,
-    /// `delete`/`backspace`, `up`, `down`, `left`, `right`.
+    /// `delete`/`backspace`, `up`, `down`, `left`, `right`. Alias: `key`.
+    #[serde(alias = "key")]
     pub name: String,
     /// Default true: reply with the settled screen (delta since your last
     /// look, or the full tree); false = bare action, fastest.
@@ -320,8 +321,8 @@ pub struct KeyParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShortcutParams {
-    /// Home, Spotlight, screen lock (`lock`), Photos capture (`save_screenshot`), or physical-only `volume_up` / `volume_down`.
-    /// App Switcher is unsupported by the device runner.
+    /// Home, Spotlight, screen lock (`lock`), the App Switcher (`switcher`, through a hardware bridge), Photos capture
+    /// (`save_screenshot`), or physical-only `volume_up` / `volume_down`.
     pub name: String,
     /// Default true: reply with the settled screen (delta since your last
     /// look, or the full tree); false = bare action, fastest.
@@ -346,8 +347,13 @@ pub struct RunStepsParams {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PhoneDragPoint {
-    pub x: f64,
-    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    /// Instead of x/y: the name an earlier `locate_image` step bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
     #[serde(default)]
     pub dwell_ms: u64,
 }
@@ -490,8 +496,9 @@ pub enum PhoneStep {
         after_ms: u64,
     },
     /// Send one device key (return, escape, space, tab, delete, up, down,
-    /// left, right).
+    /// left, right). `key` is accepted for `name`.
     Key {
+        #[serde(alias = "key")]
         name: String,
         /// Pause after this step, ms.
         #[serde(default)]
@@ -515,11 +522,11 @@ pub enum PhoneStep {
         #[serde(default)]
         after_ms: u64,
     },
-    /// Launch or foreground an app: exactly one of `bundle` (bundle id) or
-    /// `app` (name, resolved as phone_apps does; ambiguous or unknown names
-    /// are refused with candidates, nothing sent).
+    /// Launch or foreground an app: exactly one of `bundle` (bundle id;
+    /// `bundle_id` is accepted) or `app` (name, resolved as phone_apps does;
+    /// ambiguous or unknown names are refused with candidates, nothing sent).
     LaunchApp {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, alias = "bundle_id", skip_serializing_if = "Option::is_none")]
         bundle: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<String>,
@@ -600,6 +607,46 @@ pub enum PhoneStep {
     },
     /// Check a fresh fixed screen region against a PNG reference before later input.
     AssertImage { expect: iu_core::image_assertion::ImageAssertion },
+    /// Find a PNG reference inside a region of one fresh frame; exactly one
+    /// match binds its centre to `bind` for later `tap_at` / drag `points[].at`.
+    /// No match or several stop the batch with the candidates; nothing after is sent.
+    /// With `count` (1..8) and no `bind` it only checks that exactly that
+    /// many copies are there (a verification after save).
+    LocateImage {
+        expect: iu_core::image_assertion::ImageLocate,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+    },
+    /// Tap the point an earlier `locate_image` step in this batch bound.
+    TapAt {
+        at: String,
+        /// Pause after this step, ms.
+        #[serde(default)]
+        after_ms: u64,
+    },
+    /// Replace an ordinary text field's whole value without typing it key by
+    /// key: `element`+`snapshot` from phone_elements (stale trees refuse);
+    /// `value` up to 1000 characters, "" clears. Password fields are refused
+    /// before anything is sent (phone_login or a private hold instead).
+    /// Batches only: flows and suites refuse it.
+    SetValue {
+        element: u64,
+        snapshot: String,
+        value: String,
+        /// Pause after this step, ms.
+        #[serde(default)]
+        after_ms: u64,
+    },
+    /// Tap only an explicit hide-keyboard control (never Done, Return or
+    /// Search, so nothing is submitted). No keyboard up is a no-op success; a
+    /// keyboard without such a control fails the step.
+    KeyboardDismissOnly {
+        /// Pause after this step, ms.
+        #[serde(default)]
+        after_ms: u64,
+    },
     /// Fixed pause, 1..3000 ms; prefer `wait_for`.
     Pause { ms: u64 },
 }
@@ -1902,13 +1949,11 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "System shortcut: home, spotlight, lock (locks the screen; a passcode-protected phone \
-        requires a person to unlock it again), volume_up/volume_down (physical device; the ACK confirms \
-        the request, not the level) or save_screenshot (a mutation, unlike phone_screenshot: the \
-        receipt means requested, not saved; if iOS shows a preview choose Done/Save there, never \
-        take another; check Photos before claiming saved). Never replay an uncertain capture or \
-        volume press. App Switcher is unsupported; unknown names fail before input. phone_key for \
-        field keys, launch_app for an app."
+        description = "Run home, spotlight, or lock. A person must unlock a passcode-protected phone after lock. \
+        switcher opens App Switcher via an ESP32/Android hardware bridge. Without one, needs_hardware_bridge is returned before input. \
+        volume_up/volume_down require a physical phone and acknowledge the request only. save_screenshot requests a Photos capture. \
+        If iOS shows a preview, choose Done/Save and check Photos. Never replay an uncertain capture or volume press. \
+        Unknown names fail before input. Use phone_key for field keys."
     )]
     async fn phone_shortcut(
         &self,
@@ -1917,16 +1962,11 @@ impl PhoneHandler {
         self.progress_reset();
         let name = name.trim().to_ascii_lowercase();
         match name.as_str() {
-            "home" | "spotlight" | "lock" | "save_screenshot" | "volume_up" | "volume_down" => {
+            "home" | "spotlight" | "lock" | "switcher" | "save_screenshot" | "volume_up" | "volume_down" => {
                 send_input_observed(&self.daemon, &InputMsg::Shortcut { name }, observe).await
             }
-            "switcher" => CallToolResult::error(vec![ContentBlock::text(
-                "unsupported shortcut 'switcher': the device runner cannot open \
-                 the iOS App Switcher; use home, spotlight, or launch an app by a \
-                 supported device action instead",
-            )]),
             _ => CallToolResult::error(vec![ContentBlock::text(format!(
-                "unsupported shortcut '{name}'; supported: home, spotlight, lock, save_screenshot, volume_up, volume_down"
+                "unsupported shortcut '{name}'; supported: home, spotlight, lock, switcher, save_screenshot, volume_up, volume_down"
             ))]),
         }
     }
@@ -1958,6 +1998,25 @@ impl PhoneHandler {
             Ok(request) => request,
             Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
+        // An older daemon ignores refuse_secure and would type into a password
+        // field, so a batch with set_value needs one that advertises it.
+        if batch_has_set_value(&request) {
+            match self.daemon.capabilities().await {
+                Ok(response) if response.json.as_ref().is_some_and(refuses_secure_set_value) => {}
+                Ok(response) if response.status.is_success() => {
+                    return not_sent_result("set_value_unsupported", SET_VALUE_UNSUPPORTED.to_string());
+                }
+                Ok(response) => {
+                    return not_sent_result("capabilities_unavailable", format!(
+                        "capabilities_unavailable: GET /agent/capabilities answered HTTP {} ({}), so the batch with set_value was not sent; retry once the daemon answers",
+                        response.status.as_u16(), response.preview()));
+                }
+                Err(error) => {
+                    return not_sent_result("capabilities_unavailable", format!(
+                        "capabilities_unavailable: GET /agent/capabilities failed ({error:#}), so the batch with set_value was not sent; retry once the daemon answers"));
+                }
+            }
+        }
         let ends_with_lock = request["steps"]
             .as_array()
             .and_then(|steps| {
@@ -2055,7 +2114,8 @@ impl PhoneHandler {
     #[tool(
         annotations(read_only_hint = true, open_world_hint = true),
         description = "Read the phone's state without taking control: owner (another session's owner means do not \
-        drive; control calls get phone_owned), device_state, screen_state, runner, locked, drivable, \
+        drive; control calls get phone_owned), human_active (a person is driving through a viewer; \
+        control calls wait it out), device_state, screen_state, runner, locked, drivable, \
         released, hint, next_step, recovery, setup_blocked_on/phase/message, lock_readiness \
         (will_lock_needs_person: a person must unlock after a pause; relay the hint), \
         keep_runner_alive. Act only on drivable=true; otherwise relay next_step and stop. Never ask \
@@ -4153,6 +4213,38 @@ fn url_has_scheme(url: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+fn valid_bind_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+const SET_VALUE_UNSUPPORTED: &str = "set_value_unsupported: this daemon does not confirm that set_value refuses \
+password fields, so the batch was not sent (outcome not_sent, retry_safe true). Update iphone-use, or tap the \
+field and use a type step.";
+
+/// `set_value` binds a phone_elements snapshot and is sent only after the
+/// daemon confirms it refuses password fields, which only phone_run_steps
+/// checks; a saved flow or suite cannot carry it.
+pub(crate) fn refuse_batch_only_step(step: &serde_json::Value) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        step.get("kind").and_then(serde_json::Value::as_str) != Some("set_value"),
+        "set_value binds a phone_elements snapshot and runs only in phone_run_steps; use tap_locator + type in flows"
+    );
+    Ok(())
+}
+
+fn batch_has_set_value(request: &serde_json::Value) -> bool {
+    request["steps"].as_array().is_some_and(|steps| {
+        steps.iter().any(|step| step["action"]["type"].as_str() == Some("set_value"))
+    })
+}
+
+/// Does `GET /agent/capabilities` promise that set_value honours refuse_secure?
+fn refuses_secure_set_value(capabilities: &serde_json::Value) -> bool {
+    capabilities["supported"]["set_value_refuse_secure"].as_bool() == Some(true)
+}
+
 pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::Value, String> {
     const MAX_STEPS: usize = 24;
     const MAX_AFTER_MS: u64 = 3_000;
@@ -4172,6 +4264,7 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
 
     let mut encoded = Vec::with_capacity(steps.len());
     let mut declared_wait_ms = 0_u64;
+    let mut bound: Vec<String> = Vec::new();
     for (index, step) in steps.into_iter().enumerate() {
         let mut action_step = |action: serde_json::Value, after_ms: u64| {
             declared_wait_ms = declared_wait_ms.saturating_add(after_ms);
@@ -4319,9 +4412,23 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                     if [x1, y1, x2, y2].iter().any(Option::is_some) {
                         return Err(format!("steps[{index}] drag needs either points or x1/y1/x2/y2, not both; no action was sent"));
                     }
+                    for point in &points {
+                        if point.at.is_some() == (point.x.is_some() || point.y.is_some())
+                            || point.at.is_none() && (point.x.is_none() || point.y.is_none())
+                        {
+                            return Err(format!("steps[{index}] every drag point needs x and y, or at; no action was sent"));
+                        }
+                    }
+                    if let Some(at) = points.iter().filter_map(|point| point.at.as_ref()).find(|at| !bound.contains(at)) {
+                        return Err(format!("steps[{index}] drag point at {at:?} is not bound by an earlier locate_image step; no action was sent"));
+                    }
+                    let refs = points.iter().any(|point| point.at.is_some());
                     let action = serde_json::json!({"type":"drag","points":points,"hold_ms":hold_ms,"duration_ms":duration_ms});
-                    iu_core::drag::Path::parse(&action)
-                        .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
+                    // Bound points are checked by the daemon once they resolve.
+                    if !refs {
+                        iu_core::drag::Path::parse(&action)
+                            .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
+                    }
                     action_step(action, after_ms)
                 } else {
                     let (Some(x1), Some(y1), Some(x2), Some(y2)) = (x1, y1, x2, y2) else {
@@ -4426,9 +4533,9 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
             PhoneStep::Shortcut { name, after_ms } => {
                 validate_after(after_ms)?;
                 let name = name.trim().to_ascii_lowercase();
-                if !matches!(name.as_str(), "home" | "spotlight" | "lock" | "save_screenshot" | "volume_up" | "volume_down") {
+                if !matches!(name.as_str(), "home" | "spotlight" | "lock" | "switcher" | "save_screenshot" | "volume_up" | "volume_down") {
                     return Err(format!(
-                        "steps[{index}] has unsupported shortcut {name:?}; supported: home, spotlight, lock, save_screenshot, volume_up, volume_down; no action was sent"
+                        "steps[{index}] has unsupported shortcut {name:?}; supported: home, spotlight, lock, switcher, save_screenshot, volume_up, volume_down; no action was sent"
                     ));
                 }
                 action_step(serde_json::json!({"type":"shortcut","name":name}), after_ms)
@@ -4625,6 +4732,30 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                 }
                 action_step(request, after_ms)
             }
+            PhoneStep::SetValue { element, snapshot, value, after_ms } => {
+                validate_after(after_ms)?;
+                if snapshot.trim().is_empty() || snapshot.chars().count() > 200 {
+                    return Err(format!(
+                        "steps[{index}] set_value needs the snapshot token from phone_elements; no action was sent"
+                    ));
+                }
+                if value.chars().count() > 1_000 {
+                    return Err(format!(
+                        "steps[{index}] set_value value exceeds 1000 characters; use type for longer text; no action was sent"
+                    ));
+                }
+                // The daemon refuses a password field before any write: MCP
+                // keeps passwords on phone_login and the private hold (#471).
+                action_step(
+                    serde_json::json!({"type":"set_value","element":element,"snapshot":snapshot,
+                        "value":value,"refuse_secure":true}),
+                    after_ms,
+                )
+            }
+            PhoneStep::KeyboardDismissOnly { after_ms } => {
+                validate_after(after_ms)?;
+                action_step(serde_json::json!({"type":"keyboard_dismiss_only"}), after_ms)
+            }
             PhoneStep::WaitFor {
                 expect,
                 timeout_ms,
@@ -4700,6 +4831,30 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
             PhoneStep::AssertImage { expect } => {
                 expect.validate().map_err(|hint|format!("steps[{index}]: {hint}; no action was sent"))?;
                 serde_json::json!({"kind":"assert_image","expect":expect})
+            }
+            PhoneStep::LocateImage { expect, bind, count } => {
+                expect.validate().map_err(|hint|format!("steps[{index}]: {hint}; no action was sent"))?;
+                match (&bind, count) {
+                    (Some(bind), None | Some(1)) => {
+                        if !valid_bind_name(bind) {
+                            return Err(format!("steps[{index}].bind must be 1-64 ASCII letters, digits, '-' or '_'; no action was sent"));
+                        }
+                        bound.push(bind.clone());
+                    }
+                    (None, Some(1..=8)) => {}
+                    _ => return Err(format!("steps[{index}] locate_image needs bind (one target) or count 1..8 (a check), not both; no action was sent")),
+                }
+                let mut step = serde_json::json!({"kind":"locate_image","expect":expect});
+                if let Some(bind) = bind { step["bind"] = bind.into(); }
+                if let Some(count) = count { step["count"] = count.into(); }
+                step
+            }
+            PhoneStep::TapAt { at, after_ms } => {
+                validate_after(after_ms)?;
+                if !bound.contains(&at) {
+                    return Err(format!("steps[{index}] tap_at {at:?} is not bound by an earlier locate_image step; no action was sent"));
+                }
+                action_step(serde_json::json!({"type":"tap","at":at}), after_ms)
             }
             PhoneStep::Pause { ms } => {
                 if ms == 0 || ms > MAX_AFTER_MS {
@@ -6490,7 +6645,7 @@ mod tests {
                 after_ms: 0,
             },
             PhoneStep::Shortcut {
-                name: "switcher".to_string(),
+                name: "app_switcher".to_string(),
                 after_ms: 0,
             },
         ])
@@ -6675,6 +6830,90 @@ mod tests {
             .is_some_and(|fields| fields.contains(&serde_json::json!("index"))));
         let action = serde_json::to_value(schemars::schema_for!(PhoneElementLocator)).unwrap();
         assert!(action["properties"].get("index").is_none());
+    }
+
+    #[test]
+    fn set_value_and_keyboard_dismiss_only_are_batch_steps() {
+        let steps: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([
+            {"kind":"set_value","element":4,"snapshot":"snap-1","value":"東京 2026","after_ms":100},
+            {"kind":"keyboard_dismiss_only"}
+        ]))
+        .unwrap();
+        let request = phone_steps_request(steps).unwrap();
+        let set = &request["steps"][0]["action"];
+        assert_eq!(set["type"], "set_value");
+        assert_eq!(set["element"], 4);
+        assert_eq!(set["snapshot"], "snap-1");
+        assert_eq!(set["value"], "東京 2026");
+        // Always asks the daemon to refuse a password field (#471).
+        assert_eq!(set["refuse_secure"], true);
+        assert_eq!(request["steps"][0]["after_ms"], 100);
+        assert_eq!(request["steps"][1]["action"], serde_json::json!({"type":"keyboard_dismiss_only"}));
+        assert!(batch_has_set_value(&request));
+        // "" clears the field and is valid.
+        let clear: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([
+            {"kind":"set_value","element":0,"snapshot":"s","value":""}])).unwrap();
+        assert!(phone_steps_request(clear).is_ok());
+        for bad in [
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":" ","value":"x"}),
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x".repeat(1001)}),
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x","after_ms":3001}),
+        ] {
+            let steps: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([bad])).unwrap();
+            assert!(phone_steps_request(steps).unwrap_err().contains("no action was sent"));
+        }
+        // The caller cannot switch the refusal off or name a different target shape.
+        for bad in [
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x","refuse_secure":false}),
+            serde_json::json!({"kind":"set_value","element":-1,"snapshot":"s","value":"x"}),
+            serde_json::json!({"kind":"set_value","snapshot":"s","value":"x"}),
+            serde_json::json!({"kind":"keyboard_dismiss_only","name":"done"}),
+        ] {
+            assert!(serde_json::from_value::<Vec<PhoneStep>>(serde_json::json!([bad])).is_err());
+        }
+        let tap: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([{"kind":"keyboard_dismiss_only"}])).unwrap();
+        assert!(!batch_has_set_value(&phone_steps_request(tap).unwrap()));
+    }
+
+    #[test]
+    fn set_value_is_refused_outside_phone_run_steps() {
+        assert!(refuse_batch_only_step(&serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x"})).is_err());
+        assert!(refuse_batch_only_step(&serde_json::json!({"kind":"keyboard_dismiss_only"})).is_ok());
+        assert!(refuse_batch_only_step(&serde_json::json!({"kind":"tap_locator","locator":{"label":"Save"}})).is_ok());
+    }
+
+    #[test]
+    fn set_value_needs_a_daemon_that_advertises_the_secure_refusal() {
+        assert!(refuses_secure_set_value(&serde_json::json!({"supported":{"set_value_refuse_secure":true}})));
+        for old in [
+            serde_json::json!({"supported":{"batch_actions":["set_value"]}}),
+            serde_json::json!({"supported":{"set_value_refuse_secure":"true"}}),
+            serde_json::json!({}),
+        ] {
+            assert!(!refuses_secure_set_value(&old), "{old}");
+        }
+    }
+
+    #[test]
+    fn key_and_bundle_id_are_aliases_for_name_and_bundle() {
+        let steps: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([
+            {"kind":"key","key":"return"},
+            {"kind":"launch_app","bundle_id":"com.apple.Preferences"}
+        ]))
+        .unwrap();
+        let request = phone_steps_request(steps).unwrap();
+        assert_eq!(request["steps"][0]["action"], serde_json::json!({"type":"key","name":"return"}));
+        assert_eq!(request["steps"][1]["action"]["bundle"], "com.apple.Preferences");
+        let params: KeyParams = serde_json::from_value(serde_json::json!({"key":"tab"})).unwrap();
+        assert_eq!(params.name, "tab");
+        // Both spellings at once is ambiguous and refused.
+        for both in [
+            serde_json::json!([{"kind":"key","key":"return","name":"tab"}]),
+            serde_json::json!([{"kind":"launch_app","bundle":"a.b","bundle_id":"c.d"}]),
+        ] {
+            assert!(serde_json::from_value::<Vec<PhoneStep>>(both).is_err());
+        }
+        assert!(serde_json::from_value::<KeyParams>(serde_json::json!({"key":"tab","name":"up"})).is_err());
     }
 
     #[test]

@@ -118,7 +118,10 @@ that connect to a URL rather than spawn a process, or run on another machine.
 - **Sessions.** Each MCP session has its own handler and presents its own
   phone owner, `<owner>-<n>` (`IPHONE_USE_OWNER`, else `mcp-<pid>`), so two
   connected agents never share one lease: the second is refused with
-  `phone_owned` while the first drives.
+  `phone_owned` while the first drives. A person's remote viewer (the iOS
+  app, the `/phone` page) takes no lease; for a few seconds after each of
+  their gestures control calls answer `human_active` (nothing sent), which
+  the client waits out and resends for up to about 15 s.
 - `IPHONE_USE_URL`, `IPHONE_USE_TOKEN`, `IPHONE_USE_MCP_TOOLS` and
   `IPHONE_USE_MCP_STRUCTURED` apply as for stdio. Ctrl-C stops the server.
 
@@ -156,7 +159,7 @@ IPHONE_USE_TOKEN="$TOKEN" "$MCP" flow run \
   examples/flows/search-spotlight.json --input 'query=咖啡'
 ```
 
-Flow v1 uses the same step objects as `phone_run_steps`:
+Flow v1 uses the same step objects as `phone_run_steps` (except the snapshot-bound `set_value`, which flows and suites refuse):
 
 ```json
 {
@@ -334,8 +337,8 @@ carries a `registry.hint` to save it as a flow, and a failed `phone_flow_run` na
 | `phone_scroll` | `x`, `y`, `dx`, `dy`, `observe?` | Scroll-wheel gesture; negative `dy` scrolls content up |
 | `phone_type` | `text` or `continue_token`, `clear?`, `budget_ms?`, `observe?` | Type Unicode; bounded input may return a single-use original-field continuation |
 | `phone_key` | `name`, `observe?` | Named key: `return`, `escape`, `space`, `tab`, `delete`, `up`, `down`, `left`, `right` |
-| `phone_shortcut` | `name`, `observe?` | System shortcut: `home`, `spotlight`, `lock`, `save_screenshot`, `volume_up`, `volume_down`. `lock` turns off and locks the screen without post-lock observation. Screenshot requests require a capable Runner and an independent saved-image check. Volume requires a physical device and a capable Runner; ACK confirms the request, not the volume level. Do not replay uncertain presses. App Switcher is unsupported |
-| `phone_run_steps` | `steps`, `observe?` | Run up to 24 guarded action/wait steps in one MCP call; includes long-press/swipe/drag (`points` supports 2–16 stops with `dwell_ms`, travel `duration_ms` per segment, total hold/travel/dwell <= 10s), strict `tap_locator`, bundle-id `launch_app`, `open_url` (links; non-http schemes need `IPHONE_USE_ALLOW_URL_SCHEMES` on the daemon), `alert`, `picker`, `perform` (toggle a switch, adjust a slider), full preflight, one device lock, and first-failure stop |
+| `phone_shortcut` | `name`, `observe?` | System shortcut: `home`, `spotlight`, `lock`, `switcher` (App Switcher, needs a hardware bridge), `save_screenshot`, `volume_up`, `volume_down`. `lock` turns off and locks the screen without post-lock observation. Screenshot requests require a capable Runner and an independent saved-image check. Volume requires a physical device and a capable Runner; ACK confirms the request, not the volume level. Do not replay uncertain presses. Without a bridge, `switcher` is refused with `needs_hardware_bridge` |
+| `phone_run_steps` | `steps`, `observe?` | Run up to 24 guarded action/wait steps in one MCP call; includes long-press/swipe/drag (`points` supports 2–16 stops with `dwell_ms`, travel `duration_ms` per segment, total hold/travel/dwell <= 10s), strict `tap_locator`, bundle-id `launch_app`, `open_url` (links; non-http schemes need `IPHONE_USE_ALLOW_URL_SCHEMES` on the daemon), `alert`, `picker`, `perform` (toggle a switch, adjust a slider), `set_value` (replace an ordinary field's text by `element`+`snapshot`; password fields refused), `keyboard_dismiss_only`, full preflight, one device lock, and first-failure stop |
 | `phone_jev_run` | `goal`, `app?`, `max_steps?` | Hand a whole goal to the fast on-phone agent; returns `done` / `blocked` with its step history |
 | `phone_flow_list` | `category?`, `app?`, `verified?`, `detail?` | Installed registry flows, one row each (id · risk · compat · inputs — description); `detail=true` for every field. Check this before exploring an app step by step |
 | `phone_flow_info` | `id` | One flow's metadata, inputs, and step templates (never runtime values) |
@@ -551,9 +554,15 @@ entry, use `phone_hold(secs=120, private=true)` and let the user enter it.
 Wait for the user to explicitly confirm completion, then clear the hold with
 `phone_hold(secs=0)` before resuming screen reads. Timer expiry is not confirmation;
 if entry is still in progress, renew the private hold without reading the screen.
-`set_value` is HTTP-only (`POST /agent/input` with
-`type: "set_value"`, `element` and `snapshot`), not a `phone_run_steps` kind or an
-MCP tool. Do not tap password characters on the on-screen keyboard.
+The `phone_run_steps` `set_value` step refuses password fields with
+`secure_field_use_phone_login` before anything is written, and the MCP server
+sends it only to a daemon whose `GET /agent/capabilities` reports
+`supported.set_value_refuse_secure: true` (otherwise `set_value_unsupported`,
+nothing sent). Only HTTP `POST /agent/input` with `type: "set_value"` writes a
+password field. Do not tap password characters on the on-screen keyboard.
+
+`key` is accepted for `name` in `phone_key` and the `key` step, and
+`bundle_id` for `bundle` in the `launch_app` step (not both at once).
 
 `phone_apps()` with no `query` lists the selected phone's installed inventory.
 Use no `country` or `limit` for that listing; `source` may be omitted or

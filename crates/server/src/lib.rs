@@ -18,6 +18,7 @@ pub mod file_handoff;
 pub mod focus;
 pub mod guard;
 pub mod h264sps;
+pub mod hid;
 pub mod home_layout;
 pub mod http;
 pub mod input_continuation;
@@ -76,3 +77,11 @@ pub mod image_assertion;
 mod login_code;
 
 mod login_web;
+
+// Both the phone and desktop builds explicitly select ring in Cargo.toml.
+// Keep the same provider until a replacement has passed the iOS cross-build
+// and the legacy lockdown handshake tests. Do not change TLS policy in CI.
+#[expect(deprecated, reason = "rustls 0.23.48 marks ring as lacking post-quantum support")]
+pub(crate) fn transport_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}

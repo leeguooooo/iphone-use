@@ -34,10 +34,14 @@ concurrency:
 permissions:
   contents: read
 
+# Runner choice: when the repository variable SELF_HOSTED_RUNNER names a
+# self-hosted runner label (e.g. "build"), same-repository runs go there and
+# fork PRs keep the GitHub-hosted image, so outside code never executes on our
+# machine. Delete the variable to return everything to GitHub-hosted runners.
 jobs:
   benchmark-census:
     name: Offline benchmark failure handling
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && fromJSON(format('["self-hosted","{0}"]', vars.SELF_HOSTED_RUNNER)) || 'ubuntu-latest' }}
     timeout-minutes: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,7 +69,7 @@ jobs:
     name: Tests and MCP tool discovery
     # Same image as the release build, so a failure here means the code, not a
     # different environment.
-    runs-on: macos-15
+    runs-on: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && fromJSON(format('["self-hosted","{0}"]', vars.SELF_HOSTED_RUNNER)) || 'macos-15' }}
     # A deadlocked test holds a macOS runner until GitHub's six-hour ceiling.
     # This project has already had one: a mock server blocking on `accept` for
     # a connection a failed test never made. The whole job finishes in a couple
@@ -81,7 +85,10 @@ jobs:
       # main-cache.yml warms the cache with the same version.
       # TODO: bump this with the toolchain, fixing what the new lints find.
       RUST_TOOLCHAIN: 1.96.0
-      DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
+      # Scope rustup to this job even when another runner changes the default.
+      RUSTUP_TOOLCHAIN: 1.96.0
+      CARGO_BUILD_JOBS: "2"
+      DEVELOPER_DIR: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && '/Applications/Xcode.app/Contents/Developer' || '/Applications/Xcode_16.2.app/Contents/Developer' }}
       # Nothing in this job may drive a phone or a Mirroring window: no device
       # is attached, and reaching for one would hang rather than fail. Point
       # the daemon URL at a port nothing listens on so any code that tried
@@ -93,11 +100,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; explicit pinned toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; explicit pinned toolchain
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
 
+      - name: Keep Cargo downloads separate from other repositories on build
+        if: runner.environment == 'self-hosted'
+        run: |
+          mkdir -p "$HOME/.cache/iphone-use/cargo"
+          echo "CARGO_HOME=$HOME/.cache/iphone-use/cargo" >> "$GITHUB_ENV"
       - name: Cache Rust build artefacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -179,11 +191,16 @@ jobs:
           cargo test -p server --locked --no-fail-fast
 
       - name: Owned signed Runner product transaction (no device)
+        # The test refuses anything but an ephemeral GitHub-hosted runner: it
+        # creates and deletes keychains, which a persistent machine must not get.
+        if: runner.environment == 'github-hosted'
         timeout-minutes: 8
         run: python3 -I scripts/test-runner-files-signing.py
 
       - name: Preserve owned signing transaction receipt
-        if: always()
+        if: always() && runner.environment == 'github-hosted'
+        # Receipts only; a storage-quota refusal must not fail the checks.
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: runner-files-signing
@@ -205,6 +222,8 @@ jobs:
 
       - name: Preserve target-scope protocol receipts
         if: always()
+        # Receipts only; a storage-quota refusal must not fail the checks.
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: action-target-protocol

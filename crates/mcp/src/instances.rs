@@ -53,7 +53,7 @@ pub(crate) fn client_at(home: &Path, name: &str, owner: &str) -> Result<DaemonCl
     Ok(DaemonClient::new(url, token).with_owner(owner))
 }
 
-pub(crate) fn client(name: &str, owner: &str) -> Result<DaemonClient> {
+pub fn client(name: &str, owner: &str) -> Result<DaemonClient> {
     let home = std::env::var_os("HOME").context("HOME is not configured")?;
     client_at(Path::new(&home), name, owner)
 }

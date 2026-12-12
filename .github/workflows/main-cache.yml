@@ -21,26 +21,38 @@ concurrency:
 permissions:
   contents: read
 
+# Runner choice: when the repository variable SELF_HOSTED_RUNNER names a
+# self-hosted runner label (e.g. "build"), same-repository runs go there and
+# fork PRs keep the GitHub-hosted image, so outside code never executes on our
+# machine. Delete the variable to return everything to GitHub-hosted runners.
 jobs:
   warm:
     name: Build the workspace on main
-    runs-on: macos-15
+    runs-on: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && fromJSON(format('["self-hosted","{0}"]', vars.SELF_HOSTED_RUNNER)) || 'macos-15' }}
     timeout-minutes: 45
     env:
+      CARGO_BUILD_JOBS: "2"
       # Everything rust-cache hashes into its key must match pr-checks.yml.
       CARGO_TERM_COLOR: always
       RUST_TOOLCHAIN: 1.96.0
-      DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
+      # Scope rustup to this job even when another runner changes the default.
+      RUSTUP_TOOLCHAIN: 1.96.0
+      DEVELOPER_DIR: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && '/Applications/Xcode.app/Contents/Developer' || '/Applications/Xcode_16.2.app/Contents/Developer' }}
       IPHONE_USE_URL: http://127.0.0.1:1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; explicit pinned toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; explicit pinned toolchain
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
 
+      - name: Keep Cargo downloads separate from other repositories on build
+        if: runner.environment == 'self-hosted'
+        run: |
+          mkdir -p "$HOME/.cache/iphone-use/cargo"
+          echo "CARGO_HOME=$HOME/.cache/iphone-use/cargo" >> "$GITHUB_ENV"
       - name: Cache Rust build artefacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:

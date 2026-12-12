@@ -19,11 +19,16 @@ def block(text, marker):
 
 methods = "\n".join(block(source, marker) for marker in [
     "+ (void)setRequestCacheEnabled:", "+ (void)invalidateRequestCache",
+    "+ (void)forgetHostedOwners", "+ (nullable NSString *)lastForegroundDiagnostic",
     "+ (nullable id)foregroundApplicationElementWithProbe:(CGPoint"])
 cache = "\n".join(line for line in source.splitlines() if line.startswith((
     "static BOOL IPURRequestCacheEnabled", "static NSArray *IPURCachedActive",
     "static id IPURCachedSystem", "static NSValue *IPURCachedScreenSize",
-    "static id IPURCachedForeground", "static int IPURCachedForegroundPID")))
+    "static id IPURCachedForeground", "static int IPURCachedForegroundPID",
+    "static NSMutableDictionary<NSNumber *, NSNumber *> *IPURHostedOwnerByPID",
+    "static NSSet<NSNumber *> *IPURHostedOwnerCandidatePIDs", "static NSTimeInterval IPURHostedOwner",
+    "static NSString *IPURForegroundDiagnosticText", "static NSUInteger const IPURHostedProof",
+    "static NSTimeInterval const IPURHostedProof")))
 program = r'''
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -38,6 +43,8 @@ typedef id (*IPURMsgSendHitTestSnapshot)(id, SEL, id, CGPoint, NSError **);
 + (int)pidForAXElement:(id)element;
 + (void)setRequestCacheEnabled:(BOOL)enabled;
 + (void)invalidateRequestCache;
++ (void)forgetHostedOwners;
++ (NSString *)lastForegroundDiagnostic;
 + (id)foregroundApplicationElementWithProbe:(CGPoint (^)(void))probe pid:(int *)pid;
 @end
 static NSArray *active;
@@ -49,6 +56,7 @@ static BOOL hitErrors, hitThrows;
 static NSDictionary *snapshots;
 static NSInteger snapshotCalls;
 static BOOL slowSnapshot;
+static NSString *snapshotError;
 static NSNumber *hitIdentity;
 @interface HitClient : NSObject
 - (id)accessibilityElementForElementAtPoint:(CGPoint)point error:(NSError **)error;
@@ -83,17 +91,20 @@ program += r'''
 - (id)hitTestElement:(id)unused withPoint:(id)point error:(NSError **)error { abort(); }
 @end
 '''
+program += cache + "\n"
 program += block(source, "static id IPURKVC(id snapshot, NSString *key)\n{") + "\n"
 program += block(source, "static NSDictionary *IPURHostedHitOwners(") + "\n"
-program += cache + "\n" + block(source, "static BOOL IPURUseRequestCache(void)")
+program += block(source, "static BOOL IPURUseRequestCache(void)")
 program += r'''
 @implementation IPURBridge
 + (NSArray *)activeApplicationElements { return active; }
 + (id)systemApplicationElement { return systemRoot; }
 + (id)axClient { return client; }
 + (id)requestSnapshotForElement:(id)element maxDepth:(NSInteger)depth maxNodes:(NSInteger)nodes error:(NSString **)error {
-  snapshotCalls++; if (slowSnapshot) [NSThread sleepForTimeInterval:1.6];
-  return snapshots[element[@"pid"]];
+  snapshotCalls++; if (slowSnapshot) [NSThread sleepForTimeInterval:2.6];
+  id snapshot = snapshots[element[@"pid"]];
+  if (snapshot == nil && error != NULL) *error = snapshotError;
+  return snapshot;
 }
 + (int)pidForAXElement:(id)element { return [element[@"pid"] intValue]; }
 '''
@@ -102,8 +113,9 @@ program += r'''
 static id root(int pid) { return @{@"pid":@(pid)}; }
 static void reset(NSArray *roots, NSArray *owners) {
   [IPURBridge setRequestCacheEnabled:NO];
+  [IPURBridge forgetHostedOwners];
   active=roots; hits=owners; client=[HitClient new]; systemRoot=root(1);
-  calls=0;probes=0;hitErrors=NO;hitThrows=NO;slowSnapshot=NO;hitIdentity=nil;snapshotCalls=0;
+  calls=0;probes=0;hitErrors=NO;hitThrows=NO;slowSnapshot=NO;snapshotError=nil;hitIdentity=nil;snapshotCalls=0;
   NSMutableDictionary *trees=[NSMutableDictionary dictionary];
   for (id element in [roots arrayByAddingObject:systemRoot]) trees[element[@"pid"]]=@{@"accessibilityElement":element,@"children":@[]};
   snapshots=trees;
@@ -151,13 +163,53 @@ int main(void) { @autoreleasepool {
   reset(@[root(42)],@[@88]);hitIdentity=@1;snapshots=@{@42:hosted,@1:system};expect(0,9);
   reset(@[root(42),root(43),root(44),root(45)],@[@88]);expect(0,9);check(snapshotCalls==0,@"candidate bound refuses without snapshots");
   NSMutableArray *wide=[NSMutableArray array];for(int i=0;i<512;i++)[wide addObject:leaf];
-  reset(@[root(42)],@[@88]);snapshots=@{@42:@{@"accessibilityElement":root(42),@"children":wide},@1:system};expect(0,9);
+  // The owner's own tree may be wide, large or deep: the hit found in it is the evidence.
+  reset(@[root(42)],@[@88]);snapshots=@{@42:@{@"accessibilityElement":root(42),@"children":wide},@1:system};expect(42,9);
   NSMutableArray *branch=[NSMutableArray array];for(int i=0;i<300;i++)[branch addObject:leaf];
   id branchNode=@{@"accessibilityElement":root(88),@"children":branch};
-  reset(@[root(42)],@[@88]);snapshots=@{@42:@{@"accessibilityElement":root(42),@"children":@[branchNode,branchNode]},@1:system};expect(0,9);
+  reset(@[root(42)],@[@88]);snapshots=@{@42:@{@"accessibilityElement":root(42),@"children":@[branchNode,branchNode]},@1:system};expect(42,9);
+  // A truncated other candidate could hide the same host element: no credit.
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:@{@"accessibilityElement":root(1),@"children":wide}};expect(0,9);
+  check([[IPURBridge lastForegroundDiagnostic] containsString:@"1:"] && [[IPURBridge lastForegroundDiagnostic] containsString:@"cut:wide"],@"refusal names the truncated candidate");
+  // Past the node budget the hit is never reached: no credit, and it says so.
+  NSMutableArray *filler=[NSMutableArray array];for(int i=0;i<5000;i++)[filler addObject:@{@"accessibilityElement":root(42),@"children":@[]}];
+  reset(@[root(42)],@[@88]);snapshots=@{@42:@{@"accessibilityElement":root(42),@"children":@[leaf,@{@"accessibilityElement":root(42),@"children":filler}]},@1:system};expect(0,9);
+  check([[IPURBridge lastForegroundDiagnostic] containsString:@"cut:nodes"],@"node budget is reported");
   reset(@[root(42)],@[@88]);snapshots=@{@42:@{@"accessibilityElement":root(42)},@1:system};expect(0,9);
   id deep=leaf;for(int i=0;i<40;i++)deep=@{@"accessibilityElement":root(42),@"children":@[deep]};
-  reset(@[root(42)],@[@88]);snapshots=@{@42:deep,@1:system};expect(0,9);
+  reset(@[root(42)],@[@88]);snapshots=@{@42:deep,@1:system};expect(42,9);
+  id deepSystem=@{@"accessibilityElement":root(1),@"children":@[]};for(int i=0;i<60;i++)deepSystem=@{@"accessibilityElement":root(1),@"children":@[deepSystem]};
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:deepSystem};expect(0,9);check([[IPURBridge lastForegroundDiagnostic] containsString:@"cut:depth"],@"depth cut is reported");
+  // The deepest returned level reads as childless even when it is not.
+  id edgeSystem=@{@"accessibilityElement":root(1),@"children":@[]};for(int i=0;i<55;i++)edgeSystem=@{@"accessibilityElement":root(1),@"children":@[edgeSystem]};
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:edgeSystem};expect(0,9);check([[IPURBridge lastForegroundDiagnostic] containsString:@"cut:depth"],@"leaf on the deepest level is a depth cut");
+  id shallowSystem=@{@"accessibilityElement":root(1),@"children":@[]};for(int i=0;i<54;i++)shallowSystem=@{@"accessibilityElement":root(1),@"children":@[shallowSystem]};
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:shallowSystem};expect(42,9);
+  // A refused deep request retries shallower; an IPC timeout does not.
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted};snapshotError=@"AX error: depth refused";expect(0,9);check(snapshotCalls==4,@"depth refusal tries every rung");
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted};snapshotError=@"Error kAXErrorIPCTimeout";expect(0,9);check(snapshotCalls==2,@"IPC timeout stops the rungs");
+  reset(@[root(42)],@[@88]);snapshots=@{};slowSnapshot=YES;snapshotError=@"AX error: depth refused";expect(0,9);check(snapshotCalls==1,@"expired deadline stops the rungs");
+  // A proven hosted pid is remembered across requests: no new scans.
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:system};expect(42,9);check(snapshotCalls==2,@"first hosted proof scans");
+  snapshots=@{};calls=0;expect(42,9);check(snapshotCalls==2,@"remembered hosted owner needs no scan");
+  check([IPURBridge lastForegroundDiagnostic]==nil,@"proven read leaves no diagnostic");
+  // A pid can be reused once its process ends: the memory does not outlive a
+  // change in the active apps, nor its time limit.
+  active=@[root(42),root(43)];calls=0;expect(0,9);check(snapshotCalls>2,@"new active app drops the remembered owner, then proof runs");
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:system};expect(42,9);
+  IPURHostedOwnerSeconds=0;[NSThread sleepForTimeInterval:0.01];snapshots=@{};calls=0;expect(0,9);check(snapshotCalls>2,@"stale remembered owner is not trusted");
+  IPURHostedOwnerSeconds=60;
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:system};expect(42,9);
+  snapshots=@{};calls=0;expect(42,9);check(snapshotCalls==2,@"remembered owner still works within its limit");
+  // A direct pick of another app set still drops the memory.
+  active=@[root(43)];hits=@[@43];calls=0;expect(43,3);
+  active=@[root(42)];hits=@[@88];calls=0;expect(0,9);check(snapshotCalls>2,@"app switch in between drops the remembered owner");
+  // A new proof keeps only the pids it verified.
+  reset(@[root(42)],@[@88]);snapshots=@{@42:hosted,@1:system};expect(42,9);
+  id leaf89=@{@"accessibilityElement":root(89),@"children":@[]};
+  hits=@[@89];snapshots=@{@42:@{@"accessibilityElement":root(42),@"children":@[leaf89]},@1:system};calls=0;expect(42,9);
+  hits=@[@88];snapshots=@{};calls=0;NSInteger before=snapshotCalls;expect(0,9);check(snapshotCalls>before,@"an older pid is not renewed by a later proof");
+  active=@[root(77)];calls=0;expect(0,9);check([[IPURBridge lastForegroundDiagnostic] containsString:@"hosted"],@"remembered owner absent: unproven, explained");
   reset(@[root(42)],@[@88]);slowSnapshot=YES;snapshots=@{@42:hosted,@1:system};expect(0,9);check(snapshotCalls==1,@"expired proof budget stops further snapshots");
   reset(@[root(42)],@[@42]);[IPURBridge setRequestCacheEnabled:YES];
   expect(42,3);expect(42,3);check(calls==3 && probes==1,@"one command reuses proven foreground");

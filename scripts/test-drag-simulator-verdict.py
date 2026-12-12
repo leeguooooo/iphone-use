@@ -59,6 +59,18 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(opened.call_count,2)
         sleep.assert_called_once_with(2)
 
+    def test_waits_for_fixture_foreground_only_before_input(self):
+        daemon = check.Daemon("http://127.0.0.1:1", "fixture")
+        def conflict(code):
+            return self.busy_error({"error": code}, 409)
+        with patch.object(daemon, "metrics", side_effect=[conflict("foreground_unproven"), {"run_id": "fresh"}]), patch.object(check.time, "sleep"):
+            self.assertEqual(daemon.wait_metrics("fresh"), {"run_id": "fresh"})
+        for code, ended in [("owner_conflict", False), ("foreground_unproven", True)]:
+            with patch.object(daemon, "metrics", side_effect=conflict(code)) as read:
+                with self.assertRaises(check.urllib.error.HTTPError):
+                    daemon.wait_metrics("fresh", ended=ended)
+                read.assert_called_once()
+
     def test_unrecognized_or_unbounded_errors_are_not_retried(self):
         for payload, code in [({"error":"runner_source_failed"},504),
                 ({"error":"runner_source_timeout","runner_busy":True,"retry_after_secs":61},504),

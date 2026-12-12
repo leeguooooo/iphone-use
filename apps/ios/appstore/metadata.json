@@ -6,8 +6,7 @@
     "secondaryCategory": "DEVELOPER_TOOLS",
     "copyright": "2026 Guo Li",
     "price": "free",
-    "contentRightsDeclaration": "DOES_NOT_USE_THIRD_PARTY_CONTENT",
-    "usesNonExemptEncryption": false
+    "contentRightsDeclaration": "DOES_NOT_USE_THIRD_PARTY_CONTENT"
   },
   "ageRating": {
     "alcoholTobaccoOrDrugUseOrReferences": "NONE",
@@ -24,16 +23,17 @@
     "violenceRealistic": "NONE",
     "violenceRealisticProlongedGraphicOrSadistic": "NONE",
     "gambling": false,
-    "unrestrictedWebAccess": false,
+    "unrestrictedWebAccess": true,
     "lootBox": false,
-    "messagingAndChat": false,
+    "messagingAndChat": true,
     "userGeneratedContent": false,
     "parentalControls": false,
     "ageAssurance": false,
     "advertising": false,
-    "healthOrWellnessTopics": false
+    "healthOrWellnessTopics": false,
+    "socialMedia": false
   },
-  "reviewNotes": "Demo video (recorded on a real iPhone 17 Pro Max running this build's app, controlling an iPhone 13 over the local network): https://github.com/leeguooooo/iphone-use/releases/download/app-review-media/phone-use-remote-demo.mp4\n\nWhat the app does: Phone Use Remote is a remote control for an iPhone that is driven by iphone-use, a source-available daemon (https://github.com/leeguooooo/iphone-use) the user installs on their own Mac. The user pairs the app with their Mac by scanning a QR code the daemon shows, then the app connects to the Mac over the local network or through the user's own HTTPS tunnel, shows the driven iPhone's live screen (H.264) and sends taps, swipes and text to it. No account is needed for any of this. Signing in is optional (Settings > Account) and only lets the user's own devices find each other; see \"Optional sign-in\" below.\n\nChanges since the previous review: Guideline 5.2.5 - the app is renamed to \"Phone Use Remote\"; \"iPhone\" no longer appears in the app name or subtitle and is used in the description only to say which device the app controls. Guideline 2.1 - the video above shows the full flow on a physical device. Because a real connection needs the user's Mac, the app also includes a built-in demo mode so you can try it without a Mac.\n\nHow to review: A real connection needs the user's Mac running the iphone-use daemon, so for review please use the built-in demo: on the first screen tap \"Try the demo\" (Chinese UI: \"试用演示\"). The demo plays screens recorded from a real iPhone; the places outlined in blue can be tapped (AirDrop, Picture in Picture, and the back button), and swiping right from the left edge goes back. No account or login is needed for the demo or for remote control.\n\nScreen sharing between two iPhones (Settings > Screen Sharing (Two Phones)): one iPhone shows its screen to another iPhone that has this app. The person sharing creates a one-time QR code, approves the specific viewer request in the app, and then starts the screen broadcast from the system sheet (ReplayKit broadcast upload extension). The viewer only watches and sends guidance (text, or a point on the picture), which appears in the sharer's app; it cannot tap or type on the sharing phone. Either side can stop at any time (status bar, Control Center, or in the app). The picture goes through our relay (iphone-use-relay.leeguoo.com, Cloudflare Workers) end-to-end encrypted with a key that is only in the QR code; the relay cannot read it. Without sign-in it stores only a hash of a random per-share key; with sign-in it also keeps the user's device list (names, models, addresses of their own Macs), which is deleted with the account. Reviewing it needs two devices; the flow is: device A Settings > Screen Sharing > Share My Screen > Create Invite; device B Settings > Screen Sharing > View Their Screen and scan the code; device A taps Allow, then Start Sharing.\n\nOptional sign-in (Settings > Account): signs in to our account service (account.leeguoo.com) in an ASWebAuthenticationSession; the sign-in page offers Sign in with Apple next to email, Google and GitHub. Once signed in, the user's other iPhones that are sharing their screen and the user's Macs running iphone-use (after `iphone-use login --account` on the Mac) are listed, so no QR code is needed. Every viewer still has to be approved on the sharing phone and the picture stays end-to-end encrypted. Account deletion: Settings > Account > Delete Account deletes the account and its device list. To review it you can create an account with any email address on the sign-in page.",
+  "reviewNotes": "Phone-to-phone screen sharing is new in 1.1.0. It works with two iPhones running this app and does not require a Mac or a review account.\n\nOn phone A, open Settings > Screen Sharing (Two Phones) > Share My Screen > Create Invite. On phone B, open the same Screen Sharing page, choose View Their Screen and scan A's code. Verify the four-digit match code on both phones. On A, tap Allow, then Start Sharing and confirm in the system broadcast sheet. Switch A to another app to see its live screen on B. From B, send text or tap a spot on the picture. Return to A's share page to see the guidance. Either person can end the session; the viewer clears the picture.\n\nThe default screen-sharing relay is iphone-use-relay.leeguoo.com. The invite carries the key for end-to-end encryption of the picture and guidance. The viewer can send guidance during a shared broadcast. For cross-app input, the separate Remote Control tab connects to an iphone-use service set up by the user on a Mac or on a previously prepared target phone. The App Store build can act as the controller.\n\nFor a one-device preview of Remote Control, tap Try the demo on the first screen. The bundled recording supports the outlined tap targets and an edge swipe to go back. A video of the existing remote-control mode from a previous release is available here: https://github.com/leeguooooo/iphone-use/releases/download/app-review-media/phone-use-remote-demo.mp4\n\nOptional account sign-in lets the user find their own devices. Review sign-in and account deletion in Settings > Account. Each screen share still requires approval.",
   "locales": {
     "en-US": {
       "name": "Phone Use Remote",
