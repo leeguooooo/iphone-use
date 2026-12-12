@@ -31,6 +31,7 @@ jobs:
     runs-on: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && fromJSON(format('["self-hosted","{0}"]', vars.SELF_HOSTED_RUNNER)) || 'macos-15' }}
     timeout-minutes: 45
     env:
+      CARGO_BUILD_JOBS: "2"
       # Everything rust-cache hashes into its key must match pr-checks.yml.
       CARGO_TERM_COLOR: always
       RUST_TOOLCHAIN: 1.96.0

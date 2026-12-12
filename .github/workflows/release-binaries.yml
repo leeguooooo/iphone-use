@@ -31,6 +31,7 @@ jobs:
     # rejects the workflow at parse time). Map the gate secrets into job-level
     # env (job env CAN reference secrets); steps gate on `env.*` instead.
     env:
+      CARGO_BUILD_JOBS: "2"
       # The self-hosted build Mac has only its default Xcode.
       DEVELOPER_DIR: ${{ (vars.USE_HOSTED_RUNNERS == 'true' || github.repository_owner != 'leeguooooo') && '/Applications/Xcode_16.2.app/Contents/Developer' || '/Applications/Xcode.app/Contents/Developer' }}
       HAS_SIGNING: ${{ secrets.APPLE_SIGNING_CERTIFICATE != '' && secrets.APPLE_SIGNING_CERTIFICATE_PASSWORD != '' }}
