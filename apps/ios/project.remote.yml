@@ -14,10 +14,12 @@ settings:
     # passes the user's own (com.leeguoo.iphone-use.remote.<team>) together
     # with DEVELOPMENT_TEAM, because only our team can sign this default.
     IPU_APP_BUNDLE_ID: com.leeguoo.iphone-use.remote
+    # The App Store archive overrides this with its registered Live Activity bundle ID.
+    IPU_ACTIVITY_BUNDLE_ID: $(IPU_APP_BUNDLE_ID).activity
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "1.0.1"
-    CURRENT_PROJECT_VERSION: "21"
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "22"
 targets:
   IPhoneUseRemote:
     type: application
@@ -29,8 +31,10 @@ targets:
       - LocalControlShared/ProtectedStore.swift
       - LocalControlShared/PairRecordImport.swift
       - LocalControlShared/RunnerSigning.swift
+      - ScreenShareShared
     dependencies:
       - target: AgentActivityWidget
+      - target: ScreenShareBroadcast
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(IPU_APP_BUNDLE_ID)
@@ -43,7 +47,7 @@ targets:
         SWIFT_STRICT_CONCURRENCY: complete
         SWIFT_OBJC_BRIDGING_HEADER: IPhoneUseRemote/Sources/SessionBridge.h
         LIBRARY_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/SessionLibraries/$(PLATFORM_NAME)"
-        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks /System/Developer/Library/Frameworks"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
         OTHER_LDFLAGS: "$(inherited) -lipu_browser_session -framework Security -framework SystemConfiguration"
   AgentActivityWidget:
     type: app-extension
@@ -54,21 +58,41 @@ targets:
       - Shared
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: $(IPU_APP_BUNDLE_ID).activity
+        PRODUCT_BUNDLE_IDENTIFIER: $(IPU_ACTIVITY_BUNDLE_ID)
         INFOPLIST_FILE: AgentActivityWidget/Info.plist
         GENERATE_INFOPLIST_FILE: YES
         SKIP_INSTALL: YES
+        SWIFT_STRICT_CONCURRENCY: complete
+  # Screen sharing to another phone (#452): the system runs this broadcast
+  # upload extension while the person shares; it streams to the relay.
+  ScreenShareBroadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ScreenShareBroadcast
+        excludes: [Info.plist, ScreenShareBroadcast.entitlements]
+      - ScreenShareShared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(IPU_APP_BUNDLE_ID).broadcast
+        PRODUCT_NAME: ScreenShareBroadcast
+        INFOPLIST_FILE: ScreenShareBroadcast/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ScreenShareBroadcast/ScreenShareBroadcast.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
         SWIFT_STRICT_CONCURRENCY: complete
   IPhoneUseRemoteTests:
     type: bundle.unit-test
     platform: iOS
     sources:
       - IPhoneUseRemoteTests
+      - ScreenShareBroadcast/ShareEncoder.swift
     dependencies:
       - target: IPhoneUseRemote
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(IPU_APP_BUNDLE_ID).tests
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SHARE_ENCODER_TEST"
         GENERATE_INFOPLIST_FILE: YES
         # The app's product name has spaces; xcodegen's default host path uses the target name.
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Phone Use Remote.app/Phone Use Remote"

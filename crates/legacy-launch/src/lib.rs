@@ -259,7 +259,9 @@ pub async fn developer_services(p: &dyn IdeviceProvider) -> Result<bool, String>
 
 /// Exercise the same paired service path that mount needs, without uploading
 /// or unmounting an image. A reachable phone may simply have no DDI yet.
-pub async fn probe_mounter(t: &Target) -> Result<(), String> {
+/// With `require_services`, an image that is present but whose developer
+/// services answer `InvalidService` is an error too (used after a mount).
+pub async fn probe_mounter(t: &Target, require_services: bool) -> Result<(), String> {
     let p = provider(t).await?;
     let _heartbeat = if t.host.is_some() {
         Some(start_heartbeat(p.as_ref(), Instant::now()).await?)
@@ -274,7 +276,9 @@ pub async fn probe_mounter(t: &Target) -> Result<(), String> {
             drop(mounter);
             // InvalidService means the phone answered and mount should apply
             // its existing stale-image handling. A transport error is different.
-            developer_services(p.as_ref()).await?;
+            if !developer_services(p.as_ref()).await? && require_services {
+                return Err(format!("start {TESTMANAGERD}: InvalidService"));
+            }
         }
         Err(IdeviceError::NotFound) => {
             // lookup_image also returns NotFound for a reply without a

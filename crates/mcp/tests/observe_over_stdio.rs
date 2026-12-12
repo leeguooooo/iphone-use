@@ -771,6 +771,40 @@ fn checkout_confirmation_reaches_daemon_for_single_and_batch_taps() {
 }
 
 #[test]
+fn batch_set_value_reaches_only_a_daemon_that_refuses_password_fields() {
+    let step=serde_json::json!({"kind":"set_value","element":3,"snapshot":"snap","value":"hello"});
+    // An older daemon would type into a password field: nothing is sent.
+    let old=ScriptedDaemon::start("200 OK",br#"{"ok":true,"outcome":"applied"}"#.to_vec());
+    let mut child=McpChild::start_with(&old.url,"full");
+    let reply=child.call_tool(2,"phone_run_steps",serde_json::json!({"steps":[step.clone()],"observe":false}));
+    assert_eq!(reply["result"]["isError"],true,"{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["error"],"set_value_unsupported","{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["outcome"],"not_sent","{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["retry_safe"],true,"{reply}");
+    let requests=old.requests.lock().unwrap();
+    assert_eq!(requests.len(),1,"{requests:?}");
+    assert!(requests[0].starts_with("GET /agent/capabilities"),"{requests:?}");
+    drop(requests);
+    // An unreadable capabilities answer is not called an old daemon.
+    let down=ScriptedDaemon::start("503 Service Unavailable",br#"{"ok":false,"error":"busy"}"#.to_vec());
+    let mut child=McpChild::start_with(&down.url,"full");
+    let reply=child.call_tool(2,"phone_run_steps",serde_json::json!({"steps":[step.clone()],"observe":false}));
+    assert_eq!(reply["result"]["structuredContent"]["error"],"capabilities_unavailable","{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["retry_safe"],true,"{reply}");
+    assert_eq!(down.requests.lock().unwrap().len(),1);
+    // A daemon that advertises the refusal gets the step with refuse_secure.
+    let new=ScriptedDaemon::start("200 OK",br#"{"ok":true,"outcome":"applied","supported":{"set_value_refuse_secure":true}}"#.to_vec());
+    let mut child=McpChild::start_with(&new.url,"full");
+    child.call_tool(2,"phone_run_steps",serde_json::json!({"steps":[step,{"kind":"keyboard_dismiss_only"}],"observe":false}));
+    let requests=new.requests.lock().unwrap();
+    assert_eq!(requests.len(),2,"{requests:?}");
+    assert!(requests[1].starts_with("POST /agent/actions"),"{requests:?}");
+    let body:serde_json::Value=serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["steps"][0]["action"]["refuse_secure"],true,"{body}");
+    assert_eq!(body["steps"][1]["action"]["type"],"keyboard_dismiss_only","{body}");
+}
+
+#[test]
 fn duplicate_target_bounds_survive_every_mcp_output_mode() {
     for mode in ["full","slim","off"] {
         let daemon=ScriptedDaemon::start("200 OK",serde_json::json!({"ok":true,"snapshot":"snapshot-original",

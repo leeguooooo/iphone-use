@@ -1,4 +1,7 @@
+# Forks (repository owner other than leeguooooo) always run on GitHub-hosted runners: the build Mac is not theirs.
 name: iOS app
+# Runners: jobs moved off GitHub-hosted runners follow the repository variable USE_HOSTED_RUNNERS
+# (self-hosted `build` Mac by default, "true" = GitHub-hosted); the older jobs follow SELF_HOSTED_RUNNER.
 
 # The remote app's unit tests on a hosted Mac simulator. Nothing ran them
 # before a merge; a Swift regression surfaced only when a user ran
@@ -38,7 +41,8 @@ jobs:
   remote-connection:
     name: Remote connection and credential recovery
     # The iOS app requires Swift 6 on a supported macOS runner image.
-    runs-on: macos-15
+    if: (vars.USE_HOSTED_RUNNERS == 'true' || github.repository_owner != 'leeguooooo') || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ (vars.USE_HOSTED_RUNNERS == 'true' || github.repository_owner != 'leeguooooo') && 'macos-15' || fromJSON('["self-hosted","build"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,7 +55,8 @@ jobs:
     # DeviceSession.swift / LocalControlAcceptance.swift), so this job uses the
     # newest hosted image and whatever Xcode it ships, unlike the other macOS
     # jobs which pin Xcode 16.2.
-    runs-on: macos-26
+    # The build Mac has the iOS 27.2 simulator runtime (installed 2026-12-08); forks stay on hosted runners.
+    runs-on: ${{ (vars.USE_HOSTED_RUNNERS == 'true' || github.repository_owner != 'leeguooooo' || github.event.pull_request.head.repo.fork) && 'macos-26' || fromJSON('["self-hosted","build"]') }}
     timeout-minutes: 40
     env:
       CARGO_TERM_COLOR: always
@@ -59,7 +64,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust stable (iOS simulator target)
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; explicit stable toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; explicit stable toolchain
         with:
           toolchain: stable
           targets: aarch64-apple-ios-sim
@@ -93,7 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -version
-          runtime=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; rs=[r for r in json.load(sys.stdin)["runtimes"] if r["platform"]=="iOS" and r["isAvailable"]]; rs.sort(key=lambda r: [int(x) for x in r["version"].split(".")]); print(rs[-1]["identifier"])')
+          runtime=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys,re; rs=[r for r in json.load(sys.stdin)["runtimes"] if r["platform"]=="iOS" and r["isAvailable"] and re.fullmatch(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+", r["identifier"])]; rs.sort(key=lambda r: [int(x) for x in r["version"].split(".")]); print(rs[-1]["identifier"])')
           devtype=$(xcrun simctl list devicetypes -j | python3 -c 'import json,sys,re; ds=[d["identifier"] for d in json.load(sys.stdin)["devicetypes"] if re.fullmatch(r"com\.apple\.CoreSimulator\.SimDeviceType\.iPhone-\d+", d["identifier"])]; ds.sort(key=lambda d: int(d.rsplit("-",1)[1])); print(ds[-1])')
           echo "runtime=$runtime devtype=$devtype"
           name="ipu-app-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -118,8 +123,15 @@ jobs:
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
             2>&1 | tee "$RUNNER_TEMP/xcodebuild-test.log"
 
+      # The self-hosted build Mac keeps its simulators between jobs; delete only the one this job made.
+      - name: Delete the test simulator
+        if: ${{ always() && steps.simulator.outputs.udid != '' }}
+        run: xcrun simctl delete "${{ steps.simulator.outputs.udid }}" || true
+
       - name: Preserve the test log and result bundle
         if: always()
+        # Artifact storage can be over quota; a failed upload must not fail the tests.
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ios-app-unit-tests

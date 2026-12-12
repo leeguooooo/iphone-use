@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "app": "com.example.game",
+  "category": "games",
+  "guard_app": true,
+  "name": "Layout: verify after reopen",
+  "risk": "read_only",
+  "allow_vision": true,
+  "description": "Template. Reopen the game and check the saved result: exactly 6 copies in the target area. Run it whenever a save's outcome is unknown, before moving anything again.",
+  "steps": [
+    {
+      "kind": "launch_app",
+      "bundle": "com.example.game",
+      "fresh": true
+    },
+    {
+      "kind": "pause",
+      "ms": 3000
+    },
+    {
+      "kind": "locate_image",
+      "count": 6,
+      "expect": {
+        "reference_png": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABR0lEQVR4nBXMIUItIQBAUbPFYiZbKGayhfLyZAvFTLZQXmYH7IAdsAN2wDZ+8Z8JJ9778vLy+vdGIJLIXBQqjc5gstgc9AYEIonMRaHS6Awmi815vQfvBgQiicxFodLoDCaLzXm/B8GAQCSRuShUGp3BZLE54R58GBCIJDIXhUqjM5gsNufjHnwaEIgkMheFSqMzmCw25/MeJAMCkUTmolBpdAaTxeake/BlQCCSyFwUKo3OYLLYnK978Pj390YgksgPAwqVRmcwWWzO4x5cBgQiiXwZUKg0OoPJYnOue/BtQCCSyN8GFCqNzmCy2Jzve/BjQCCSyD8GFCqNzmCy2Jyfe1ANCEQSuRpQqDQ6g8lic+o9+DUgEEnkXwMKlUZnMFlszu89eBoQiCTy04BCpdEZTBab87wH3YBAJJG7AYVKozOYLDaH//RM6hAEktCQAAAAAElFTkSuQmCC",
+        "frame_width": 1600,
+        "region": [
+          0.5,
+          0.2,
+          0.5,
+          0.6
+        ],
+        "min_similarity": 0.9
+      }
+    }
+  ]
+}

@@ -575,6 +575,21 @@ pub struct AppState {
     pub owner_lease_secs: u64,
     /// Ownership incarnation, including release and same-name reacquisition.
     pub owner_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// When a person last gestured through a remote viewer (#522). Viewer
+    /// gestures never take the owner lease; for [`AppState::human_active_window`]
+    /// after one, agent control answers `409 human_active` instead.
+    pub last_human_input: Arc<Mutex<Option<Instant>>>,
+    /// How long agent control waits out a person's last gesture
+    /// (`IPHONE_USE_HUMAN_ACTIVE_MS`, default 3 s).
+    pub human_active_window: std::time::Duration,
+    /// Bumped when each viewer gesture ends (#522). A snapshot carries the
+    /// generation its request started under; an agent's input naming one from
+    /// an older generation is refused `stale_element_snapshot`.
+    pub human_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// `(caller, snapshot token) -> generation` for every snapshot this daemon
+    /// handed out. Keyed by caller: tokens are content hashes, so another
+    /// session reading the same tree must not refresh this caller's token.
+    pub snapshot_generations: Arc<Mutex<std::collections::HashMap<(String, String), u64>>>,
     /// How a reconnect brings the managed supervisor up: `(setup_sh, log,
     /// udid) -> started`. Blocking. The daemon uses
     /// [`write_and_bootstrap_runner_agent`]; tests substitute a fake so a
@@ -791,14 +806,31 @@ fn claim_phone_owner(state: &AppState, headers: &HeaderMap) -> Result<bool, Resp
     let incoming = registered_owner_process(headers)?;
     let lease = std::time::Duration::from_secs(state.owner_lease_secs);
     let now = Instant::now();
+    // A person gestured a moment ago (#522): agent control waits. Viewers
+    // themselves (a web flow replay, say) are that person and never wait.
+    let human_wait = Some(human_active_left(state))
+        .filter(|left| !left.is_zero() && !is_human_viewer(named_owner(headers)));
     let mut traces = recover(state.action_traces.lock());
     let mut slot = recover(state.owner.lock());
     let previous = slot.clone();
-    let reaped = !screen_private_now(&state.private_until) && slot.as_ref().is_some_and(owner_process_stale);
-    if reaped { *slot = None; }
-    let identity_collision = slot.as_ref().is_some_and(|owner|
+    let stale_reapable = |slot: &Option<PhoneOwner>|
+        !screen_private_now(&state.private_until) && slot.as_ref().is_some_and(owner_process_stale);
+    let collides = |slot: &Option<PhoneOwner>| slot.as_ref().is_some_and(|owner|
         now.saturating_duration_since(owner.last_seen) < lease && matches!(claim, OwnerClaim::Named(name) if name == owner.name)
             && owner.process.is_some() && incoming.is_some() && owner.process != incoming);
+    if let Some(wait) = human_wait {
+        // Decide on a copy, so the refusal changes nothing: no lease taken or
+        // renewed, no epoch bump. A session the lease refuses anyway still
+        // hears phone_owned (agent vs agent is unchanged).
+        let mut probe = previous.clone();
+        if stale_reapable(&probe) { probe = None; }
+        if !collides(&probe) && arbitrate_owner(&mut probe, claim, now, lease).is_ok() {
+            return Err(human_active_response(wait));
+        }
+    }
+    let reaped = stale_reapable(&slot);
+    if reaped { *slot = None; }
+    let identity_collision = collides(&slot);
     let identity_takeover = matches!(claim, OwnerClaim::Takeover(_))
         && previous.as_ref().is_some_and(|owner| owner.process != incoming);
     let outcome = if identity_collision {
@@ -865,6 +897,148 @@ fn claim_phone_owner(state: &AppState, headers: &HeaderMap) -> Result<bool, Resp
 
 /// The owner name the iOS app's remote viewer sends (`DaemonClient.ownerName`).
 const HUMAN_VIEWER_OWNER: &str = "ios-remote";
+
+/// Default for [`AppState::human_active_window`].
+pub const DEFAULT_HUMAN_ACTIVE_MS: u64 = 3_000;
+
+/// `IPHONE_USE_HUMAN_ACTIVE_MS` (0..=60000), else [`DEFAULT_HUMAN_ACTIVE_MS`].
+pub fn human_active_window_from_env() -> std::time::Duration {
+    let ms = std::env::var("IPHONE_USE_HUMAN_ACTIVE_MS").ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|ms| *ms <= 60_000)
+        .unwrap_or(DEFAULT_HUMAN_ACTIVE_MS);
+    std::time::Duration::from_millis(ms)
+}
+
+/// A person's remote viewer (#522): the iOS app (`ios-remote`) or a browser
+/// on `/phone` (`web-` + 12 hex, `WEB_OWNER` in web/index.html). Names are
+/// self-declared like every owner name; this grants no authority the
+/// takeover header does not already give.
+fn is_human_viewer(owner: Option<&str>) -> bool {
+    match owner {
+        Some(HUMAN_VIEWER_OWNER) => true,
+        Some(name) => name.strip_prefix("web-").is_some_and(|id|
+            id.len() == 12 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+        None => false,
+    }
+}
+
+/// Time left in the human-active window (zero when no person is driving).
+fn human_active_left(state: &AppState) -> std::time::Duration {
+    recover(state.last_human_input.lock())
+        .map(|at| state.human_active_window.saturating_sub(at.elapsed()))
+        .unwrap_or_default()
+}
+
+/// A person gestured at or after `since`: the window left (at least 1 ms).
+fn human_input_since(state: &AppState, since: Instant) -> Option<std::time::Duration> {
+    recover(state.last_human_input.lock()).filter(|at| *at >= since).map(|at|
+        state.human_active_window.saturating_sub(at.elapsed()).max(std::time::Duration::from_millis(1)))
+}
+
+fn note_human_input(state: &AppState) {
+    *recover(state.last_human_input.lock()) = Some(Instant::now());
+}
+
+/// The `human_active` refusal: nothing was sent; retry after the window.
+fn human_active_body(wait: std::time::Duration) -> serde_json::Value {
+    serde_json::json!({"ok":false,"error":"human_active","outcome":"not_sent","retry_safe":true,
+        "retry_after_ms":wait.as_millis().max(1) as u64,
+        "hint":"A person is operating the phone through a remote viewer. Nothing was sent; wait retry_after_ms and try again, then re-read the screen (element snapshots taken before the person's gesture are stale)."})
+}
+
+fn with_retry_after(mut response: Response, wait: std::time::Duration) -> Response {
+    let secs = wait.as_millis().div_ceil(1000).max(1);
+    if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+fn human_active_response(wait: std::time::Duration) -> Response {
+    with_retry_after(json_response(StatusCode::CONFLICT, human_active_body(wait)), wait)
+}
+
+/// One person's gesture in flight. Ending it (on every return path) restarts
+/// the human-active window and drops agents' element snapshots: the screen
+/// moved under them, so a snapshot-bound tap must be refused as stale. Done at
+/// the end, not the start, so the gesture's own `{element, snapshot}` tap
+/// still resolves.
+struct HumanGesture(Arc<AppState>);
+impl HumanGesture {
+    fn begin(state: &Arc<AppState>) -> Self {
+        note_human_input(state);
+        crate::prewarm::note_driven();
+        Self(state.clone())
+    }
+}
+impl Drop for HumanGesture {
+    fn drop(&mut self) {
+        note_human_input(&self.0);
+        self.0.human_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Bound on [`AppState::snapshot_generations`]. When full, entries already
+/// stale go first, then everything: a dropped entry only makes its holder
+/// read again, never revives a stale one.
+const SNAPSHOT_GENERATIONS_CAP: usize = 1024;
+
+/// Who asked and under which human generation the request STARTED, for every
+/// snapshot it hands out (set per request by [`snapshot_issue_layer`]).
+#[derive(Clone)]
+struct SnapshotIssue { caller: String, generation: u64 }
+
+tokio::task_local! {
+    static SNAPSHOT_ISSUE: SnapshotIssue;
+}
+
+/// Capture the human generation before the handler reads anything, so a tree
+/// read before a gesture can never be registered as newer than it.
+async fn snapshot_issue_layer(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let issue = SnapshotIssue {
+        caller: named_owner(request.headers()).unwrap_or_default().to_string(),
+        generation: state.human_generation.load(std::sync::atomic::Ordering::Acquire),
+    };
+    SNAPSHOT_ISSUE.scope(issue, next.run(request)).await
+}
+
+/// Record that the current request handed out `snapshot`. Outside a request
+/// scope (a spawned task) it counts as generation 0: stale after any gesture.
+fn note_issued_snapshot(state: &AppState, snapshot: &str) {
+    let issue = SNAPSHOT_ISSUE.try_with(SnapshotIssue::clone)
+        .unwrap_or(SnapshotIssue { caller: String::new(), generation: 0 });
+    let current = state.human_generation.load(std::sync::atomic::Ordering::Acquire);
+    let mut issued = recover(state.snapshot_generations.lock());
+    if issued.len() >= SNAPSHOT_GENERATIONS_CAP {
+        issued.retain(|_, generation| *generation >= current);
+        if issued.len() >= SNAPSHOT_GENERATIONS_CAP { issued.clear(); }
+    }
+    let entry = issued.entry((issue.caller, snapshot.to_string())).or_insert(issue.generation);
+    *entry = (*entry).max(issue.generation);
+}
+
+/// An agent's action names a snapshot this caller got before the latest
+/// viewer gesture (or one never handed to it since a gesture happened).
+fn names_human_stale_snapshot(state: &AppState, headers: &HeaderMap, action: &serde_json::Value) -> bool {
+    let Some(snapshot) = action.get("snapshot").and_then(serde_json::Value::as_str) else { return false };
+    let current = state.human_generation.load(std::sync::atomic::Ordering::Acquire);
+    if current == 0 { return false; }
+    let caller = named_owner(headers).unwrap_or_default().to_string();
+    recover(state.snapshot_generations.lock()).get(&(caller, snapshot.to_string()))
+        .is_none_or(|issued| *issued < current)
+}
+
+/// `human_active`, `human_active_ms_left` and `last_human_input_ms_ago` for status.
+fn human_activity_status(state: &AppState) -> (bool, u64, Option<u64>) {
+    let last = *recover(state.last_human_input.lock());
+    let left = last.map(|at| state.human_active_window.saturating_sub(at.elapsed())).unwrap_or_default();
+    (!left.is_zero(), left.as_millis() as u64, last.map(|at| at.elapsed().as_millis() as u64))
+}
 
 /// Give up a lease held by the app's remote viewer or its startup launch, and
 /// only those: another agent's lease still wins.
@@ -1288,6 +1462,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/pair", get(pair_page).post(pair_submit))
         .route("/schedules", get(crate::schedules::page));
     let api = api_routes()
+        .layer(axum::middleware::from_fn_with_state(state.clone(), snapshot_issue_layer))
         .layer(axum::middleware::from_fn(crate::timing::layer))
         .layer(axum::middleware::from_fn(privacy_read_body_layer));
     let base = state.base_path.clone();
@@ -3685,6 +3860,7 @@ async fn agent_status(
     let remote = files.remote.clone();
     let (status_owner, status_owner_remaining, status_owner_epoch) = owner_status_versioned(&state);
     let control_lease = control_lease_status(&state, status_owner.as_deref(), status_owner_epoch);
+    let (human_active, human_active_ms_left, last_human_input_ms_ago) = human_activity_status(&state);
     // One field per row: `serde_json::json!` with this many keys hits the
     // macro recursion limit, and a map keeps the key order sorted anyway.
     let mut fields = serde_json::Map::new();
@@ -3696,6 +3872,9 @@ async fn agent_status(
         ("owner", serde_json::json!(status_owner)),
         ("owner_lease_remaining_secs", serde_json::json!(status_owner_remaining)),
         ("control_lease", serde_json::json!(control_lease)),
+        ("human_active", serde_json::json!(human_active)),
+        ("human_active_ms_left", serde_json::json!(human_active_ms_left)),
+        ("last_human_input_ms_ago", serde_json::json!(last_human_input_ms_ago)),
         ("target_configured", serde_json::json!(status_udid.is_some())),
         ("managed_runner", serde_json::json!(state.managed_runner)),
         ("managed_runner_pending", serde_json::json!(state.managed_runner_pending)),
@@ -3938,6 +4117,10 @@ fn legacy_ios_value(managed: bool, state_dir: &std::path::Path) -> serde_json::V
             // Off the cable only the plain LAN relay reaches an iOS 15/16
             // runner (no CoreDevice tunnel), so both are needed.
             "unplug_ok": record.launch_transport == "wifi" && record.lan_relay,
+            // Started over USB, it keeps running with Wi-Fi off. Losing the
+            // path it was started over ends it; the supervisor then restarts
+            // it over the other path (about 15 s) instead of parking.
+            "wifi_off_ok": record.launch_transport == "usb",
         }),
         None => serde_json::Value::Null,
     }
@@ -6812,7 +6995,7 @@ fn record_action_trace(
         .map(|lease| lease.name.as_str());
     // Install/uninstall ACKs may have no runner delivery receipt. Unless a
     // refusal proves otherwise, unknown delivery still needs the current owner.
-    let dispatched = result["error"] != "phone_owned"
+    let dispatched = !matches!(result["error"].as_str(), Some("phone_owned" | "human_active"))
         && result.pointer("/action_evidence/delivery/status").and_then(serde_json::Value::as_str) != Some("not_sent");
     let private = (dispatched && current_owner != Some(owner.as_str()))
         || private_until.is_some_and(|until| until > now)
@@ -6928,6 +7111,9 @@ async fn agent_capabilities(State(state): State<Arc<AppState>>, headers: HeaderM
             "structured_action_recovery": true,
             "action_trace": {"opt_in":true,"storage":"bounded_memory","screenshots":false},
             "wait_absent_after_present": true,
+            // set_value with refuse_secure:true refuses a password field
+            // before writing; MCP sends set_value steps only when this is true.
+            "set_value_refuse_secure": true,
             "home_layout": {"source":"springboardservices","read_only":false,"write_actions":["backup","preview","apply","restore"],"write_needs_confirm":true,
                 "physical_only":true,"target_required":true,"positions":"derived_from_icon_state_order"},
             "drag_path": {
@@ -7192,14 +7378,21 @@ async fn agent_mode_inner(
     if !has_phone_control_header(&headers) {
         return missing_phone_control_header_response();
     }
-    if let Err(refused) = claim_phone_owner(&state, &headers) {
-        return refused;
-    }
     let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
     let mode = parsed
         .as_ref()
         .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(String::from))
         .unwrap_or_default();
+    // A person's viewer bringing the phone up (#522) takes no lease, or the
+    // app connecting would lock agents out for the whole lease. Handing the
+    // phone to a person still answers to an agent's live lease.
+    let viewer = is_human_viewer(named_owner(&headers)) && !screen_private_now(&state.private_until);
+    let agent_holds = || owner_status(&state).0.is_some_and(|owner| !is_human_viewer(Some(&owner)));
+    if !viewer || (mode == "human" && agent_holds()) {
+        if let Err(refused) = claim_phone_owner(&state, &headers) {
+            return refused;
+        }
+    }
     if mode == "mirror" {
         return with_security_headers(
             Response::builder()
@@ -7944,6 +8137,7 @@ fn remember_element_snapshot(
     snapshot: &str,
     rows: &Arc<Vec<crate::runner::ElementRow>>,
 ) {
+    note_issued_snapshot(state, snapshot);
     let mut cache = recover(state.element_snapshots.lock());
     if let Some(position) = cache.iter().position(|(id, _)| id == snapshot) {
         cache.remove(position);
@@ -8786,6 +8980,8 @@ async fn tap_snapshot_element(
 /// Text inputs that `set_value` may resolve by frame when the row carries no
 /// label and no identifier.
 const TEXT_INPUT_KINDS: [&str; 4] = ["TextField", "SecureTextField", "SearchField", "TextView"];
+const SET_VALUE_SECURE_REFUSED_HINT: &str = "the element is a password field, so nothing was written. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with secs=120 and private=true and let the user enter it, wait for the user to explicitly confirm completion, then call phone_hold with secs=0 before resuming screen reads. Do not tap password characters on the keyboard";
+
 async fn set_value_snapshot_element(
     w: &mut crate::runner::RunnerClient,
     value: &serde_json::Value,
@@ -8799,6 +8995,11 @@ async fn set_value_snapshot_element(
         .to_string();
     let (rows, index, reused) = fetch_snapshot_row_reusing(w, value).await?;
     let row = &rows[index];
+    // MCP's phone_run_steps asks for this: a password stays with phone_login
+    // or the private hold, so refuse before anything reaches the field (#471).
+    if row.kind == "SecureTextField" && value.get("refuse_secure").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err(SnapshotElementTapError::Refused("secure_field_use_phone_login", SET_VALUE_SECURE_REFUSED_HINT));
+    }
     let element_id = if snapshot_row_locator(row).is_some() {
         let element_id = resolve_snapshot_row_element(w, &rows, index).await?;
         if reused && !verify_reused_row(w, &element_id, row).await? {
@@ -11621,6 +11822,18 @@ mod hardware_home_fallback_tests {
 /// focused while the text went nowhere (#391).
 fn input_target_refusal(error: &anyhow::Error) -> Option<RunnerControlOutcome> {
     let runner = crate::runner::runner_http_error(error)?;
+    // `GET /wda/input-target` only reads the tree and binds a token; the
+    // runner proves the foreground process before it looks for a field, so a
+    // 409 there comes before any key event (#514).
+    if runner.operation == "GET /wda/input-target"
+        && runner.status == reqwest::StatusCode::CONFLICT
+        && runner.code.as_deref() == Some("foreground_unproven")
+    {
+        return Some(RunnerControlOutcome::Refused(
+            "foreground_unproven",
+            "the app in front could not be proven while looking for the focused field, so nothing was typed; close any floating overlay or bring the app fully to the foreground, read the screen, focus the field, then type again",
+        ));
+    }
     if !runner.nothing_sent() {
         return None;
     }
@@ -11633,7 +11846,7 @@ fn input_target_refusal(error: &anyhow::Error) -> Option<RunnerControlOutcome> {
     } else if message.starts_with("input_target_secure_field_requires_human") {
         Some(RunnerControlOutcome::Refused(
             "secure_field_use_set_value",
-            "the focused field is a password field, so nothing was typed. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with secs=120 and private=true and let the user enter it, wait for the user to explicitly confirm completion, then call phone_hold with secs=0 before resuming screen reads. Timer expiry is not confirmation; if entry is still in progress, renew the private hold without reading the screen. set_value is HTTP-only (POST /agent/input with type=set_value, element and snapshot); it is not a phone_run_steps kind or an MCP tool. Do not tap password characters on the keyboard",
+            "the focused field is a password field, so nothing was typed. MCP: use phone_login for an existing-account login from the user's vault; for signup, change-password or other non-login entry, call phone_hold with secs=120 and private=true and let the user enter it, wait for the user to explicitly confirm completion, then call phone_hold with secs=0 before resuming screen reads. Timer expiry is not confirmation; if entry is still in progress, renew the private hold without reading the screen. a phone_run_steps set_value step refuses password fields too; only HTTP POST /agent/input with type=set_value, element and snapshot writes one. Do not tap password characters on the keyboard",
         ))
     } else if message.starts_with("newline_requires_multiline_field") {
         Some(RunnerControlOutcome::Refused(
@@ -11642,6 +11855,27 @@ fn input_target_refusal(error: &anyhow::Error) -> Option<RunnerControlOutcome> {
         ))
     } else {
         None
+    }
+}
+
+/// A dispatch that failed before anything able to change the screen went out
+/// is `NotSent`, not `Failed` (#519). `mark` is the client's
+/// [`last_post`](crate::runner::RunnerClient::last_post) taken just before
+/// the action: every request that can touch the phone moves it (it is set
+/// before the request is sent), so an unchanged mark proves only session
+/// setup, settings and reads ran — the cold-runner failures seen right after a
+/// released phone is brought back (a slow `POST /session`, a
+/// `GET /window/size` that errors). Anything else is left as it was.
+fn failed_before_any_post(
+    outcome: RunnerControlOutcome,
+    w: &crate::runner::RunnerClient,
+    mark: Option<std::time::Instant>,
+) -> RunnerControlOutcome {
+    if outcome == RunnerControlOutcome::Failed && w.last_post() == mark {
+        tracing::warn!("runner control failed before anything was dispatched: reporting not_sent");
+        RunnerControlOutcome::NotSent
+    } else {
+        outcome
     }
 }
 
@@ -11880,7 +12114,11 @@ fn element_not_found_response() -> Response {
 /// `ambiguous_element_label`, optionally carrying the candidates the daemon
 /// already resolved (`{"snapshot","matches":[{index,kind,rect,...}]}`) so the
 /// agent can pick one and send `element`+`snapshot` without another read.
-fn ambiguous_element_response(detail: Option<&serde_json::Value>) -> Response {
+fn ambiguous_element_response(state: &AppState, detail: Option<&serde_json::Value>) -> Response {
+    // Its `snapshot` is a reference like any read's: a later gesture makes it stale.
+    if let Some(snapshot) = detail.and_then(|detail| detail.get("snapshot")).and_then(serde_json::Value::as_str) {
+        note_issued_snapshot(state, snapshot);
+    }
     let Some(detail) = detail else {
         return element_resolution_response(
             r#"{"ok":false,"error":"ambiguous_element_label","outcome":"not_sent","retry_safe":true,"hint":"refresh /agent/elements, disambiguate by identifier/kind/state, then send element plus snapshot"}"#,
@@ -12778,10 +13016,19 @@ async fn direct_control(
     if !has_phone_control_header(&headers) {
         return missing_phone_control_header_response();
     }
-    if let Err(refused) = claim_phone_owner(&state, &headers) {
-        return refused;
+    // A person's viewer gesture (#522) always goes through: it neither takes
+    // nor renews the owner lease and an agent's lease never refuses it. It
+    // opens the human-active window agents wait out instead. A private hold
+    // keeps the old rule: only its holder drives.
+    let human = is_human_viewer(named_owner(&headers)) && !screen_private_now(&state.private_until);
+    if !human {
+        if let Err(refused) = claim_phone_owner(&state, &headers) {
+            return refused;
+        }
     }
-    let capture_scope = ScreenReadScope::capture(&state);
+    let mut capture_scope = ScreenReadScope::capture(&state);
+    // An agent's lease starting or ending mid-gesture does not revoke it.
+    capture_scope.any_owner = human;
     if state.managed_runner_pending {
         return target_not_configured_response();
     }
@@ -12857,6 +13104,10 @@ async fn direct_control(
     if tokio::time::Instant::now() >= deadline {
         return runner_deadline_response(false);
     }
+    // Only a gesture that passed every check above counts as the person
+    // operating: a malformed, expired or refused request sent nothing, so it
+    // must not pause agents or drop their snapshots.
+    let _human_gesture = human.then(|| HumanGesture::begin(&state));
     let _priority = state.begin_runner_control();
     let dispatched = Arc::new(std::sync::Mutex::new(None::<Option<std::time::Instant>>));
     let dispatch_marker = dispatched.clone();
@@ -12880,7 +13131,8 @@ async fn direct_control(
         } else {
             None
         };
-        *recover(dispatch_marker.lock()) = Some(client.last_post());
+        let action_mark = client.last_post();
+        *recover(dispatch_marker.lock()) = Some(action_mark);
         let dispatch_allowed = || capture_scope.current(&state) && tokio::time::Instant::now() < deadline;
         let outcome = scoped_runner_action(&state, &capture_scope, deadline, runner_control_with_client(
             &mut client,
@@ -12890,6 +13142,7 @@ async fn direct_control(
             false,
             Some(&dispatch_allowed),
         )).await;
+        let outcome = failed_before_any_post(outcome, &client, action_mark);
         if outcome == RunnerControlOutcome::Applied {
             state.touch_activity();
             if is_lock_shortcut(&value) {
@@ -12966,7 +13219,7 @@ async fn direct_control(
         return element_not_found_response();
     }
     if outcome == RunnerControlOutcome::AmbiguousElement {
-        return ambiguous_element_response(detail.as_ref());
+        return ambiguous_element_response(&state, detail.as_ref());
     }
     if outcome == RunnerControlOutcome::InvalidElementTarget {
         return invalid_element_target_response();
@@ -13026,6 +13279,90 @@ struct AgentActionsRequest {
     /// so the agent's next decision needs no separate read.
     #[serde(default)]
     observe: bool,
+    /// Bundle id the batch's gestures belong to. Before every touch or text
+    /// action the foreground app is read; when it is another app (the game
+    /// fell back to the home screen, a call took over) that step and every
+    /// later one are not sent and the failure says how far the batch got.
+    #[serde(default)]
+    expect_app: Option<String>,
+    /// `portrait` or `landscape`: refuse the whole batch before any step when
+    /// the phone is held the other way (coordinates passed in from an earlier
+    /// screen would land somewhere else).
+    #[serde(default)]
+    expect_orientation: Option<String>,
+}
+
+/// Replace `at` references (bound by an earlier `locate_image`) with
+/// coordinates: `{"type":"tap","at":"hive"}` and drag `points[i].at`.
+/// `None` names a reference that is not bound.
+fn resolve_point_refs(
+    action: &serde_json::Value,
+    bound: &dyn Fn(&str) -> Option<(f64, f64)>,
+) -> Result<Option<serde_json::Value>, String> {
+    let has_ref = action.get("at").is_some()
+        || action
+            .get("points")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|points| points.iter().any(|p| p.get("at").is_some()));
+    if !has_ref {
+        return Ok(None);
+    }
+    let mut resolved = action.clone();
+    let place = |object: &mut serde_json::Map<String, serde_json::Value>| -> Result<(), String> {
+        let Some(name) = object.remove("at") else { return Ok(()) };
+        let name = name.as_str().ok_or("at must be the name a locate_image step bound")?.to_string();
+        if object.contains_key("x") || object.contains_key("y") {
+            return Err(format!("at {name:?} and x/y are mutually exclusive"));
+        }
+        let (x, y) = bound(&name).ok_or_else(|| format!("at {name:?} is not bound by an earlier locate_image step"))?;
+        object.insert("x".into(), x.into());
+        object.insert("y".into(), y.into());
+        Ok(())
+    };
+    let kind = resolved.get("type").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+    let object = resolved.as_object_mut().ok_or("action must be an object")?;
+    if object.contains_key("at") {
+        if !matches!(kind.as_str(), "tap" | "longpress") {
+            return Err(format!("at is only accepted on tap, longpress and drag points, not {kind:?}"));
+        }
+        place(object)?;
+    }
+    if let Some(points) = object.get_mut("points").and_then(serde_json::Value::as_array_mut) {
+        if kind != "drag" && points.iter().any(|p| p.get("at").is_some()) {
+            return Err("points[].at is only accepted on drag".into());
+        }
+        for point in points {
+            if let Some(point) = point.as_object_mut() {
+                place(point)?;
+            }
+        }
+    }
+    Ok(Some(resolved))
+}
+
+/// Action types that act on whatever app is in front, so `expect_app` must
+/// hold before they are sent. Leaving actions (home, launch_app, open_url,
+/// shortcut) and system alerts are exempt.
+fn action_needs_expected_app(action: &serde_json::Value) -> bool {
+    matches!(
+        action.get("type").and_then(serde_json::Value::as_str),
+        Some(
+            "tap" | "tap_locator" | "multi_longpress" | "pinch" | "longpress" | "scroll"
+                | "set_value" | "text" | "key" | "swipe" | "drag" | "picker" | "perform" | "back"
+        )
+    )
+}
+
+/// `expect_app` check: the expected bundle must be among the active apps.
+fn check_expected_app(expected: &str, active: &[String]) -> Result<(), crate::guard::Refusal> {
+    if active.iter().any(|bundle| bundle == expected) {
+        Ok(())
+    } else {
+        Err(crate::guard::Refusal::WrongApp {
+            expected: expected.to_string(),
+            actual: active.first().cloned(),
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -13049,6 +13386,18 @@ enum AgentActionStep {
     },
     /// One fresh image check before the following input; no polling or image in the result.
     AssertImage { expect: core::image_assertion::ImageAssertion },
+    /// Find a reference picture in a region of one fresh frame. Exactly one
+    /// match binds its centre to `bind` for later `at` references; none or
+    /// several stop the batch before the next input, with the candidates.
+    /// With `count` (2..8) it instead checks that exactly that many copies
+    /// are there (a verification after save), and binds nothing.
+    LocateImage {
+        expect: core::image_assertion::ImageLocate,
+        #[serde(default)]
+        bind: Option<String>,
+        #[serde(default)]
+        count: Option<usize>,
+    },
     /// A bounded animation pause; prefer a semantic or image precondition.
     Pause { ms: u64 },
 }
@@ -13236,12 +13585,30 @@ async fn guard_foreground(
     client: &mut crate::runner::RunnerClient,
     action: &serde_json::Value,
 ) -> Result<(), crate::guard::Refusal> {
+    guard_foreground_expecting(client, action, None).await
+}
+
+/// [`guard_foreground`] plus the batch's `expect_app`, from one foreground read.
+async fn guard_foreground_expecting(
+    client: &mut crate::runner::RunnerClient,
+    action: &serde_json::Value,
+    expect_app: Option<&str>,
+) -> Result<(), crate::guard::Refusal> {
     let policy = crate::guard::Policy::get();
-    if !policy.needs_foreground(action) {
+    let expected = expect_app.filter(|_| action_needs_expected_app(action));
+    if !policy.needs_foreground(action) && expected.is_none() {
         return Ok(());
     }
     match tokio::time::timeout(GUARD_FOREGROUND_TIMEOUT, client.active_bundles()).await {
-        Ok(Ok(active)) => policy.check_foreground(&active),
+        Ok(Ok(active)) => {
+            if policy.needs_foreground(action) {
+                policy.check_foreground(&active)?;
+            }
+            match expected {
+                Some(expected) => check_expected_app(expected, &active),
+                None => Ok(()),
+            }
+        }
         _ => Err(crate::guard::Refusal::ForegroundUnknown),
     }
 }
@@ -13682,6 +14049,9 @@ fn validate_agent_action_value(
                     "set_value needs element, snapshot, and a string value up to 1000 characters",
                 );
             }
+            if action.get("refuse_secure").is_some_and(|v| !v.is_boolean()) {
+                return invalid("set_value refuse_secure must be true or false");
+            }
         }
         "text" => {
             if let Err(error) = validate_text_request(action) { return invalid(error); }
@@ -13933,12 +14303,27 @@ fn validate_agent_actions(request: &AgentActionsRequest) -> Result<(), String> {
             "steps exceeds the maximum of {AGENT_ACTIONS_MAX_STEPS}"
         ));
     }
+    if let Some(app) = &request.expect_app {
+        if !crate::app_lookup::valid_bundle(app) {
+            return Err("expect_app must be a bundle id such as com.example.Game".to_string());
+        }
+    }
+    if request.expect_orientation.as_deref().is_some_and(|o| !matches!(o, "portrait" | "landscape")) {
+        return Err("expect_orientation must be portrait or landscape".to_string());
+    }
+    let mut bound_names: Vec<&str> = Vec::new();
 
     let mut declared_wait_ms = 0_u64;
     let mut text_chars = 0_usize;
     for (index, step) in request.steps.iter().enumerate() {
         match step {
             AgentActionStep::Action { action, after_ms } => {
+                let placeholder;
+                let action = match resolve_point_refs(action, &|name: &str| bound_names.contains(&name).then_some((0.5, 0.5))) {
+                    Ok(Some(resolved)) => { placeholder = resolved; &placeholder }
+                    Ok(None) => action,
+                    Err(error) => return Err(format!("steps[{index}]: {error}")),
+                };
                 let Some(action) = action.as_object() else {
                     return Err(format!("steps[{index}].action must be an object"));
                 };
@@ -14035,6 +14420,19 @@ fn validate_agent_actions(request: &AgentActionsRequest) -> Result<(), String> {
             }
             AgentActionStep::AssertImage { expect } => {
                 crate::image_assertion::prepare(expect).map_err(|error| format!("steps[{index}]: {error}"))?;
+            }
+            AgentActionStep::LocateImage { expect, bind, count } => {
+                crate::image_assertion::prepare_locate(expect).map_err(|error| format!("steps[{index}]: {error}"))?;
+                match (bind, count) {
+                    (Some(bind), None | Some(1)) => {
+                        if bind.is_empty() || bind.len() > 64 || !bind.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                            return Err(format!("steps[{index}].bind must be 1-64 ASCII letters, digits, '-' or '_'"));
+                        }
+                        bound_names.push(bind.as_str());
+                    }
+                    (None, Some(count)) if (1..=crate::image_assertion::MAX_CANDIDATES).contains(count) => {}
+                    _ => return Err(format!("steps[{index}]: locate_image needs bind (one target) or count 1..{} (a check), not both", crate::image_assertion::MAX_CANDIDATES)),
+                }
             }
             AgentActionStep::Pause { ms } => {
                 if *ms == 0 || *ms > AGENT_ACTIONS_MAX_PAUSE_MS {
@@ -14687,7 +15085,7 @@ fn batch_needs_private_scope(request: &AgentActionsRequest) -> bool {
             && action.get("element").is_none() && action.get("label").is_none()
             && action.get("confirm_checkout") != Some(&serde_json::Value::Bool(true)))))
         || request.observe || request.steps.iter().any(|step|
-        matches!(step, AgentActionStep::WaitFor { .. } | AgentActionStep::AssertImage { .. })
+        matches!(step, AgentActionStep::WaitFor { .. } | AgentActionStep::AssertImage { .. } | AgentActionStep::LocateImage { .. })
             || matches!(step, AgentActionStep::Action { action, .. } if is_capture_or_volume(action) || action.get("type").and_then(serde_json::Value::as_str) == Some("set_value")))
 }
 
@@ -14748,6 +15146,8 @@ async fn agent_actions_generation(
         [AgentActionStep::WaitFor { timeout_ms: 0, .. } | AgentActionStep::AssertImage { .. }]
     );
     let observes_screen = batch_needs_private_scope(&request);
+    // A person's gesture from here on stops the batch before its next step.
+    let human_fence = (!is_human_viewer(named_owner(&headers))).then(Instant::now);
     match claim_phone_owner(&state, &headers) {
         Err(refused) => return refused,
         Ok(true) if !single_read_only && !request.steps.iter().any(|step| matches!(step, AgentActionStep::Action { action, .. } if is_input_continuation(action))) => prewarm_on_new_lease(&state, &headers),
@@ -14775,6 +15175,7 @@ async fn agent_actions_generation(
         request,
         privacy_generation,
         capture_scope.clone(),
+        human_fence,
     )
     .await;
     response.extensions_mut().insert(ActionRequestScope(capture_scope.clone()));
@@ -14789,7 +15190,7 @@ async fn agent_actions_generation(
 
 async fn agent_actions_scoped(
     state: Arc<AppState>, headers: HeaderMap, body: String, mut request: AgentActionsRequest,
-    privacy_generation: u64, capture_scope: ScreenReadScope,
+    privacy_generation: u64, capture_scope: ScreenReadScope, human_fence: Option<Instant>,
 ) -> Response {
     let observes_screen = batch_needs_private_scope(&request);
     if batch_privacy_revoked(&state, observes_screen, privacy_generation, &capture_scope) {
@@ -14872,7 +15273,7 @@ async fn agent_actions_scoped(
     // Do not open a Focus helper before a leading visual guard: that would
     // change the very screen the precondition must observe.
     let image_before_input=request.steps.iter().take_while(|step| !matches!(step,AgentActionStep::Action {..}))
-        .any(|step|matches!(step,AgentActionStep::AssertImage {..}));
+        .any(|step|matches!(step,AgentActionStep::AssertImage {..} | AgentActionStep::LocateImage {..}));
     if !system_request_only && !single_read_only && !has_continuation && !image_before_input { engage_agent_focus(&state, runner, first_launch.flatten(), true).await; }
     // Long text steps add their typing time (zero for text up to one chunk).
     let typing_allowance: std::time::Duration = request
@@ -14917,7 +15318,34 @@ async fn agent_actions_scoped(
     let mut applied_actions = 0_usize;
     let mut last_applied_was_lock = false;
     let mut step_results = Vec::with_capacity(request.steps.len());
+    if let Some(expected) = request.expect_orientation.as_deref() {
+        let actual = match tokio::time::timeout_at(batch_deadline, w.window_size()).await {
+            Ok(Ok((width, height))) => Some(if width > height { "landscape" } else { "portrait" }),
+            _ => None,
+        };
+        if actual != Some(expected) {
+            let mut body = agent_actions_failure_body(0, 0, 0, "orientation_changed", "not_sent", true, &[], None);
+            body["expected_orientation"] = expected.into();
+            body["orientation"] = actual.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null);
+            body["hint"] = "the phone is not held the way the passed-in points were measured; nothing was sent. Locate the targets again on the current screen.".into();
+            return agent_actions_json(StatusCode::CONFLICT, body);
+        }
+    }
+    let mut bindings: std::collections::HashMap<String, (f64, f64)> = std::collections::HashMap::new();
     for (index, step) in request.steps.iter().enumerate() {
+        // A person took over through a viewer (#522): stop before this step,
+        // like any other mid-batch refusal; nothing of it was sent.
+        if let Some(wait) = human_fence.and_then(|since| human_input_since(&state, since)) {
+            let mut body = agent_actions_failure_body(index, completed, applied_actions, "human_active",
+                "not_sent", applied_actions == 0, &step_results, None);
+            body["retry_after_ms"] = serde_json::json!(wait.as_millis().max(1) as u64);
+            body["hint"] = serde_json::json!("A person started operating the phone through a remote viewer; the batch stopped before failed_step and sent nothing from it. Re-read the screen before continuing, and never replay steps already applied.");
+            return with_retry_after(agent_actions_json(StatusCode::CONFLICT, body), wait);
+        }
+        if human_fence.is_some() && matches!(step, AgentActionStep::Action { action, .. } if names_human_stale_snapshot(&state, &headers, action)) {
+            return agent_actions_failure(StatusCode::CONFLICT, index, completed, applied_actions,
+                "stale_element_snapshot", "not_sent", applied_actions == 0, &step_results, None);
+        }
         if batch_privacy_revoked(&state, observes_screen, privacy_generation, &capture_scope) {
             return private_batch_refusal_with_steps(index, completed, applied_actions, &step_results);
         }
@@ -14952,6 +15380,13 @@ async fn agent_actions_scoped(
 
         match step {
             AgentActionStep::Action { action, after_ms } => {
+                let resolved_action;
+                let action = match resolve_point_refs(action, &|name: &str| bindings.get(name).copied()) {
+                    Ok(Some(resolved)) => { resolved_action = resolved; &resolved_action }
+                    Ok(None) => action,
+                    Err(_) => return agent_actions_failure(StatusCode::UNPROCESSABLE_ENTITY, index, completed, applied_actions,
+                        "point_unbound", "not_sent", applied_actions == 0, &step_results, None),
+                };
                 // Dispatch exactly once. If the batch deadline wins after this
                 // point, the action outcome is unknown and the whole batch must
                 // not be replayed automatically.
@@ -14975,7 +15410,7 @@ async fn agent_actions_scoped(
                             }
                         }
                         if let Err(refusal) =
-                            scoped_observation(&state, &capture_scope, guard_foreground(&mut w, action)).await
+                            scoped_observation(&state, &capture_scope, guard_foreground_expecting(&mut w, action, request.expect_app.as_deref())).await
                         {
                             if capture_scope.current(&state) {
                                 guard_blocked = Some(refusal);
@@ -14995,6 +15430,7 @@ async fn agent_actions_scoped(
                                 })
                             };
                         }
+                        let action_mark = w.last_post();
                         let outcome = direct_agent_action(
                             &mut w,
                             &state.runner_actionable,
@@ -15005,6 +15441,7 @@ async fn agent_actions_scoped(
                             capture_scope.text_scope(named_owner(&headers)).as_ref(),
                         )
                         .await;
+                        let outcome = failed_before_any_post(outcome, &w, action_mark);
                         if outcome == RunnerControlOutcome::NotSent && !capture_scope.current(&state)
                         {
                             return if w.last_post() != post_mark {
@@ -15065,7 +15502,7 @@ async fn agent_actions_scoped(
                     if let (Some(body), serde_json::Value::Object(extra)) =
                         (body.as_object_mut(), refusal.to_json())
                     {
-                        for key in ["hint", "app"] {
+                        for key in ["hint", "app", "expected_app"] {
                             if let Some(value) = extra.get(key) {
                                 body.insert(key.to_string(), value.clone());
                             }
@@ -15352,6 +15789,56 @@ async fn agent_actions_scoped(
                 step_results.push(serde_json::json!({"index":index,"kind":"assert_image","ok":matched,"observation":observation}));
                 if !matched {
                     let error=if observation["read"]==true {"image_mismatch"} else {"image_unreadable"};
+                    return agent_actions_failure(StatusCode::CONFLICT,index,completed,applied_actions,error,"not_sent",
+                        applied_actions==0,&step_results,Some(observation));
+                }
+            }
+            AgentActionStep::LocateImage { expect, bind, count: expected_count } => {
+                let prepared = match crate::image_assertion::prepare_locate(expect) {
+                    Ok(prepared) => prepared,
+                    Err(_) => return agent_actions_failure(StatusCode::UNPROCESSABLE_ENTITY,index,completed,applied_actions,
+                        "image_reference_invalid","not_sent",applied_actions==0,&step_results,None),
+                };
+                let deadline=std::cmp::min(batch_deadline,tokio::time::Instant::now()+std::time::Duration::from_secs(5));
+                let capture=scoped_observation(&state,&capture_scope,async {
+                    let shot=crate::runner::ShotRequest {max_side:Some(1600),jpeg:false,quality:crate::runner::ShotRequest::DEFAULT_QUALITY};
+                    tokio::time::timeout_at(deadline,w.screenshot_sized(shot,deadline.saturating_duration_since(tokio::time::Instant::now()))).await
+                }).await;
+                if batch_privacy_revoked(&state,true,privacy_generation,&capture_scope) {
+                    return private_batch_refusal_with_steps(index,completed,applied_actions,&step_results);
+                }
+                let observation = match capture {
+                    Ok(Ok(capture)) => {
+                        let bytes = capture.bytes;
+                        match tokio::task::spawn_blocking(move || crate::image_assertion::locate(&prepared, &bytes)).await {
+                            Ok(Ok(observation)) => observation,
+                            Ok(Err(reason)) => serde_json::json!({"read":false,"source":"fresh_region_image","reason":reason}),
+                            Err(_) => serde_json::json!({"read":false,"source":"fresh_region_image","reason":"locate_failed"}),
+                        }
+                    }
+                    _ => serde_json::json!({"read":false,"source":"fresh_region_image","reason":"capture_unavailable"}),
+                };
+                let count = observation["count"].as_u64();
+                let wanted = expected_count.unwrap_or(1) as u64;
+                let ok = count == Some(wanted) && observation["more"] != true;
+                let mut receipt = serde_json::json!({"index":index,"kind":"locate_image","ok":ok,"bind":bind,"expected_count":wanted,"observation":observation});
+                if ok && bind.is_none() {
+                    step_results.push(receipt);
+                } else if let (true, Some(bind)) = (ok, bind) {
+                    let c = &receipt["observation"]["candidates"][0];
+                    let point = (c["x"].as_f64().unwrap_or(0.5), c["y"].as_f64().unwrap_or(0.5));
+                    receipt["point"] = serde_json::json!({"x":point.0,"y":point.1});
+                    bindings.insert(bind.clone(), point);
+                    step_results.push(receipt);
+                } else {
+                    let error = match count {
+                        None => "image_unreadable",
+                        Some(0) => "locate_not_found",
+                        Some(_) if expected_count.is_some() => "locate_count_mismatch",
+                        _ => "locate_ambiguous",
+                    };
+                    let observation = receipt["observation"].clone();
+                    step_results.push(receipt);
                     return agent_actions_failure(StatusCode::CONFLICT,index,completed,applied_actions,error,"not_sent",
                         applied_actions==0,&step_results,Some(observation));
                 }
@@ -15688,7 +16175,9 @@ async fn agent_actions_scoped(
 }
 
 #[derive(Clone)]
-struct ScreenReadScope { epoch: u64, privacy_epoch: u64, lifecycle_stamp: Option<u64>, owner: Option<String> }
+struct ScreenReadScope { epoch: u64, privacy_epoch: u64, lifecycle_stamp: Option<u64>, owner: Option<String>,
+    /// A person's viewer gesture (#522): the owner lease is not its authority.
+    any_owner: bool }
 impl ScreenReadScope {
     fn text_scope(&self, caller: Option<&str>) -> Option<crate::input_continuation::Scope> {
         let owner = caller.filter(|caller| self.owner.as_deref() == Some(*caller))?;
@@ -15705,10 +16194,11 @@ impl ScreenReadScope {
             privacy_epoch: state.privacy_epoch.load(std::sync::atomic::Ordering::Acquire),
             owner: owner.as_ref().filter(|owner| now.saturating_duration_since(owner.last_seen) < lease)
                 .map(|owner| owner.name.clone()),
+            any_owner: false,
         }
     }
     fn current(&self, state: &AppState) -> bool {
-        let owner_matches = {
+        let owner_matches = self.any_owner || {
             let owner = recover(state.owner.lock());
             let now = Instant::now();
             let lease = std::time::Duration::from_secs(state.owner_lease_secs);
@@ -16283,15 +16773,22 @@ fn foreground_unproven(error: &anyhow::Error) -> bool {
         error.status == reqwest::StatusCode::CONFLICT && error.code.as_deref() == Some("foreground_unproven"))
 }
 
-fn foreground_read_refusal() -> Response {
-    json_response(StatusCode::CONFLICT, serde_json::json!({
+/// The runner names which foreground check failed (no proven process, an AX
+/// root from another process, or a fallback app that does not match) in a
+/// fixed message with no screen content; `runner_error` keeps it (#513).
+fn foreground_read_refusal(error: &anyhow::Error) -> Response {
+    let mut body = serde_json::json!({
         "ok":false,"elements":[],"error":"foreground_unproven","outcome":"not_sent","retry_safe":true,
         "hint":"The visible foreground process could not be proven, so no application tree was returned. Close the floating overlay or bring the intended app fully to the foreground, then read again. The runner was not restarted."
-    }))
+    });
+    if let Some(runner) = crate::runner::runner_http_error(error) {
+        body["runner_error"] = runner.to_json();
+    }
+    json_response(StatusCode::CONFLICT, body)
 }
 
 fn first_read_failed(state: &AppState, error: &anyhow::Error) -> Response {
-    if foreground_unproven(error) { return foreground_read_refusal(); }
+    if foreground_unproven(error) { return foreground_read_refusal(error); }
     tracing::warn!("list read failed before any swipe: {error:#}");
     mark_runner_read_path_unactionable(state);
     json_response(
@@ -17460,6 +17957,11 @@ async fn agent_input_inner(
     if let Err(refused) = authorize_device_mutation(&state, &headers) {
         return refused;
     }
+    // A snapshot read before a person's viewer gesture is stale (#522).
+    if !is_human_viewer(named_owner(&headers)) && serde_json::from_str::<serde_json::Value>(&body)
+        .is_ok_and(|action| names_human_stale_snapshot(&state, &headers, &action)) {
+        return stale_element_snapshot_response();
+    }
     let capture_scope = ScreenReadScope::capture(&state);
     // App install via CoreDevice (`agent_install`): checked on every
     // platform, installed on macOS.
@@ -17765,6 +18267,7 @@ async fn agent_input_inner(
                     })
                 };
             }
+            let action_mark = client.last_post();
             let outcome = direct_agent_action(
                 &mut client,
                 &state.runner_actionable,
@@ -17775,6 +18278,7 @@ async fn agent_input_inner(
                 capture_scope.text_scope(named_owner(&headers)).as_ref(),
             )
             .await;
+            let outcome = failed_before_any_post(outcome, &client, action_mark);
             if outcome == RunnerControlOutcome::NotSent && !capture_scope.current(&state) {
                 return if client.last_post() != post_mark {
                     RunnerControlOutcome::ScopeInterrupted
@@ -18015,7 +18519,7 @@ async fn agent_input_inner(
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         ),
         RunnerControlOutcome::ElementNotFound => element_not_found_response(),
-        RunnerControlOutcome::AmbiguousElement => ambiguous_element_response(detail.as_ref()),
+        RunnerControlOutcome::AmbiguousElement => ambiguous_element_response(&state, detail.as_ref()),
         RunnerControlOutcome::InvalidElementTarget => invalid_element_target_response(),
         RunnerControlOutcome::InvalidValue(hint) => hinted_control_response(
             StatusCode::UNPROCESSABLE_ENTITY, "invalid_value", "not_sent", hint,
@@ -18025,8 +18529,13 @@ async fn agent_input_inner(
             hinted_control_response(StatusCode::CONFLICT, error, "no_effect", hint)
         }
         RunnerControlOutcome::Refused(error, hint) => {
+            let mut body = serde_json::json!({"ok": false, "error": error, "outcome": "not_sent", "retry_safe": true, "hint": hint});
+            // The runner's own reason for the refusal, as run_steps reports it (#514).
+            if let Some(runner_error) = detail.as_ref().and_then(|d| d.get("runner_error")) {
+                body["runner_error"] = runner_error.clone();
+            }
             let mut response = with_scroll_alert_detail(
-                hinted_control_response(StatusCode::CONFLICT, error, "not_sent", hint), detail.as_ref()).await;
+                with_security_headers((StatusCode::CONFLICT, axum::Json(body)).into_response()), detail.as_ref()).await;
             if matches!(error, "checkout_confirmation_required" | "checkout_screen_unproven" | "target_state_unproven") {
                 response.extensions_mut().insert(ValueReadFence {
                     state: state.clone(), scope: capture_scope.clone(), max_bytes: 16 * 1024,
@@ -19481,7 +19990,7 @@ async fn agent_elements_inner(
         };
         // Screen size lets callers normalize point-space rects. Failure is
         // non-fatal; the element tree itself is still useful.
-        let screen = w.window_size().await.ok();
+        let screen = w.screen_size_for_read().await.ok();
         // Best-effort: a system alert is reported as its own block because the
         // flattened tree misses or misrepresents it (see RunnerClient::alert_summary).
         let alert = probe_alert(&mut w).await;
@@ -19496,7 +20005,7 @@ async fn agent_elements_inner(
     }
     if let Some(bounds)=explicit_bounds {
         if !matches!(&result,Ok(Ok(_))) {
-            if matches!(&result,Ok(Err(error)) if foreground_unproven(error)) {return foreground_read_refusal();}
+            if let Ok(Err(error)) = &result { if foreground_unproven(error) {return foreground_read_refusal(error);} }
             return json_response(if result.is_err() {StatusCode::GATEWAY_TIMEOUT} else {StatusCode::BAD_GATEWAY},
                 serde_json::json!({"ok":false,"elements":[],"error":if result.is_err() {"bounded_read_timeout"} else {"bounded_read_failed"},
                     "read_mode":"bounded","partial":true,"read_limits":{"max_depth":bounds.max_depth,"max_nodes":bounds.max_nodes},
@@ -19505,7 +20014,7 @@ async fn agent_elements_inner(
     }
     let (rows, screen, alert, geometric, coverage) = match result {
         Ok(Ok(result)) => result,
-        Ok(Err(error)) if foreground_unproven(&error) => return foreground_read_refusal(),
+        Ok(Err(error)) if foreground_unproven(&error) => return foreground_read_refusal(&error),
         Ok(Err(error)) if error.downcast_ref::<NativeSourceDeadline>().is_some() => {
             // A completed native timeout is a slow app, not a dead Runner.
             // begin_element_read already revoked the reused tree; no recovery
@@ -20841,7 +21350,7 @@ fn refresh_capture_verdict(state: &Arc<AppState>, hub: &Arc<crate::video::VideoH
             let (rows, window, png) = {
                 let mut w = runner.lock().await;
                 let rows = w.elements().await.ok()?;
-                let window = w.window_size().await.ok()?;
+                let window = w.screen_size_for_read().await.ok()?;
                 // The check reads rows against pixels at any scale: a sized
                 // JPEG is plenty and a fraction of the full PNG on the wire.
                 let shot = crate::runner::ShotRequest::jpeg(Some(1024));
@@ -20889,7 +21398,7 @@ async fn redacted_capture_wireframe(
     }
     let read = {
         let mut w = runner.lock().await;
-        match (w.elements().await, w.window_size().await) {
+        match (w.elements().await, w.screen_size_for_read().await) {
             (Ok(rows), Ok(window)) => Some((rows, window)),
             _ => None,
         }
@@ -24485,7 +24994,7 @@ async fn agent_screenshot_unfenced(
     let read = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         let mut w = runner.lock().await;
         let rows = w.elements().await.ok()?;
-        let window = w.window_size().await.ok()?;
+        let window = w.screen_size_for_read().await.ok()?;
         Some((rows, window))
     })
     .await
@@ -27198,6 +27707,14 @@ mod tests {
             serde_json::json!({"type":"set_value","element":2,"snapshot":"abc","value":oversized})
         )
         .is_err());
+        assert!(validate_action(
+            serde_json::json!({"type":"set_value","element":2,"snapshot":"abc","value":"x","refuse_secure":true})
+        )
+        .is_ok());
+        assert!(validate_action(
+            serde_json::json!({"type":"set_value","element":2,"snapshot":"abc","value":"x","refuse_secure":"yes"})
+        )
+        .is_err());
     }
 
     #[test]
@@ -28422,6 +28939,7 @@ mod tests {
         assert_eq!(json["ios"], "16.5");
         assert_eq!(json["wifi_ready"], true);
         assert_eq!(json["unplug_ok"], true);
+        assert_eq!(json["wifi_off_ok"], false);
         assert_eq!(json["launch_transport"], "wifi");
         assert_eq!(legacy_ios_json(false, dir.path()), "null");
         for blocker in ["ddi_needs_reboot", "phone_storage_full", "legacy_needs_usb"] {
@@ -29895,6 +30413,151 @@ mod tests {
                 assert_eq!(body["outcome"], "not_sent");
                 assert!(state.runner_actionable.load(std::sync::atomic::Ordering::Acquire));
             }
+        });
+    }
+
+    /// #519: right after a released phone is brought back, the runner can
+    /// fail session setup or the window-size read. Nothing that touches the
+    /// phone went out, so every route says `not_sent` and `retry_safe`
+    /// instead of `outcome_unknown`.
+    #[test]
+    fn a_failure_before_any_dispatch_is_not_sent_on_all_control_routes() {
+        block(async {
+            use tower::ServiceExt;
+            for (path, failing) in ["/control", "/agent/input", "/agent/actions"].into_iter()
+                .flat_map(|path| ["POST /session ", "/window/size"].into_iter().map(move |failing| (path, failing))) {
+                let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let seen = posts.clone();
+                let runner = MockRunner::start(move |request| {
+                    if request.contains(failing) {
+                        let body = r#"{"value":{"error":"unknown error","message":"runner still starting"}}"#;
+                        return format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    }
+                    if request.contains("/actions ") {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if request.contains("/window/size") {
+                        return r#"{"value":{"width":393,"height":852}}"#.into();
+                    }
+                    healthy_runner_responder(request)
+                });
+                let mut state = readiness_state_with_runner(runner.base());
+                Arc::get_mut(&mut state).unwrap().managed_runner = false;
+                state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
+                let action = serde_json::json!({"type":"tap","x":0.5,"y":0.5,"ttl_ms":2500});
+                let body = if path == "/agent/actions" {
+                    serde_json::json!({"steps":[{"kind":"action","action":action}]})
+                } else { action };
+                let response = router(state.clone()).oneshot(axum::http::Request::builder()
+                    .method("POST").uri(path).header("x-phone-control", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                assert_eq!(posts.load(std::sync::atomic::Ordering::Relaxed), 0, "{path} {failing}");
+                let (_, body) = read_json_response(response).await;
+                let body = body.unwrap();
+                assert_eq!(body["outcome"], "not_sent", "{path} {failing}: {body}");
+                assert_eq!(body["retry_safe"], true, "{path} {failing}: {body}");
+                if path == "/agent/actions" {
+                    assert_eq!(body["batch_outcome"], "nothing_applied", "{body}");
+                }
+            }
+        });
+    }
+
+    /// #519, decided on purpose: the mark is taken after the passcode-free
+    /// auto-unlock. An unlock that went out before the action failed in its
+    /// own setup does not make the action itself uncertain; replaying it on
+    /// the unlocked phone is what the caller asked for.
+    #[test]
+    fn an_auto_unlock_before_a_pre_dispatch_failure_still_reports_not_sent() {
+        block(async {
+            use tower::ServiceExt;
+            let unlocks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = unlocks.clone();
+            let runner = MockRunner::start(move |request| {
+                if request.contains("/wda/keepawake") {
+                    return r#"{"value":{"active":false,"locked":true,"passcodeEnabled":false}}"#.into();
+                }
+                if request.contains("/wda/unlock") {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if request.contains("/window/size") {
+                    let body = r#"{"value":{"error":"unknown error","message":"runner still starting"}}"#;
+                    return format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+                healthy_runner_responder(request)
+            });
+            let mut state = readiness_state_with_runner(runner.base());
+            Arc::get_mut(&mut state).unwrap().managed_runner = false;
+            *recover(state.runner_health.lock()) = crate::runner::RunnerHealth {up:true,actionable:true,locked:Some(true)};
+            state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
+            let response = router(state.clone()).oneshot(axum::http::Request::builder()
+                .method("POST").uri("/agent/input").header("x-phone-control", "1")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"type":"tap","x":0.5,"y":0.5}"#)).unwrap()).await.unwrap();
+            assert_eq!(unlocks.load(std::sync::atomic::Ordering::Relaxed), 1, "the phone was unlocked first");
+            let (_, body) = read_json_response(response).await;
+            let body = body.unwrap();
+            assert_eq!(body["outcome"], "not_sent", "{body}");
+            assert_eq!(body["retry_safe"], true, "{body}");
+        });
+    }
+
+    /// #520: after a tree read whose Application frame is portrait (iOS 15,
+    /// landscape app), a normalized tap maps against the runner's oriented
+    /// 812×375 screen, so the right half of the screen is reachable.
+    #[test]
+    fn a_normalized_tap_after_a_portrait_tree_maps_to_the_landscape_screen() {
+        block(async {
+            let posted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = posted.clone();
+            let mut runner = MockRunner::start(move |request| {
+                if request.contains("/window/size") {
+                    return r#"{"value":{"width":812,"height":375}}"#.into();
+                }
+                if request.contains("/source") {
+                    return r#"{"value":{"type":"XCUIElementTypeApplication","label":"Game","rect":{"x":0,"y":0,"width":375,"height":812},"children":[]}}"#.into();
+                }
+                if request.contains("/actions ") {
+                    seen.lock().unwrap().push(request.split("\r\n\r\n").nth(1).unwrap_or_default().to_string());
+                    return r#"{"value":null}"#.into();
+                }
+                healthy_runner_responder(request)
+            });
+            let mut client = crate::runner::RunnerClient::new(runner.base()).unwrap();
+            client.window_size().await.unwrap();
+            client.elements().await.unwrap();
+            let actionable = std::sync::atomic::AtomicBool::new(true);
+            let mut detail = None;
+            let outcome = direct_agent_action(&mut client, &actionable,
+                &serde_json::json!({"type":"tap","x":0.72,"y":0.88}), &mut detail, far_deadline(), None, None).await;
+            assert_eq!(outcome, RunnerControlOutcome::Applied);
+            let posted = posted.lock().unwrap();
+            assert_eq!(posted.len(), 1);
+            let body: serde_json::Value = serde_json::from_str(&posted[0]).unwrap();
+            let point = &body["actions"][0]["actions"][0];
+            assert!((point["x"].as_f64().unwrap() - 0.72 * 812.0).abs() < 1e-9, "{point}");
+            assert!((point["y"].as_f64().unwrap() - 0.88 * 375.0).abs() < 1e-9, "{point}");
+            runner.shutdown();
+        });
+    }
+
+    /// The other side of #519: once the gesture itself was posted, a failure
+    /// stays `outcome_unknown` and must not be replayed.
+    #[test]
+    fn a_failure_after_the_gesture_was_posted_stays_unknown() {
+        block(async {
+            let (mut runner, posts) =
+                refusing_actions_runner("500 Internal Server Error", "unknown error", "synthesis failed");
+            let mut client = crate::runner::RunnerClient::new(runner.base()).unwrap();
+            let actionable = std::sync::atomic::AtomicBool::new(true);
+            let mut detail = None;
+            let mark = client.last_post();
+            let outcome = direct_agent_action(&mut client, &actionable,
+                &serde_json::json!({"type":"tap","x":0.5,"y":0.5}), &mut detail, far_deadline(), None, None).await;
+            assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(failed_before_any_post(outcome, &client, mark), RunnerControlOutcome::Failed);
+            runner.shutdown();
         });
     }
 
@@ -32337,6 +33000,8 @@ mod tests {
             assert!(json["supported"]["batch_actions"]
                 .as_array()
                 .is_some_and(|batch| batch.iter().any(|a| a == "perform")));
+            // MCP sends set_value steps only to a daemon that promises this.
+            assert_eq!(json["supported"]["set_value_refuse_secure"], true);
         });
     }
 
@@ -33766,12 +34431,76 @@ mod tests {
         ));
         assert!(matches!(
             input_target_refusal(&runner("input_target_secure_field_requires_human; nothing was sent")),
-            Some(RunnerControlOutcome::Refused("secure_field_use_set_value", hint)) if hint.contains("HTTP-only") && hint.contains("phone_hold") && hint.contains("signup") && hint.contains("phone_login")
+            Some(RunnerControlOutcome::Refused("secure_field_use_set_value", hint)) if hint.contains("POST /agent/input") && hint.contains("phone_hold") && hint.contains("signup") && hint.contains("phone_login")
         ));
         // Other refusals keep the generic path; a refusal that may have sent is never renamed.
         assert!(input_target_refusal(&runner("input_target_tree_incomplete; nothing was sent")).is_none());
         assert!(input_target_refusal(&runner("input_target_ambiguous_or_missing")).is_none());
         assert!(input_target_refusal(&anyhow::anyhow!("connection reset")).is_none());
+    }
+
+    #[test]
+    fn an_unproven_foreground_at_input_target_is_a_not_sent_refusal() {
+        let runner = |operation: &str, status: reqwest::StatusCode, code: &str| {
+            anyhow::Error::new(crate::runner::RunnerHttpError::from_body(
+                operation,
+                status,
+                &serde_json::json!({"value":{"error":code,"message":"distributed hits do not prove the foreground app"}}).to_string(),
+            ))
+        };
+        assert!(matches!(
+            input_target_refusal(&runner("GET /wda/input-target", reqwest::StatusCode::CONFLICT, "foreground_unproven")),
+            Some(RunnerControlOutcome::Refused("foreground_unproven", _))
+        ));
+        // Only the read-only bind is known to precede any key event.
+        assert!(input_target_refusal(&runner("POST /wda/keys", reqwest::StatusCode::CONFLICT, "foreground_unproven")).is_none());
+        assert!(input_target_refusal(&runner("GET /wda/input-target", reqwest::StatusCode::INTERNAL_SERVER_ERROR, "foreground_unproven")).is_none());
+        assert!(input_target_refusal(&runner("GET /wda/input-target", reqwest::StatusCode::CONFLICT, "unknown error")).is_none());
+    }
+
+    #[test]
+    fn agent_text_with_an_unproven_foreground_sends_no_keys_and_keeps_the_session() {
+        block(async {
+            let keys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sessions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (seen_keys, seen_sessions) = (keys.clone(), sessions.clone());
+            let mut runner = MockRunner::start(move |request| {
+                if request.starts_with("POST /session ") {
+                    seen_sessions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return r#"{"value":{"sessionId":"SESSION","capabilities":{"ipu:guardedInput":true}}}"#.into();
+                }
+                if request.contains("/wda/input-target") {
+                    let body = r#"{"value":{"error":"foreground_unproven","message":"the visible foreground application could not be proven from distributed screen hits; no application tree was returned"}}"#;
+                    return format!("HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+                if request.contains("/wda/keys") || request.contains("/clear") {
+                    seen_keys.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return r#"{"value":null}"#.into();
+                }
+                healthy_runner_responder(request)
+            });
+            let mut client = crate::runner::RunnerClient::new(runner.base()).unwrap();
+            let actionable = std::sync::atomic::AtomicBool::new(true);
+            let mut detail = None;
+            let outcome = direct_agent_action(
+                &mut client,
+                &actionable,
+                &serde_json::json!({"type":"text","text":"hello"}),
+                &mut detail,
+                far_deadline(),
+                None,
+                None,
+            )
+            .await;
+            assert!(matches!(outcome, RunnerControlOutcome::Refused("foreground_unproven", _)), "{outcome:?}");
+            assert_eq!(keys.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(actionable.load(std::sync::atomic::Ordering::SeqCst), "a refused bind keeps the read path");
+            let error = &detail.as_ref().unwrap()["runner_error"];
+            assert_eq!(error["status"], 409);
+            assert_eq!(error["code"], "foreground_unproven");
+            assert_eq!(error["call"], "GET /wda/input-target");
+            runner.shutdown();
+        });
     }
 
     #[test]
@@ -35087,5 +35816,51 @@ mod disappearance_tests {
         assert!(!disappearance_observed(&expect, &mut seen, &mut one));
         let mut other = serde_json::json!({"ocr_absent":[{"seen":false},{"seen":true}]});
         assert!(disappearance_observed(&expect, &mut seen, &mut other));
+    }
+}
+
+#[cfg(test)]
+mod guarded_gesture_tests {
+    use super::*;
+
+    #[test]
+    fn expected_app_must_be_active() {
+        let active = vec!["com.apple.springboard".to_string()];
+        let refusal = check_expected_app("com.example.game", &active).unwrap_err();
+        assert_eq!(refusal.error(), "app_changed");
+        let body = refusal.to_json();
+        assert_eq!(body["expected_app"], "com.example.game");
+        assert_eq!(body["app"], "com.apple.springboard");
+        assert_eq!(body["outcome"], "not_sent");
+        assert!(check_expected_app("com.example.game", &["com.example.game".to_string()]).is_ok());
+        assert!(action_needs_expected_app(&serde_json::json!({"type":"drag"})));
+        assert!(!action_needs_expected_app(&serde_json::json!({"type":"launch_app","bundle":"x.y"})));
+        assert!(!action_needs_expected_app(&serde_json::json!({"type":"home"})));
+    }
+
+    #[test]
+    fn point_refs_resolve_only_when_bound() {
+        let bound = |name: &str| (name == "hive").then_some((0.25, 0.75));
+        let tap = resolve_point_refs(&serde_json::json!({"type":"tap","at":"hive"}), &bound).unwrap().unwrap();
+        assert_eq!(tap, serde_json::json!({"type":"tap","x":0.25,"y":0.75}));
+        let drag = resolve_point_refs(&serde_json::json!({"type":"drag","points":[{"at":"hive","dwell_ms":5},{"x":0.9,"y":0.1}]}), &bound).unwrap().unwrap();
+        assert_eq!(drag["points"][0], serde_json::json!({"x":0.25,"y":0.75,"dwell_ms":5}));
+        assert!(resolve_point_refs(&serde_json::json!({"type":"tap","at":"nest"}), &bound).is_err());
+        assert!(resolve_point_refs(&serde_json::json!({"type":"tap","at":"hive","x":0.1}), &bound).is_err());
+        assert!(resolve_point_refs(&serde_json::json!({"type":"swipe","at":"hive"}), &bound).is_err());
+        assert!(resolve_point_refs(&serde_json::json!({"type":"tap","x":0.1,"y":0.2}), &bound).unwrap().is_none());
+    }
+
+    #[test]
+    fn batch_validation_checks_refs_order_app_and_orientation() {
+        let parse = |v: serde_json::Value| serde_json::from_value::<AgentActionsRequest>(v).unwrap();
+        let unbound = parse(serde_json::json!({"steps":[{"kind":"action","action":{"type":"tap","at":"hive"}}]}));
+        assert!(validate_agent_actions(&unbound).unwrap_err().contains("not bound"));
+        let bad_app = parse(serde_json::json!({"expect_app":"not a bundle","steps":[{"kind":"pause","ms":1}]}));
+        assert!(validate_agent_actions(&bad_app).is_err());
+        let bad_orientation = parse(serde_json::json!({"expect_orientation":"sideways","steps":[{"kind":"pause","ms":1}]}));
+        assert!(validate_agent_actions(&bad_orientation).is_err());
+        let ok = parse(serde_json::json!({"expect_app":"com.example.game","expect_orientation":"landscape","steps":[{"kind":"pause","ms":1}]}));
+        assert!(validate_agent_actions(&ok).is_ok());
     }
 }

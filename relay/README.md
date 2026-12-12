@@ -16,6 +16,13 @@ can take the id over.
 
 The relay runs on Cloudflare Workers, with one Durable Object per phone.
 
+## Screen sharing between two phones
+
+Phone Use Remote's screen sharing (two iPhones, no Mac) uses this relay as it is: the sharing phone's
+app, then its broadcast extension, holds the `/t/<id>` tunnel, and the viewing phone sends its requests
+to `/p/<id>/share/…`. Bodies and video are end-to-end encrypted with a key from the invite QR code, so
+the relay forwards bytes it cannot read. The app's relay field accepts your own deployment.
+
 ## Deploy your own
 
 You need a Cloudflare account. The free plan is enough to try the relay;

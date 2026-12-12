@@ -465,12 +465,15 @@ final class RunnerTests: XCTestCase {
   struct Foreground {
     let element: AnyObject?
     let pid: Int32
+    /// Why nothing was proven (votes and hosted-scan outcome), for the refusal message.
+    var diagnostic: String? = nil
     var bundleID: String? { IPURBridge.bundleID(forPID: pid) }
 
     func checkedElement() throws -> AnyObject? {
       guard pid > 0 else {
+        let detail = diagnostic.map { " (\($0))" } ?? ""
         throw RunnerError(status: 409, code: "foreground_unproven",
-          message: "the visible foreground application could not be proven from distributed screen hits; no application tree was returned")
+          message: "the visible foreground application could not be proven from distributed screen hits; no application tree was returned\(detail)")
       }
       if let element, IPURBridge.pid(forAXElement: element) != pid {
         throw RunnerError(status: 409, code: "foreground_unproven",
@@ -514,7 +517,8 @@ final class RunnerTests: XCTestCase {
       IPURBridge.foregroundApplicationElement(probePoint: { self.timed("Orientation") { self.screenCenter() } }, pid: &pid)
     }
     if let sheet = timed("ViewService", { viewServiceOverlay(foregroundPID: pid) }) { return sheet }
-    return Foreground(element: element as AnyObject?, pid: pid)
+    return Foreground(element: element as AnyObject?, pid: pid,
+      diagnostic: pid > 0 ? nil : IPURBridge.lastForegroundDiagnostic())
   }
 
   /// A system view service presenting over the foreground app (the in-app Safari or web sign-in

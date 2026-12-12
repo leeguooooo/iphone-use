@@ -19,6 +19,8 @@
 #   • Aqua (WindowServer) session must be active.
 #   • macOS 14 Sonoma or later.
 #
+# Parse the whole piped script before bootstrap can exit and give curl a broken pipe.
+{
 set -eu
 
 # Configuration paths are derived immediately below, so reject an unset HOME
@@ -3920,3 +3922,4 @@ fi
 if [ -n "${IPHONE_USE_SETUP_SIMULATOR:-}" ]; then
     simulator_setup "$DEST/$BINARY_INSIDE_APP" "$DEST/$MCP_BINARY_INSIDE_APP" || exit 1
 fi
+}
