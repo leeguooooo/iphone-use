@@ -10669,13 +10669,20 @@ fn bar_item(rows: &[crate::runner::ElementRow], index: usize) -> bool {
     })
 }
 
+// UIKit can put the label on a Button or StaticText inside a MenuItem.
+// Only trust ancestry supplied by the same snapshot, never the label alone.
+fn in_edit_menu(row: &crate::runner::ElementRow) -> bool {
+    row.kind == "MenuItem" || (matches!(row.kind.as_str(), "Button" | "StaticText")
+        && row.modal_path.as_ref().and_then(|path| path.last()).is_some_and(|(_, kind)| *kind == "MenuItem"))
+}
+
 /// A native menu layer is above page content, including content in its
 /// enclosing sheet. Keep same-menu controls, foreign modal layers, keyboard
 /// and SpringBoard overlays as possible covers. AX ordinals are used only
 /// within this one tree, never as durable element identity or draw order.
 fn menu_above_content(rows: &[crate::runner::ElementRow], index: usize, j: usize) -> bool {
     let (target,other)=(&rows[index],&rows[j]);
-    if target.kind != "MenuItem" || other.kind == "Keyboard" || other.overlay.is_some() { return false; }
+    if !in_edit_menu(target) || other.kind == "Keyboard" || other.overlay.is_some() { return false; }
     match (&target.modal_path,&other.modal_path) {
         (Some(target),Some(other)) if target.last().is_some_and(|(_,kind)|*kind=="MenuItem") => {
             let parent=&target[..target.len()-1];
@@ -10688,7 +10695,7 @@ fn menu_above_content(rows: &[crate::runner::ElementRow], index: usize, j: usize
     }
 }
 fn foreign_menu_cover(rows: &[crate::runner::ElementRow], index: usize, j: usize) -> bool {
-    rows[index].kind=="MenuItem" && match (&rows[index].modal_path,&rows[j].modal_path) {
+    in_edit_menu(&rows[index]) && match (&rows[index].modal_path,&rows[j].modal_path) {
         (Some(target),Some(other)) => !other.is_empty() && !target.starts_with(other),
         _ => false,
     }
@@ -28533,6 +28540,21 @@ mod tests {
                 "{unprobed}"
             );
         }
+    }
+
+    #[test]
+    fn edit_menu_child_keeps_its_native_layer_but_not_over_foreign_sheets() {
+        let row = |kind: &str, layers| crate::runner::ElementRow {
+            kind:kind.into(), modal_path:Some(layers), ..Default::default()
+        };
+        let rows = vec![row("TextField",vec![]), row("Button",vec![(2,"Menu"),(3,"MenuItem")]),
+                        row("Button",vec![(2,"Menu"),(4,"MenuItem")]), row("Button",vec![(5,"Sheet")]),
+                        row("Keyboard",vec![]), row("StaticText",vec![])];
+        assert!(menu_above_content(&rows,1,0));
+        assert!(foreign_menu_cover(&rows,1,2));
+        assert!(foreign_menu_cover(&rows,1,3));
+        assert!(!menu_above_content(&rows,1,4));
+        assert!(!menu_above_content(&rows,5,0));
     }
 
     #[test]

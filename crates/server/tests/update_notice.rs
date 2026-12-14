@@ -35,6 +35,7 @@ fn run(root: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         .env_remove("IPHONE_USE_NO_UPDATE_CHECK")
         .env_remove("PHONE_REMOTE_NO_UPDATE_CHECK")
         .env_remove("USE_NO_UPDATE_CHECK")
+        .env_remove("USE_NO_AUTOUPDATE")
         .env("RUST_LOG", "off");
     for (key, value) in extra_env {
         command.env(key, value);
@@ -75,7 +76,7 @@ fn notice_goes_to_stderr_only() {
 
 #[test]
 fn opt_out_variables_silence_the_notice() {
-    for name in ["CI", "IPHONE_USE_NO_UPDATE_CHECK", "USE_NO_UPDATE_CHECK"] {
+    for name in ["CI", "IPHONE_USE_NO_UPDATE_CHECK", "USE_NO_UPDATE_CHECK", "USE_NO_AUTOUPDATE"] {
         let root = setup();
         let output = run(root.path(), &["stop"], &[(name, "1")]);
         assert!(output.status.success(), "{name}: {output:?}");

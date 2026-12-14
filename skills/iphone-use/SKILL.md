@@ -380,3 +380,5 @@ Native per-element enabled/editable/frame checks require an updated runner.
 ### Compact reads
 
 For status polling request only the fields you need, e.g. `phone_status({"fields":["drivable","hint"]})`. For an unreadable tree, if screen capture is permitted, `phone_ocr` returns text with normalized center coordinates without inline images. `phone_screenshot({"inline":false})` returns a private temporary path on the MCP host. The newest eight paths per instance last until normal exit. A delivery receipt without a visible change does not prove success. Verify before repeating. For full structured error details use `IPHONE_USE_MCP_STRUCTURED=full`.
+
+Use `phone_tap_text` only for an authorized action on one exact visible line without an accessible control. It checks two fresh OCR reads for uniqueness and movement before sending one guarded tap. Never repeat an uncertain action. Verify the resulting state separately.

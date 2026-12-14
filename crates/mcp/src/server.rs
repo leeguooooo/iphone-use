@@ -40,6 +40,29 @@ pub struct MetricsParams {
     pub limit: Option<usize>,
 }
 
+/// A guarded tap on one exact OCR line.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TapTextParams {
+    /// Exact visible text, case sensitive. No fuzzy or substring matches.
+    pub text: String,
+    #[serde(default)]
+    pub observe: Option<bool>,
+}
+
+fn ocr_tap_point(value: &serde_json::Value, text: &str) -> Option<(f64, f64, u64, u64)> {
+    if value["ok"] != true || value["truncated"] != false || value["source"] != "vision"
+        || value["coordinates"] != "normalized_top_left" || text.trim().is_empty()
+    { return None; }
+    let mut found = value["rows"].as_array()?.iter()
+        .filter(|r| r["text"].as_str().is_some_and(|s| s.trim() == text.trim()));
+    let row = found.next()?;
+    if found.next().is_some() || !(0.9..=1.0).contains(&row["confidence"].as_f64()?) { return None; }
+    let (x,y) = (row["x"].as_f64()?, row["y"].as_f64()?);
+    let (w,h) = (value["width"].as_u64()?, value["height"].as_u64()?);
+    (w>0 && h>0 && x>0.0 && x<1.0 && y>0.0 && y<1.0).then_some((x,y,w,h))
+}
+
 /// Parameters for [`phone_tap`].
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1018,7 +1041,7 @@ fn reconnect_setup_retry(status: &crate::types::StatusResponse) -> Option<(u64, 
 /// person's live panel and the device-service calls that need no runner
 /// (home layout, apps, install, location) never wake a phone.
 const RECONNECT_ON_USE_TOOLS: &[&str] = &[
-    "phone_ocr", "phone_screenshot", "phone_tap", "phone_scroll", "phone_type", "phone_key", "phone_shortcut",
+    "phone_ocr", "phone_screenshot", "phone_tap", "phone_tap_text", "phone_scroll", "phone_type", "phone_key", "phone_shortcut",
     "phone_run_steps", "phone_read_value", "phone_subtree", "phone_elements", "phone_tap_element",
     "phone_tap_label", "phone_collect_list", "phone_scroll_find", "phone_login", "phone_flow_run",
     "phone_jev_run", "phone_record",
@@ -1874,6 +1897,35 @@ impl PhoneHandler {
             Ok(response) => daemon_read_result(&response),
             Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("OCR unavailable: {error:#}"))]),
         }
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true),
+        description = "Tap one exact OCR line after two fresh matching reads. Prefer phone_tap_label for accessible controls. Requires authorization for the actual effect. Refuses ambiguity, movement and partial reads. Never replay an unknown delivery."
+    )]
+    async fn phone_tap_text(&self, Parameters(p): Parameters<TapTextParams>) -> CallToolResult {
+        if p.text.trim().is_empty() || p.text.chars().count() > 200 {
+            return not_sent_result("invalid_text", "Expected 1 to 200 visible characters. No tap sent.".into());
+        }
+        let mut previous: Option<(f64, f64, u64, u64)> = None;
+        for _ in 0..2 {
+            let point = self.daemon.request_json(reqwest::Method::GET, "/agent/ocr", None).await
+                .ok().filter(|r| r.ok()).and_then(|r| r.json)
+                .and_then(|v| ocr_tap_point(&v, &p.text));
+            let Some((x,y,w,h)) = point else {
+                return not_sent_result("ocr_target_unproven", "Need one high-confidence exact match in a complete OCR read. No tap sent.".into());
+            };
+            if let Some((px,py,pw,ph)) = previous {
+                if (pw,ph) != (w,h) || (px-x).abs()*w as f64 > 3.0 || (py-y).abs()*h as f64 > 3.0 {
+                    return not_sent_result("ocr_target_moved", "The screen or target moved. No tap sent.".into());
+                }
+                return self.phone_tap(Parameters(TapParams {
+                    x, y, observe:p.observe, confirm_checkout:false,
+                })).await;
+            }
+            previous = point;
+        }
+        not_sent_result("ocr_target_unproven", "No tap sent.".into())
     }
 
     #[tool(
@@ -8007,6 +8059,22 @@ mod tests {
         assert_eq!(status_fields(original.clone(), None), original);
         assert_eq!(status_fields(original, Some(&["drivable".into(),"hint".into()])),
                    serde_json::json!({"drivable":false,"hint":null}));
+    }
+
+    #[test]
+    fn text_tap_requires_a_complete_unique_confident_line() {
+        let row=serde_json::json!({"text":"保存","confidence":0.95,"x":0.5,"y":0.6});
+        let mut value=serde_json::json!({"ok":true,"truncated":false,"source":"vision",
+            "width":390,"height":844,"coordinates":"normalized_top_left","rows":[row]});
+        assert_eq!(ocr_tap_point(&value,"保存"),Some((0.5,0.6,390,844)));
+        assert!(ocr_tap_point(&value,"存").is_none());
+        value["truncated"]=true.into();
+        assert!(ocr_tap_point(&value,"保存").is_none());
+        value["truncated"]=false.into();
+        value["rows"][0]["confidence"]=0.8.into();
+        assert!(ocr_tap_point(&value,"保存").is_none());
+        value["rows"]=serde_json::json!([row,row]);
+        assert!(ocr_tap_point(&value,"保存").is_none());
     }
 
     #[test]

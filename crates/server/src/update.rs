@@ -51,7 +51,7 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Any of these set (non-empty, not `0`/`false`) disables both the daemon's
 /// check and the CLI notice. (The older `PHONE_REMOTE_` spelling reaches
 /// here as `IPHONE_USE_` through `core::env::adopt_legacy_names`.)
-pub const OPT_OUT_VARS: [&str; 3] = ["CI", "IPHONE_USE_NO_UPDATE_CHECK", "USE_NO_UPDATE_CHECK"];
+pub const OPT_OUT_VARS: [&str; 4] = ["CI", "IPHONE_USE_NO_UPDATE_CHECK", "USE_NO_UPDATE_CHECK", "USE_NO_AUTOUPDATE"];
 
 // ---------------------------------------------------------------------------
 // versions
@@ -1069,7 +1069,7 @@ mod tests {
 
     #[test]
     fn opt_out_skips_check_and_cache() {
-        for name in ["CI", "IPHONE_USE_NO_UPDATE_CHECK", "USE_NO_UPDATE_CHECK"] {
+        for name in ["CI", "IPHONE_USE_NO_UPDATE_CHECK", "USE_NO_UPDATE_CHECK", "USE_NO_AUTOUPDATE"] {
             let home = Home::new();
             let env = env_of(&[("HOME", &home.home()), (name, "1")]);
             let mut fetch = || -> Option<String> { panic!("{name} must skip the check") };
