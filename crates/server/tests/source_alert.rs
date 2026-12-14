@@ -166,6 +166,7 @@ fn an_unproven_foreground_is_named_once_without_session_recovery_or_degradation(
         // Which foreground check failed is the runner's own reason (#513).
         assert_eq!(body["runner_error"]["status"],409,"{body}");
         assert_eq!(body["runner_error"]["code"],"foreground_unproven","{body}");
+        assert_eq!(body["foreground_check"],"no_hit_majority");
         assert_eq!(body["runner_error"]["message"],"distributed hits do not prove the foreground app","{body}");
         assert_eq!(body["ok"],false);
         assert_eq!(body["elements"],serde_json::json!([]));
@@ -265,4 +266,41 @@ fn typing_with_an_unproven_foreground_is_not_sent_and_keeps_the_reason() {
             assert!(state.runner_actionable.load(Ordering::Acquire), "{uri}: the runner stays usable");
         });
     }
+}
+
+#[test]
+fn after_a_deadline_auto_reads_are_bounded_and_never_queue_behind_busy_work() {
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    block(async {
+        let busy = Arc::new(AtomicBool::new(true));
+        let sources = Arc::new(AtomicUsize::new(0));
+        let (b, s) = (busy.clone(), sources.clone());
+        let runner = mock_runner(move |request, _| {
+            if request.starts_with("GET /status") {
+                return Some((Duration::ZERO, serde_json::json!({"value":{"ready":true,"busy":b.load(Ordering::Relaxed),"busyMs":22}}).to_string()));
+            }
+            assert!(request.starts_with("GET /source?"), "{request}");
+            if s.fetch_add(1, Ordering::Relaxed) == 0 {
+                let body = r#"{"value":{"error":"unknown error","message":"source_ax_timeout; fixture"}}"#;
+                return Some((Duration::ZERO, format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())));
+            }
+            assert!(request.contains("max_nodes=500") && request.contains("max_depth=8"));
+            Some((Duration::ZERO, r#"{"value":{"type":"XCUIElementTypeApplication","label":"Map","rect":{"x":0,"y":0,"width":390,"height":844},"children":[]}}"#.into()))
+        });
+        let state = build_state_with_runner(runner.url());
+        let app = server::http::router(state.clone());
+        let request = || Request::builder().uri("/agent/elements").body(Body::empty()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(app.clone().oneshot(request()).await.unwrap().status(), StatusCode::GATEWAY_TIMEOUT);
+        }
+        assert_eq!(sources.load(Ordering::Relaxed), 1);
+        busy.store(false, Ordering::Relaxed);
+        let response = app.oneshot(request()).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["read_reason"], "recent_source_timeout", "{body}");
+        assert_eq!(body["partial"], true);
+        assert_eq!(body["action_refs"], false);
+        assert_eq!(sources.load(Ordering::Relaxed), 2);
+        assert!(!state.runner_read_degraded.load(Ordering::Relaxed));
+    });
 }

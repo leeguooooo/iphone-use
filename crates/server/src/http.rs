@@ -16922,6 +16922,26 @@ fn foreground_unproven(error: &anyhow::Error) -> bool {
         error.status == reqwest::StatusCode::CONFLICT && error.code.as_deref() == Some("foreground_unproven"))
 }
 
+// Emit a stable reason even when an MCP client shortens the Runner message.
+fn foreground_check(message: &str) -> &'static str {
+    for (marker, reason) in [
+        ("no active application", "no_active_app"),
+        ("point hit-test unavailable", "hit_test_unavailable"),
+        ("no screen geometry", "screen_geometry"),
+        ("fallback application does not match", "fallback_pid_mismatch"),
+        ("AX root belongs", "root_pid_mismatch"),
+        ("root_pid_mismatch", "root_pid_mismatch"),
+        ("too_many_candidates", "too_many_candidates"),
+        ("not_read(deadline)", "hosted_scan_deadline"),
+        ("no_snapshot", "hosted_snapshot_unavailable"),
+        ("unproven_hits:", "hosted_owner_unproven"),
+        ("distributed", "no_hit_majority"),
+    ] {
+        if message.contains(marker) { return reason; }
+    }
+    "foreground_identity"
+}
+
 /// The runner names which foreground check failed (no proven process, an AX
 /// root from another process, or a fallback app that does not match) in a
 /// fixed message with no screen content; `runner_error` keeps it (#513).
@@ -16932,6 +16952,8 @@ fn foreground_read_refusal(error: &anyhow::Error) -> Response {
     });
     if let Some(runner) = crate::runner::runner_http_error(error) {
         body["runner_error"] = runner.to_json();
+        body["foreground_check"] = foreground_check(runner.message.as_deref().unwrap_or("")).into();
+        body["hint"] = "No tree was returned. Check foreground_check and runner_error. Dismiss the overlay or use phone_ocr for a read-only observation when permitted. The runner was not restarted.".into();
     }
     json_response(StatusCode::CONFLICT, body)
 }
@@ -19861,7 +19883,7 @@ async fn agent_elements_unfenced(
         return response;
     }
     let (response, json) = read_json_response(response).await;
-    if full_read {
+    if full_read && !json.as_ref().is_some_and(|v| v["partial"] == true) {
         if let Some(owner) = &owner {
             crate::advice::note_screen(owner, json.as_ref());
         }
@@ -20019,6 +20041,8 @@ async fn agent_elements_inner(
             r#"{"elements":[],"error":"runner_not_configured"}"#.to_string(),
         );
     };
+    let mut explicit_bounds = explicit_bounds;
+    let mut adaptive = false;
     let _priority = state.begin_runner_control();
     // MCP waits 45 seconds for this endpoint. Bound mutex wait + optional
     // read-only stale-session retry + screen-size lookup to 35 seconds so the
@@ -20032,8 +20056,23 @@ async fn agent_elements_inner(
         let weak_state = Arc::downgrade(&state);
         w.begin_element_read(Arc::new(move ||
             weak_state.upgrade().is_some_and(|state| cache_scope.current(&state))));
+        if explicit_bounds.is_none() && query.since.is_none()
+            && w.slow_source_until.is_some_and(|until| until > std::time::Instant::now())
+        {
+            // Never queue a second heavy snapshot behind a slow one. The
+            // reduced read is observational, not a new action/delta baseline.
+            adaptive = true;
+            explicit_bounds = Some(core::element_read::Bounds { max_depth: 8, max_nodes: 500 });
+        }
         if let Some(bounds)=explicit_bounds {
-            let rows=w.elements_capped(bounds).await?;
+            let rows = if adaptive {
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    if !matches!(w.status_probe_busy().await, Ok(None)) {
+                        anyhow::bail!("runner still busy after a slow read");
+                    }
+                    w.elements_capped(bounds).await
+                }).await.map_err(|_| anyhow::anyhow!("bounded read deadline"))??
+            } else { w.elements_capped(bounds).await? };
             return Ok((rows,w.cached_window_size(),None,true,crate::runner::SnapshotCoverage::Truncated));
         }
         let mut first_source_error = None;
@@ -20044,19 +20083,31 @@ async fn agent_elements_inner(
         // (a heavy screen): later reads are bounded, the answer `partial`.
         let mut bounded = false;
         let snapshot = loop {
+            // Leave the guard armed if the outer deadline cancels a pending read.
+            let previous = w.slow_source_until;
+            w.slow_source_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(65));
             let attempt = if bounded {
                 w.elements_bounded().await.map(|rows| crate::runner::ElementSnapshot { rows, coverage:crate::runner::SnapshotCoverage::Truncated })
             } else {
                 w.element_snapshot().await
             };
+            w.slow_source_until = previous;
             match attempt {
-                Ok(rows) => break rows,
+                Ok(rows) => {
+                    if !bounded { w.slow_source_until = None; }
+                    break rows;
+                }
                 Err(error) => {
                     // An overlay ambiguity is not a dead session. Do not
                     // queue alert probes or rebuild/retry the same AX query.
                     if foreground_unproven(&error) { return Err(error); }
-                    if native_source_deadline(&error) {
+                    let native = native_source_deadline(&error);
+                    if native || error.chain().any(|cause|
+                        cause.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_timeout()))
+                    {
+                        w.slow_source_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
                         return Err(anyhow::Error::new(NativeSourceDeadline {
+                            native, attempts: source_failures + 1,
                             elapsed_ms: read_started.elapsed().as_millis() as u64,
                         }));
                     }
@@ -20073,6 +20124,7 @@ async fn agent_elements_inner(
                     // it to finish, then read bounded; if it does not finish
                     // in time, answer 504 and leave the runner alone.
                     let waited = if crate::runner::busy_working(w.main_busy_ms().await) {
+                        w.slow_source_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
                         let until = deadline
                             .checked_sub(BOUNDED_READ_RESERVE)
                             .unwrap_or(deadline);
@@ -20152,6 +20204,16 @@ async fn agent_elements_inner(
             "elements": [], "error": "observation_scope_changed", "observation_omitted": true
         }).to_string());
     }
+    if adaptive && !matches!(&result, Ok(Ok(_))) {
+        if let Ok(Err(error)) = &result {
+            if foreground_unproven(error) { return foreground_read_refusal(error); }
+        }
+        return json_response(StatusCode::GATEWAY_TIMEOUT, serde_json::json!({
+            "ok":false,"elements":[],"error":"bounded_read_unavailable","partial":true,
+            "read_mode":"bounded","retry_after_secs":3,"action_refs":false,
+            "hint":"Slow native read. No full snapshot or restart was queued. Wait before retrying, or use phone_ocr if permitted."
+        }));
+    }
     if let Some(bounds)=explicit_bounds {
         if !matches!(&result,Ok(Ok(_))) {
             if let Ok(Err(error)) = &result { if foreground_unproven(error) {return foreground_read_refusal(error);} }
@@ -20170,10 +20232,10 @@ async fn agent_elements_inner(
             // mark, alert probe, session reset or second query is needed.
             let timeout = error.downcast_ref::<NativeSourceDeadline>().expect("checked above");
             return json_body(StatusCode::GATEWAY_TIMEOUT, serde_json::json!({
-                "elements": [], "error": "runner_source_timeout", "native_timeout": true,
-                "source_attempts": 1, "elapsed_ms": timeout.elapsed_ms,
+                "elements": [], "error": "runner_source_timeout", "native_timeout": timeout.native,
+                "source_attempts": timeout.attempts, "elapsed_ms": timeout.elapsed_ms,
                 "retry_after_secs": RUNNER_SOURCE_TIMEOUT_RETRY_AFTER_SECS,
-                "hint": "the native snapshot reached its AX/work deadline; no retry, alert probe or restart was queued. Use read_mode=bounded for this screen, or bring a lighter screen forward before another read"
+                "hint": "The source deadline expired. Wait before reading again. Automatic reads use bounded mode for 30 seconds. Use phone_ocr if permitted."
             }).to_string());
         }
         Ok(Err(error)) if error.downcast_ref::<BlockingAlert>().is_some() => {
@@ -20339,9 +20401,10 @@ async fn agent_elements_inner(
     }
     if let Some(bounds)=explicit_bounds {
         body["read_mode"]="bounded".into();
+        if adaptive { body["read_reason"]="recent_source_timeout".into(); }
         body["action_refs"]=false.into();
         body["read_limits"]=serde_json::json!({"max_depth":bounds.max_depth,"max_nodes":bounds.max_nodes});
-        body["partial_hint"]="explicit bounded native read: deeper/later nodes may be missing; this view does not establish absence, uniqueness or list completion and cannot be a delta baseline".into();
+        body["partial_hint"]="bounded native read: deeper/later nodes may be missing; this view does not establish absence, uniqueness or list completion and cannot be a delta baseline".into();
     }
 
     if let (Some(object), Some(alert)) = (body.as_object_mut(), alert_json(alert)) {
@@ -21206,7 +21269,7 @@ fn native_source_deadline(error: &anyhow::Error) -> bool {
 }
 
 #[derive(Debug)]
-struct NativeSourceDeadline { elapsed_ms: u64 }
+struct NativeSourceDeadline { elapsed_ms: u64, native: bool, attempts: u32 }
 impl std::fmt::Display for NativeSourceDeadline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "native source deadline") }
 }
@@ -34771,6 +34834,14 @@ mod tests {
         assert!(input_target_refusal(&runner("input_target_tree_incomplete; nothing was sent")).is_none());
         assert!(input_target_refusal(&runner("input_target_ambiguous_or_missing")).is_none());
         assert!(input_target_refusal(&anyhow::anyhow!("connection reset")).is_none());
+    }
+
+    #[test]
+    fn overlay_diagnostics_prefer_the_specific_proof_failure() {
+        assert_eq!(foreground_check("distributed screen hits; unproven_hits:5"), "hosted_owner_unproven");
+        assert_eq!(foreground_check("distributed screen hits; 123:not_read(deadline) unproven_hits:7"), "hosted_scan_deadline");
+        assert_eq!(foreground_check("the fallback application does not match the proven foreground process"), "fallback_pid_mismatch");
+        assert_eq!(foreground_check("unknown"), "foreground_identity");
     }
 
     #[test]

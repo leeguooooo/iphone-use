@@ -176,6 +176,8 @@ pub struct RunnerClient {
     /// What the read path has learned about tree sizes; decides when a read
     /// needs the size probe (see [`ProbeMemory::should_probe`]).
     probe: ProbeMemory,
+    /// After a source deadline, avoid another full read on this device (#463).
+    pub(crate) slow_source_until: Option<std::time::Instant>,
     /// `IPHONE_USE_SOURCE_VISIBLE=1`: read trees with `isVisible` again
     /// (size-probed). Off by default: every read skips it.
     full_visibility: bool,
@@ -429,6 +431,7 @@ impl RunnerClient {
             activity_rebound_rect: None,
             lite_source: false,
             probe: ProbeMemory::default(),
+            slow_source_until: None,
             full_visibility: full_visibility_requested(),
             settled_frame: None,
             settled_frame_generation: 0,

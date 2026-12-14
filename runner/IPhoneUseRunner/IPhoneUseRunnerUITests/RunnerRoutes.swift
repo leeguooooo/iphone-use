@@ -203,10 +203,13 @@ extension RunnerTests {
   func foregroundTree(_ target: Foreground? = nil) throws -> UINode {
     let target = target ?? foreground()
     if let element = try target.checkedElement() {
-      let tree = IPURBridge.runnerTree(
+      let started = ProcessInfo.processInfo.systemUptime
+      let rawTree = IPURBridge.runnerTree(
         forAXElement: element, maxDepth: Self.defaultMaxDepth, maxNodes: Self.defaultMaxNodes,
         extensionCallLimit: Self.defaultExtensionCalls,
         rememberKey: target.pid > 0 ? String(target.pid) : nil, includeElements: true)
+      let tree = landscapeTree(rawTree, target: target, bounded: false, includeElements: true,
+        allowRetry: ProcessInfo.processInfo.systemUptime - started < 1)
       if (tree[IPURTreeOkKey] as? Bool) == true, let root = tree[IPURTreeRootKey] as? [String: Any] {
         return UINode(raw: root, parent: nil, pid: target.pid, treeComplete: (tree[IPURTreeTruncatedKey] as? Bool) == false)
       }

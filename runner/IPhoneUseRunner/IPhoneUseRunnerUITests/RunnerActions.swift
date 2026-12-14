@@ -328,6 +328,27 @@ enum TapBounds {
 /// upright. Callers pass the interface orientation, never the device's: a phone lying on its side
 /// or face up says nothing about how its UI is drawn.
 enum ScreenOrientation {
+  // Some iOS 15 apps return a natural portrait application frame while their
+  // children and the input viewport use interface coordinates. Never rotate
+  // a child or expand a sheet, split window or explicitly hidden element.
+  static func landscapeRoot(_ raw: Any, screen: CGSize) -> [String: Any]? {
+    guard screen.width > screen.height, screen.height > 0,
+          var node = raw as? [String: Any], node["type"] as? String == "XCUIElementTypeApplication",
+          var rect = node["rect"] as? [String: Any],
+          (rect["x"] as? NSNumber)?.doubleValue == 0,
+          (rect["y"] as? NSNumber)?.doubleValue == 0,
+          (rect["width"] as? NSNumber)?.doubleValue == Double(screen.height),
+          (rect["height"] as? NSNumber)?.doubleValue == Double(screen.width) else { return nil }
+    rect["width"] = Double(screen.width)
+    rect["height"] = Double(screen.height)
+    node["rect"] = rect
+    return node
+  }
+
+  static func canRetryLandscape(truncated: Bool, nodes: Int, bounded: Bool, exhausted: Bool) -> Bool {
+    truncated && !bounded && !exhausted && (1...500).contains(nodes)
+  }
+
   static func isLandscape(_ interfaceOrientation: Int) -> Bool {
     interfaceOrientation == 3 || interfaceOrientation == 4
   }

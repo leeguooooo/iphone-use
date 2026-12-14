@@ -2220,3 +2220,11 @@ If CoreDevice cannot list apps on an older phone, set `IPHONE_USE_LAUNCH_PREFLIG
 A cold launch lookup reads the app inventory without requesting device details. A completed transient lookup failure gets one refresh inside the original six-second limit. No launch is sent on unresolved inventory. The preflight does not use Spotlight.
 
 For an authorized launch on a configured managed physical phone, if the runner is reachable but its action probe failed, the daemon can use CoreDevice after a fresh unlocked-state check. It selects a single route before dispatch, never automatically resends an uncertain launch and does not infer foreground success from process creation. Verify the foreground separately. If a full-screen app also blocks the lock-state check, leave it manually before retrying.
+
+### Reading slow screens and overlays in 0.32.1
+
+After a source deadline the next 30 seconds of automatic, non-delta reads check whether the runner is busy. A busy runner receives no further tree request. Otherwise a single bounded read uses depth 8 and at most 500 nodes. A response with `read_reason=recent_source_timeout` is partial and has no actionable indexes. Wait for a complete read before sending indexed input. For a canvas, use `phone_ocr` when permitted.
+
+A 409 `foreground_unproven` includes `foreground_check` and `runner_error`. The check distinguishes missing screen geometry, insufficient votes, incomplete hosted-view proof and process mismatch. Dismiss the overlay before retrying input. No action is inferred from a read refusal.
+
+Rebuild the device runner to pick up the landscape fix. When the application frame exactly transposes the landscape viewport, the runner adjusts only the root bounds. A small incomplete tree may receive one independent snapshot in the proven foreground app. Only a complete snapshot can establish uniqueness.

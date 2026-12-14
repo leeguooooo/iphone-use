@@ -2396,7 +2396,7 @@ impl PhoneHandler {
                     text.push_str(&ocr);
                 }
                 if let Ok(mut tracker) = self.progress.lock() {
-                    tracker.note_screen(parsed.as_ref().filter(|_| !narrowed));
+                    tracker.note_screen(parsed.as_ref().filter(|v| !narrowed && v["partial"] != true));
                 }
                 let mut content = vec![ContentBlock::text(text)];
                 if let Some(json) = parsed.as_ref() {
@@ -2436,7 +2436,7 @@ impl PhoneHandler {
                 if let Some(error)=e.downcast_ref::<crate::client::DaemonHttpError>() {
                     if error.status==reqwest::StatusCode::CONFLICT {
                         if let Ok(body)=serde_json::from_str::<serde_json::Value>(&error.body) {
-                            if body.get("error").and_then(serde_json::Value::as_str)==Some("ordinal_unproven") {
+                            if matches!(body.get("error").and_then(serde_json::Value::as_str), Some("ordinal_unproven" | "foreground_unproven")) {
                                 let mut result=CallToolResult::error(vec![ContentBlock::text(body.to_string())]);
                                 result.structured_content=Some(body);
                                 return result;
@@ -7664,6 +7664,19 @@ mod tests {
         assert_eq!(index["type"],"integer");assert_eq!(index["minimum"],0);assert_eq!(index["maximum"],199);
         assert!(!object["required"].as_array().is_some_and(|fields|fields.iter().any(|v|v=="index")));
         assert!(object["properties"].get("predicate").is_none());
+    }
+
+    #[test]
+    fn overlay_refusal_preserves_foreground_diagnostic_in_mcp() {
+        let body = serde_json::json!({"ok":false,"error":"foreground_unproven",
+            "foreground_check":"hosted_owner_unproven","elements":[],
+            "runner_error":{"status":409,"message":"unproven_hits:5"}});
+        let (result, _, _, _) = device_call("409 Conflict", &body.to_string(), |h| async move {
+            h.phone_elements(Parameters(ElementsParams::default())).await
+        });
+        assert_eq!(result.is_error, Some(true));
+        assert!(text_of(&result).contains("hosted_owner_unproven"));
+        assert_eq!(result.structured_content, Some(body));
     }
 
     #[test]

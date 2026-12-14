@@ -544,6 +544,20 @@ do {
         "landscape bounds with a landscape interface stay landscape")
 }
 
+do {
+  let frame = CGSize(width: 812, height: 375)
+  let raw: [String: Any] = ["type": "XCUIElementTypeApplication",
+    "rect": ["x": 0, "y": 0, "width": 375, "height": 812],
+    "children": [["visible": false]]]
+  let corrected = ScreenOrientation.landscapeRoot(raw, screen: frame)
+  check((corrected?["rect"] as? [String: Any])?["width"] as? Double == 812, "landscape root covers right-hand controls")
+  check((corrected?["children"] as? [[String: Bool]])?.first?["visible"] == false, "hidden child stays hidden")
+  check(ScreenOrientation.landscapeRoot(raw, screen: CGSize(width: 810, height: 375)) == nil, "no stretching a partial frame")
+  check(ScreenOrientation.canRetryLandscape(truncated: true, nodes: 42, bounded: false, exhausted: false), "small incomplete landscape read")
+  check(!ScreenOrientation.canRetryLandscape(truncated: true, nodes: 42, bounded: true, exhausted: false), "bounded stays bounded")
+  check(!ScreenOrientation.canRetryLandscape(truncated: true, nodes: 501, bounded: false, exhausted: false), "no large retry")
+}
+
 // MARK: - Runner compatibility viewport (issue #257)
 
 do {

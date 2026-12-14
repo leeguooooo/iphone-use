@@ -557,6 +557,34 @@ final class RunnerTests: XCTestCase {
 
   // MARK: - /source
 
+  // A mismatched, partial landscape tree is never enough for a locator.
+  // Try one independent complete read for small trees only, within the same
+  // proven foreground process. A failed retry leaves the original partial.
+  func landscapeTree(_ tree: [String: Any], target: Foreground, bounded: Bool,
+                     includeElements: Bool, allowRetry: Bool = true) -> [String: Any] {
+    let screen = windowSizePoints()
+    guard let raw = tree[IPURTreeRootKey],
+          let root = ScreenOrientation.landscapeRoot(raw, screen: screen) else { return tree }
+    var corrected = tree
+    corrected[IPURTreeRootKey] = root
+    guard allowRetry, ScreenOrientation.canRetryLandscape(
+      truncated: tree[IPURTreeTruncatedKey] as? Bool == true,
+      nodes: tree[IPURTreeNodeCountKey] as? Int ?? 0, bounded: bounded,
+      exhausted: tree[IPURTreeBudgetExhaustedKey] as? Bool == true),
+      let app = try? target.checkedApplication() else { return corrected }
+    var snapshot: XCUIElementSnapshot?
+    IPURBridge.performWithoutQuiescence(app) { snapshot = try? app.snapshot() }
+    guard let snapshot, IPURBridge.pid(for: app) == target.pid, windowSizePoints() == screen else { return corrected }
+    let alternate = IPURBridge.runnerTree(forSnapshot: snapshot as AnyObject,
+      maxNodes: Self.defaultMaxNodes, includeElements: includeElements)
+    guard alternate[IPURTreeOkKey] as? Bool == true, alternate[IPURTreeTruncatedKey] as? Bool == false,
+          alternate[IPURTreeRootKey] != nil else { return corrected }
+    var result = landscapeTree(alternate, target: target, bounded: bounded,
+      includeElements: includeElements, allowRetry: false)
+    result["landscapeXCUI"] = true
+    return result
+  }
+
   func source(_ request: HTTPRequest) throws -> HTTPResponse {
     // Query limits are clamped to the defaults (64 levels / 5000 nodes), the same caps the
     // element-subtree route enforces: a larger ask walks the whole AX tree of a long list and
@@ -582,7 +610,7 @@ final class RunnerTests: XCTestCase {
       guard remainingMs > 0 else {
         throw RunnerError.failed("source_work_budget_exhausted; no native snapshot was requested after foreground resolution")
       }
-      let tree = IPURBridge.runnerTree(
+      let rawTree = IPURBridge.runnerTree(
         forAXElement: element,
         maxDepth: maxDepth,
         maxNodes: maxNodes,
@@ -590,8 +618,10 @@ final class RunnerTests: XCTestCase {
         rememberKey: target.pid > 0 ? String(target.pid) : nil,
         includeElements: false, budgetMs: remainingMs
       )
+      let tree = landscapeTree(rawTree, target: target, bounded: explicitBounds, includeElements: false,
+        allowRetry: ProcessInfo.processInfo.systemUptime - sourceStarted < 1)
       if (tree[IPURTreeOkKey] as? Bool) == true, let root = tree[IPURTreeRootKey] {
-        var headers = treeHeaders(tree, backend: "private-ax", pid: target.pid)
+        var headers = treeHeaders(tree, backend: tree["landscapeXCUI"] as? Bool == true ? "xcui-snapshot" : "private-ax", pid: target.pid)
         let scanStarted = Date()
         if (tree[IPURTreeBudgetExhaustedKey] as? Bool) != true,
            (ProcessInfo.processInfo.systemUptime - sourceStarted) * 1000 < Double(sourceBudgetMs),
@@ -636,7 +666,7 @@ final class RunnerTests: XCTestCase {
     guard (tree[IPURTreeOkKey] as? Bool) == true, let root = tree[IPURTreeRootKey] else {
       throw RunnerError.failed(tree[IPURTreeErrorKey] as? String ?? "snapshot serialization failed")
     }
-    return .value(root, headers: treeHeaders(tree, backend: "xcui-snapshot", pid: target.pid))
+    return .value(ScreenOrientation.landscapeRoot(root, screen: windowSizePoints()) ?? root, headers: treeHeaders(tree, backend: "xcui-snapshot", pid: target.pid))
   }
 
   /// The system-alert answer for the screen a tree read just described, so the daemon need not
