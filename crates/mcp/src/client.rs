@@ -561,11 +561,15 @@ impl DaemonClient {
 
     /// `POST /agent/owner {"release":true}` — hand the phone lease back.
     pub async fn release_owner(&self) -> anyhow::Result<String> {
+        self.owner_message(serde_json::json!({"release":true})).await
+    }
+
+    pub async fn owner_message(&self, message: serde_json::Value) -> anyhow::Result<String> {
         let req = self
             .auth(self.http().post(self.url("/agent/owner")))
             .header("x-phone-control", "1")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(r#"{"release":true}"#);
+            .body(message.to_string());
         let resp = req.send().await?;
         let resp = check_status(resp).await?;
         Ok(resp.text().await?)

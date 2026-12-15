@@ -325,6 +325,7 @@ carries a `registry.hint` to save it as a flow, and a failed `phone_flow_run` na
 | `phone_metrics` | `limit?` | Latest performance aggregates for this client on the selected instance: recorded HTTP calls, p50/p95, batching, unknown outcomes and losses. Default 5 runs per section, max 20, shared 12 KiB row budget; omissions are explicit. No phone connection or lease. |
 | `phone_reconnect` | `wait_secs?` (1–300) | Restart the daemon-managed device runner once; with `wait_secs`, return when drivable, blocked (`setup_blocked_on`) or timed out, else poll `phone_status`; never changes backend or target |
 | `phone_hold` | `secs` | Keep the phone through a bounded human-in-the-loop pause (a PIN, a code): the idle watchdog does not release it for `secs` (0 clears, max 14400) |
+| `phone_request_control` | `action`, `request_id?` | Request, yield, decline or cancel a 60-second handoff. Only the controller may yield. |
 | `phone_release_owner` | — | Release this session's owner lease when the task is done |
 | `phone_login` | `item?`, `user?`, `submit?`, `code_via?`, `code_from?` | Sign the app on screen in from the user's own vault entry (bitwarden-use), inside the daemon; the password never reaches the model |
 | `phone_ocr` | — | Read normalized Vision text boxes from a fresh screenshot, without requesting an accessibility tree or returning an image. |
@@ -584,3 +585,11 @@ from a PID alone. Foreign/legacy identities and OS-inspection failures retain
 normal lease rules. Active private handoffs defer reclamation; the process
 reaper does not clear holds, privacy, or restart the Runner. Restart both MCP
 and daemon after upgrading to register correlation for new leases.
+
+### Observation and handoff
+
+Start a separate MCP process with `IPHONE_USE_OBSERVER=1` for status, screen, elements, screenshot and OCR reads without automatic reconnect or prewarm. Other tool calls return `observer_not_controller`. Normal authentication and screen privacy still apply.
+
+From a regular session, call `phone_request_control(action="request")` when another session owns the phone. The current owner can read `phone_status.control_request` and call the same tool with `action="yield"` or `"decline"` and the exact `request_id`. The requester can cancel with that ID. Requests expire after 60 seconds. Confirm ownership and read a fresh snapshot before driving.
+
+For slow screens try `phone_elements(read_mode="bounded")`. The `phone_reconnect(wait_secs=...)` budget includes the transition request. On an unconfirmed transition poll `phone_status` and wait for `drivable=true` before input. Do not repeat the transition blindly.

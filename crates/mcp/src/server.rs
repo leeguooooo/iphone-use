@@ -29,7 +29,24 @@ use crate::{client::DaemonClient, types::InputMsg};
 // Parameter types (one struct per tool that takes arguments)
 // ---------------------------------------------------------------------------
 
-/// Parameters for [`PhoneHandler::phone_metrics`].
+/// Explicit lease transfer.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ControlRequestParams {
+    /// request, yield, decline or cancel.
+    action: String,
+    /// Required for decisions. Copy from phone_status.control_request.
+    request_id: Option<String>,
+}
+
+fn observer() -> bool {
+    std::env::var("IPHONE_USE_OBSERVER").is_ok_and(|v| v.trim() == "1")
+}
+
+fn observer_read(name: &str) -> bool {
+    matches!(name, "phone_status" | "phone_elements" | "phone_screenshot" | "phone_screen" |
+        "phone_screen_frame" | "phone_capabilities" | "phone_instances" | "phone_ocr")
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsParams {
@@ -969,7 +986,7 @@ pub struct LoginParams {
 #[derive(Debug, Default, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReconnectParams {
-    /// Wait up to this many seconds (1–300) for the outcome instead of
+    /// Total budget including the reconnect POST (1–300 seconds) instead of
     /// returning at once: the call returns when the phone is drivable, a
     /// blocker appears (setup_blocked_on, e.g. the passcode), or the time is
     /// up — with the compact final state (a blocker other than the passcode
@@ -1387,7 +1404,7 @@ impl PhoneHandler {
     /// released, and never under a shared `IPHONE_USE_OWNER` name, which
     /// another process may be using right now.
     pub async fn release_own_leases(&self) {
-        if std::env::var("IPHONE_USE_OWNER").is_ok_and(|v| !v.trim().is_empty()) {
+        if observer() || std::env::var("IPHONE_USE_OWNER").is_ok_and(|v| !v.trim().is_empty()) {
             return;
         }
         let mut clients = vec![self.daemon.clone()];
@@ -1512,14 +1529,16 @@ impl PhoneHandler {
         if !may_reconnect_for_use(&status, self.daemon.owner()) {
             return Ok(None);
         }
+        let started = tokio::time::Instant::now();
         if status.reconnecting != Some(true) {
             if let Err(error) = self.daemon.reconnect().await {
                 tracing::debug!("reconnect on use failed: {error:#}");
-                return Ok(None);
+                return Err(not_sent_result("reconnect_unconfirmed",
+                    format!("{tool} not sent. Check phone_status before retrying. {error:#}")));
             }
         }
         self.progress_reset();
-        let wait = self.wait_until_drivable(RECONNECT_ON_USE_BUDGET).await;
+        let wait = self.wait_until_drivable(RECONNECT_ON_USE_BUDGET.saturating_sub(started.elapsed())).await;
         if wait.outcome == "drivable" {
             self.note_usable(true);
             return Ok(Some(format!(
@@ -2245,7 +2264,7 @@ impl PhoneHandler {
             Ok(s) => {
                 // Health checks stay read-only by default. Pre-warming a
                 // released phone is an explicit opt-in.
-                if s.released == Some(true)
+                if !observer() && s.released == Some(true)
                     && std::env::var("IPHONE_USE_MCP_PREWARM").is_ok_and(|v| v.trim() == "1")
                 {
                     let daemon = self.daemon.clone();
@@ -2655,7 +2674,19 @@ impl PhoneHandler {
             }
             Some(secs) => Some(secs),
         };
-        let body = match self.daemon.reconnect().await {
+        let start = tokio::time::Instant::now();
+        let budget = wait_secs.map(std::time::Duration::from_secs);
+        let transition = match budget {
+            Some(total) => match tokio::time::timeout(total, self.daemon.reconnect()).await {
+                Ok(result) => result,
+                Err(_) => return CallToolResult::error(vec![ContentBlock::text(
+                    serde_json::json!({"reconnect":"unconfirmed","wait":{"outcome":"timeout"},
+                        "hint":"Transition may still be running. Check phone_status before retrying. Do not send input until drivable."}).to_string()
+                )]),
+            },
+            None => self.daemon.reconnect().await,
+        };
+        let body = match transition {
             Ok(body) => body,
             Err(e) => {
                 return CallToolResult::error(vec![ContentBlock::text(format!(
@@ -2663,10 +2694,10 @@ impl PhoneHandler {
                 ))])
             }
         };
-        let Some(wait_secs) = wait_secs else {
+        let Some(total) = budget else {
             return CallToolResult::success(vec![ContentBlock::text(body)]);
         };
-        let wait = self.wait_until_drivable(std::time::Duration::from_secs(wait_secs)).await;
+        let wait = self.wait_until_drivable(total.saturating_sub(start.elapsed())).await;
         let reconnect = serde_json::from_str::<serde_json::Value>(&body)
             .unwrap_or(serde_json::Value::String(body));
         let text = serde_json::json!({"reconnect": reconnect, "wait": wait.json}).to_string();
@@ -2805,6 +2836,21 @@ impl PhoneHandler {
         match self.daemon.hold(params.secs, params.private.unwrap_or(false)).await {
             Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("hold failed: {e:#}"))]),
+        }
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false),
+        description = "Request control from a live owner without taking over. The owner can yield or decline the exact request_id from phone_status within 60s. Requester can cancel. Sends no input."
+    )]
+    async fn phone_request_control(&self, Parameters(p): Parameters<ControlRequestParams>) -> CallToolResult {
+        let message = serde_json::json!({"action":p.action, "request_id":p.request_id});
+        match self.daemon.owner_message(message).await {
+            Ok(body) => {
+                if p.action == "yield" { self.progress_reset(); }
+                CallToolResult::success(vec![ContentBlock::text(body)])
+            }
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("control request failed: {e:#}"))]),
         }
     }
 
@@ -3788,7 +3834,7 @@ fn listed_tools(profile: &ToolProfile) -> Vec<rmcp::model::Tool> {
     let tools = PhoneHandler::tool_router()
         .list_all()
         .into_iter()
-        .filter(|tool| profile.allows(tool))
+        .filter(|tool| profile.allows(tool) && (!observer() || observer_read(&tool.name)))
         .map(|mut tool| {
             if *profile == ToolProfile::ReadOnly && tool.name == "phone_flow_draft" {
                 let annotations = tool.annotations.as_mut().expect("draft annotations");
@@ -4124,6 +4170,9 @@ impl ServerHandler for PhoneHandler {
             None => None,
         };
         let name = request.name.clone();
+        if observer() && !observer_read(&name) {
+            return Ok(not_sent_result("observer_not_controller", "Read-only MCP session".into()).into());
+        }
         if name == "phone_instances" && instance.is_some() {
             return Err(rmcp::ErrorData::invalid_params("phone_instances lists all installed instances and takes no instance argument", None));
         }
@@ -4141,7 +4190,7 @@ impl ServerHandler for PhoneHandler {
         };
         let handler = selected.as_ref().unwrap_or(self);
         let mut reconnected = None;
-        if reconnect_on_use(&name, request.arguments.as_ref()) {
+        if !observer() && reconnect_on_use(&name, request.arguments.as_ref()) {
             match handler.reconnect_for_use(&name).await {
                 Ok(note) => reconnected = note,
                 Err(stopped) => {
@@ -5718,6 +5767,20 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reconnect_budget_includes_stalled_transition() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let handler = handler_for(&format!("http://{}", listener.local_addr().unwrap()));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(4),
+            handler.phone_reconnect(Parameters(ReconnectParams { wait_secs: Some(1) })))
+            .await.expect("transition exceeded wait budget");
+        assert_eq!(result.is_error, Some(true));
+        assert!(format!("{result:?}").contains("unconfirmed"));
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_ok());
+        assert!(listener.accept().is_err(), "duplicate transition");
+    }
+
     fn handler_for(url: &str) -> PhoneHandler {
         PhoneHandler::new(DaemonClient::new(url.to_string(), None))
     }
@@ -7141,6 +7204,14 @@ mod tests {
         }])
         .unwrap_err();
         assert!(empty_locator.contains("empty element locator"));
+    }
+
+    #[test]
+    fn observer_allows_only_explicit_reads() {
+        assert!(observer_read("phone_status") && observer_read("phone_elements"));
+        for name in ["phone_tap", "phone_reconnect", "phone_release_owner", "phone_request_control", "future_tool"] {
+            assert!(!observer_read(name));
+        }
     }
 
     #[test]

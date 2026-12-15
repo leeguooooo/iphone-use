@@ -382,3 +382,11 @@ Native per-element enabled/editable/frame checks require an updated runner.
 For status polling request only the fields you need, e.g. `phone_status({"fields":["drivable","hint"]})`. For an unreadable tree, if screen capture is permitted, `phone_ocr` returns text with normalized center coordinates without inline images. `phone_screenshot({"inline":false})` returns a private temporary path on the MCP host. The newest eight paths per instance last until normal exit. A delivery receipt without a visible change does not prove success. Verify before repeating. For full structured error details use `IPHONE_USE_MCP_STRUCTURED=full`.
 
 Use `phone_tap_text` only for an authorized action on one exact visible line without an accessible control. It checks two fresh OCR reads for uniqueness and movement before sending one guarded tap. Never repeat an uncertain action. Verify the resulting state separately.
+
+### Observation and handoff
+
+Start a separate MCP process with `IPHONE_USE_OBSERVER=1` for status, screen, elements, screenshot and OCR reads without automatic reconnect or prewarm. Other tool calls return `observer_not_controller`. Normal authentication and screen privacy still apply.
+
+From a regular session, call `phone_request_control(action="request")` when another session owns the phone. The current owner can read `phone_status.control_request` and call the same tool with `action="yield"` or `"decline"` and the exact `request_id`. The requester can cancel with that ID. Requests expire after 60 seconds. Confirm ownership and read a fresh snapshot before driving.
+
+For slow screens try `phone_elements(read_mode="bounded")`. The `phone_reconnect(wait_secs=...)` budget includes the transition request. On an unconfirmed transition poll `phone_status` and wait for `drivable=true` before input. Do not repeat the transition blindly.

@@ -567,7 +567,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     // Discovery and idle conversations must not wake a phone or contact the
     // daemon. Startup pre-warming is an explicit opt-in; tool calls still
     // use the existing readiness/reconnect path.
-    if std::env::var("IPHONE_USE_MCP_PREWARM").is_ok_and(|v| v.trim() == "1") {
+    if !std::env::var("IPHONE_USE_OBSERVER").is_ok_and(|v| v.trim() == "1")
+        && std::env::var("IPHONE_USE_MCP_PREWARM").is_ok_and(|v| v.trim() == "1") {
         let daemon = daemon.clone();
         tokio::spawn(async move {
             match daemon.prewarm("session_start").await {

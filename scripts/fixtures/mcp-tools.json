@@ -26,6 +26,7 @@
   "phone_reconnect",
   "phone_record",
   "phone_release_owner",
+  "phone_request_control",
   "phone_run_end",
   "phone_run_start",
   "phone_run_steps",

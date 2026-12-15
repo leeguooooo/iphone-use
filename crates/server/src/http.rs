@@ -600,6 +600,14 @@ pub struct AppState {
     pub account: Arc<crate::account::Account>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ControlRequest {
+    id: String,
+    requester: String,
+    process: Option<core::owner_process::Identity>,
+    expires: Instant,
+}
+
 /// The current phone owner: a client-chosen name and when it last acted.
 /// While that owner holds the phone (`POST /agent/hold`), `last_seen` sits in
 /// the future so the lease lasts as long as the hold: a long hold that only
@@ -607,6 +615,7 @@ pub struct AppState {
 /// quiet minutes, and the next session took a phone its owner still held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhoneOwner {
+    pending: Option<ControlRequest>,
     pub name: String,
     pub last_seen: Instant,
     /// Actual last admitted activity, separate from a hold's virtual expiry.
@@ -618,7 +627,7 @@ pub struct PhoneOwner {
 
 impl PhoneOwner {
     pub fn new(name: String, now: Instant) -> Self {
-        Self { name, last_seen: now, last_active: now, process: None }
+        Self { pending: None, name, last_seen: now, last_active: now, process: None }
     }
 }
 
@@ -788,7 +797,7 @@ fn phone_owned_response(other: &OwnedByOther, private_secs: u64) -> Response {
         "hint":if private_secs > 0 {
             "A private user handoff is active. Its lease stays protected even if the MCP exits; wait for the handoff to end or ask the user before taking control."
         } else {
-            "Another session holds this phone. Ask its owner to call phone_release_owner (POST /agent/owner with release:true), or wait for expiry. Verified local MCP processes are reclaimed automatically after exit. A matching local PID alone does not identify a remote or legacy owner; ask the user before takeover."
+            "Another session holds this phone. Use phone_request_control to request a handoff, ask its owner to call phone_release_owner (POST /agent/owner with release:true), or wait for expiry. Verified local MCP processes are reclaimed automatically after exit. A matching local PID alone does not identify a remote or legacy owner; ask the user before takeover."
         }
     });
     let mut response = json_response(StatusCode::CONFLICT, body);
@@ -857,6 +866,7 @@ fn claim_phone_owner(state: &AppState, headers: &HeaderMap) -> Result<bool, Resp
             // Do not upgrade an unidentified legacy lease on same-name refresh:
             // a remote process may happen to have the same PID.
             if reaped || before.is_none() || matches!(claim, OwnerClaim::Takeover(_)) {
+                owner.pending = None;
                 owner.process = incoming;
             }
         }
@@ -1102,6 +1112,65 @@ async fn agent_owner(state: State<Arc<AppState>>, headers: HeaderMap, body: Stri
     agent_owner_inner(state, headers, body).await
 }
 
+fn control_request(state: &AppState, headers: &HeaderMap, value: &serde_json::Value) -> Response {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use serde_json::json;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let refuse = |reason: &str| with_security_headers((StatusCode::CONFLICT,
+        axum::Json(json!({"ok":false,"error":reason}))).into_response());
+    let Ok(OwnerClaim::Named(name)) = owner_claim_from_headers(headers) else {
+        return refuse("named_owner_required");
+    };
+    let process = match registered_owner_process(headers) {
+        Ok(identity) => identity,
+        Err(response) => return response,
+    };
+    let mut traces = recover(state.action_traces.lock());
+    let mut slot = recover(state.owner.lock());
+    let now = Instant::now();
+    let lease = std::time::Duration::from_secs(state.owner_lease_secs);
+    let Some(owner) = slot.as_mut().filter(|o| now.saturating_duration_since(o.last_seen) < lease) else {
+        return refuse("no_live_owner");
+    };
+    if screen_private_now(&state.private_until) || !human_active_left(state).is_zero() {
+        return refuse("handoff_unavailable");
+    }
+    if owner.pending.as_ref().is_some_and(|r| r.expires <= now) { owner.pending = None; }
+    let action = value["action"].as_str().unwrap_or_default();
+    if action == "request" {
+        if name == owner.name { return refuse("already_owner"); }
+        let r = owner.pending.get_or_insert_with(|| ControlRequest {
+            id: format!("{}-{}", crate::lease_identity::daemon_instance().unwrap_or("local"), NEXT.fetch_add(1, Ordering::Relaxed)),
+            requester: name.to_owned(), process: process.clone(), expires: now + std::time::Duration::from_secs(60),
+        });
+        if r.requester != name || r.process != process { return refuse("request_pending"); }
+        return with_security_headers(axum::Json(json!({"ok":true,"pending":true,"request_id":r.id})).into_response());
+    }
+    let Some(r) = owner.pending.as_ref().filter(|r| value["request_id"].as_str() == Some(&r.id)) else {
+        return refuse("stale_request");
+    };
+    match action {
+        "cancel" if name == r.requester && process == r.process => owner.pending = None,
+        "decline" if name == owner.name && process == owner.process => owner.pending = None,
+        "yield" if name == owner.name && process == owner.process => {
+            if state.runner_control_pending.load(Ordering::Acquire) != 0 { return refuse("control_busy"); }
+            let mut next = PhoneOwner::new(r.requester.clone(), now);
+            next.process = r.process.clone();
+            if owner_process_stale(&next) { return refuse("requester_gone"); }
+            traces.end_owner(&owner.name);
+            let mut snapshots = recover(state.owner_snapshots.lock());
+            snapshots.remove(&owner.name);
+            snapshots.remove(&next.name);
+            drop(snapshots);
+            state.owner_epoch.fetch_add(1, Ordering::AcqRel);
+            crate::activity::clear_live();
+            *owner = next;
+        }
+        _ => return refuse("invalid_control_decision"),
+    }
+    with_security_headers(axum::Json(json!({"ok":true,"owner":owner.name,"pending":false})).into_response())
+}
+
 async fn agent_owner_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1124,6 +1193,11 @@ async fn agent_owner_inner(
     }
     if !has_phone_control_header(&headers) {
         return missing_phone_control_header_response();
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+        if value.get("action").is_some() {
+            return control_request(&state, &headers, &value);
+        }
     }
     let release = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
@@ -3934,6 +4008,11 @@ async fn agent_status(
         .unwrap_or(serde_json::Value::Null);
     let remote = files.remote.clone();
     let (status_owner, status_owner_remaining, status_owner_epoch) = owner_status_versioned(&state);
+    let pending_request = recover(state.owner.lock()).as_ref()
+        .filter(|o| Some(&o.name) == status_owner.as_ref() && !screen_private_now(&state.private_until))
+        .and_then(|o| o.pending.as_ref()).filter(|r| r.expires > Instant::now())
+        .map(|r| serde_json::json!({"requester":r.requester,"request_id":r.id,
+            "remaining_secs":r.expires.saturating_duration_since(Instant::now()).as_secs()}));
     let control_lease = control_lease_status(&state, status_owner.as_deref(), status_owner_epoch);
     let (human_active, human_active_ms_left, last_human_input_ms_ago) = human_activity_status(&state);
     // One field per row: `serde_json::json!` with this many keys hits the
@@ -3947,6 +4026,7 @@ async fn agent_status(
         ("owner", serde_json::json!(status_owner)),
         ("owner_lease_remaining_secs", serde_json::json!(status_owner_remaining)),
         ("control_lease", serde_json::json!(control_lease)),
+        ("control_request", serde_json::json!(pending_request)),
         ("human_active", serde_json::json!(human_active)),
         ("human_active_ms_left", serde_json::json!(human_active_ms_left)),
         ("last_human_input_ms_ago", serde_json::json!(last_human_input_ms_ago)),
@@ -30332,6 +30412,42 @@ mod tests {
 
     use crate as srv;
     include!("../tests/fixtures/app_state.rs");
+
+    #[test]
+    fn handoff_requires_live_request_and_current_owner() {
+        let state = readiness_test_state();
+        let headers = |name: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-phone-owner", name.parse().unwrap());
+            h
+        };
+        let a = headers("driver");
+        let b = headers("reader");
+        assert!(claim_phone_owner(&state, &a).is_ok());
+        let send = |h, action, id: &str| control_request(&state, h,
+            &serde_json::json!({"action":action,"request_id":id})).status();
+        let request = || {
+            assert_eq!(send(&b, "request", ""), StatusCode::OK);
+            recover(state.owner.lock()).as_ref().unwrap().pending.as_ref().unwrap().id.clone()
+        };
+        let id = request();
+        assert!(claim_phone_owner(&state, &b).is_err());
+        assert_eq!(send(&b, "yield", &id), StatusCode::CONFLICT);
+        assert_eq!(send(&a, "decline", &id), StatusCode::OK);
+        let cancelled = request();
+        assert_eq!(send(&b, "cancel", &cancelled), StatusCode::OK);
+        let expired = request();
+        recover(state.owner.lock()).as_mut().unwrap().pending.as_mut().unwrap().expires = Instant::now();
+        assert_eq!(send(&a, "yield", &expired), StatusCode::CONFLICT);
+        let next = request();
+        *recover(state.private_until.lock()) = Some(Instant::now() + std::time::Duration::from_secs(10));
+        assert_eq!(send(&a, "yield", &next), StatusCode::CONFLICT);
+        *recover(state.private_until.lock()) = None;
+        assert_eq!(send(&a, "yield", &id), StatusCode::CONFLICT);
+        assert_eq!(send(&a, "yield", &next), StatusCode::OK);
+        assert!(claim_phone_owner(&state, &a).is_err());
+        assert!(claim_phone_owner(&state, &b).is_ok());
+    }
 
     fn readiness_test_state() -> Arc<AppState> {
         fixture_app_state(None)

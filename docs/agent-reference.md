@@ -2228,3 +2228,11 @@ After a source deadline the next 30 seconds of automatic, non-delta reads check 
 A 409 `foreground_unproven` includes `foreground_check` and `runner_error`. The check distinguishes missing screen geometry, insufficient votes, incomplete hosted-view proof and process mismatch. Dismiss the overlay before retrying input. No action is inferred from a read refusal.
 
 Rebuild the device runner to pick up the landscape fix. When the application frame exactly transposes the landscape viewport, the runner adjusts only the root bounds. A small incomplete tree may receive one independent snapshot in the proven foreground app. Only a complete snapshot can establish uniqueness.
+
+### Observation and handoff
+
+Start a separate MCP process with `IPHONE_USE_OBSERVER=1` for status, screen, elements, screenshot and OCR reads without automatic reconnect or prewarm. Other tool calls return `observer_not_controller`. Normal authentication and screen privacy still apply.
+
+From a regular session, call `phone_request_control(action="request")` when another session owns the phone. The current owner can read `phone_status.control_request` and call the same tool with `action="yield"` or `"decline"` and the exact `request_id`. The requester can cancel with that ID. Requests expire after 60 seconds. Confirm ownership and read a fresh snapshot before driving.
+
+For slow screens try `phone_elements(read_mode="bounded")`. The `phone_reconnect(wait_secs=...)` budget includes the transition request. On an unconfirmed transition poll `phone_status` and wait for `drivable=true` before input. Do not repeat the transition blindly.
