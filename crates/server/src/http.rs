@@ -9267,7 +9267,7 @@ async fn describe_uncertain_field(
     if let Some((text, buttons)) = alert.filter(|(text, buttons)| paste_prompt(text, buttons)) {
         let _ = text;
         detail["blocked_by"] = "system_paste_prompt".into();
-        detail["next"] = serde_json::json!({ "hint": SYSTEM_PASTE_PROMPT_HINT, "alert_buttons": buttons });
+        detail["next"] = serde_json::json!({ "hint": SYSTEM_PASTE_PROMPT_UNCERTAIN_HINT, "alert_buttons": buttons });
     }
 }
 
@@ -12029,6 +12029,9 @@ fn paste_prompt(text: &str, buttons: &[String]) -> bool {
     };
     looks(text) || buttons.iter().any(|button| looks(button))
 }
+
+/// The same prompt after a write that may have partly landed: never "type again".
+const SYSTEM_PASTE_PROMPT_UNCERTAIN_HINT: &str = "iOS is asking whether this app may paste from another app, and the prompt took the focus from the field during the write, so the field may hold part of the text. Answer it with a phone_run_steps alert step naming the deny button exactly as listed in alert_buttons (allow only when the user wants that paste), then read the field before sending any more text. Do not replay the write.";
 
 const SYSTEM_PASTE_PROMPT_HINT: &str = "iOS is asking whether this app may paste from another app, and the prompt took the focus from the field, so nothing was typed. Answer it with a phone_run_steps alert step naming the deny button exactly as listed in the alert buttons, e.g. {\"kind\":\"alert\",\"button\":\"Don't Allow Paste\"} (allow only when the user wants that paste), then tap the field and type again. Add {\"kind\":\"alert\",\"button\":\"…\",\"if_present\":true} after the tap when the app asks on every focus.";
 
@@ -18956,10 +18959,17 @@ async fn agent_input_inner(
 }
 
 /// What an uncertain field write found afterwards (see [`describe_uncertain_field`]).
+/// `readback` is field content: only a response behind a read fence (the
+/// batch path's BatchPrivacyFence) carries it.
 const FIELD_DIAGNOSTIC_KEYS: [&str; 3] = ["readback", "blocked_by", "next"];
+const FIELD_PROMPT_KEYS: [&str; 2] = ["blocked_by", "next"];
 
 fn copy_field_diagnostic(body: &mut serde_json::Value, detail: Option<&serde_json::Value>) {
-    for key in FIELD_DIAGNOSTIC_KEYS {
+    copy_detail_keys(body, detail, &FIELD_DIAGNOSTIC_KEYS);
+}
+
+fn copy_detail_keys(body: &mut serde_json::Value, detail: Option<&serde_json::Value>, keys: &[&str]) {
+    for key in keys {
         if let Some(value) = detail.and_then(|d| d.get(key)) {
             body[key] = value.clone();
         }
@@ -18970,14 +18980,15 @@ fn copy_field_diagnostic(body: &mut serde_json::Value, detail: Option<&serde_jso
 /// field holds now.
 async fn with_replacement_receipt(response: Response, detail: Option<&serde_json::Value>) -> Response {
     let receipt = detail.and_then(|d| d.get("replacement"));
-    let diagnostic = FIELD_DIAGNOSTIC_KEYS.iter().any(|key| detail.and_then(|d| d.get(*key)).is_some());
+    let diagnostic = FIELD_PROMPT_KEYS.iter().any(|key| detail.and_then(|d| d.get(*key)).is_some());
     if receipt.is_none() && !diagnostic { return response; }
     let (response, body) = read_json_response(response).await;
     let Some(mut body) = body else { return response; };
     if let Some(receipt) = receipt {
         body["replacement"] = receipt.clone();
     }
-    copy_field_diagnostic(&mut body, detail);
+    // No read fence on this single-input response: the prompt, not the field.
+    copy_detail_keys(&mut body, detail, &FIELD_PROMPT_KEYS);
     let (mut parts, _) = response.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(body.to_string()))
