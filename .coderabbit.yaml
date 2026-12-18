@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Keep reviews to defects that matter: correctness, privacy, safety on the phone.
+language: zh-CN
+reviews:
+  profile: chill
+  high_level_summary: false
+  poem: false
+  sequence_diagrams: false
+  changed_files_summary: false
+  collapse_walkthrough: true
+  review_status: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!**/*.md"
+    - "!**/Cargo.lock"
+    - "!docs/**"
+  path_instructions:
+    - path: "**/*"
+      instructions: >-
+        只报 Major 及以上的问题：会出错的逻辑、隐私或安全泄露、可能在手机上误操作（重复输入、误点、越权）、
+        并发或资源泄漏。不要报风格、命名、注释措辞、可选的重构建议和 nitpick。
+chat:
+  auto_reply: true
