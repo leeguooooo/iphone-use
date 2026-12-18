@@ -5360,6 +5360,36 @@ fn invalid_launch_bundles_are_refused_before_any_batch_action_or_runner_call() {
 }
 
 #[test]
+fn a_slow_managed_preflight_falls_back_to_the_last_inventory_of_that_phone() {
+    block(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut state = Arc::try_unwrap(build_state_with_runner(
+            &format!("http://{}", listener.local_addr().unwrap()))).ok().unwrap();
+        state.managed_runner = true;
+        let target = "synthetic-stale-inventory-phone".to_string();
+        state.device_udid = Some(target.clone());
+        // Older than every freshness window, so only the fallback can use it.
+        srv::apps::cache_put_aged(&target, &serde_json::json!({"apps":[{"bundle":"com.example.notes","name":"Notes"}]}),
+            std::time::Duration::from_secs(3600));
+        let app = http::router(Arc::new(state));
+        let refused = app.clone().oneshot(Request::builder().method("POST").uri("/agent/input")
+            .header("x-phone-control", "1")
+            .body(Body::from(r#"{"type":"launch_app","bundle":"com.example.missing"}"#)).unwrap()).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE, "an app the old list lacks is still unverified");
+        let bytes = refused.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"], "app_inventory_unavailable", "{value}");
+        let launched = app.oneshot(Request::builder().method("POST").uri("/agent/input")
+            .header("x-phone-control", "1")
+            .body(Body::from(r#"{"type":"launch_app","bundle":"com.example.notes"}"#)).unwrap()).await.unwrap();
+        let bytes = launched.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_ne!(value["error"], "app_inventory_unavailable", "{value}");
+    });
+}
+
+#[test]
 fn an_unselected_external_runner_does_not_validate_against_a_different_local_phone() {
     block(async {
         let state = build_state(None);
