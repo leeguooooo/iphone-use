@@ -559,9 +559,25 @@ static BOOL IPURUseRequestCache(void)
       if (candidates[@([self pidForAXElement:hit])] == nil) hosted++;
     }
     for (NSNumber *candidatePID in candidates) [tally addObject:[NSString stringWithFormat:@"%@=%lu", candidatePID, (unsigned long)[votes[candidatePID] unsignedIntegerValue]]];
-    IPURForegroundDiagnosticText = [NSString stringWithFormat:@"votes %@ of %lu probes, %lu missed, %lu hosted;%@",
+    // Name the processes the hosted hits landed on (bundle id only, never
+    // screen content): an iOS Face ID / passcode sheet over the app is hosted
+    // by a system process that is not an active application, and the caller
+    // should hand that to the person instead of retrying the read.
+    NSMutableOrderedSet *hostedOwners = [NSMutableOrderedSet orderedSet];
+    for (id hit in hits) {
+      if (hit == NSNull.null) continue;
+      int hitPID = [self pidForAXElement:hit];
+      if (candidates[@(hitPID)] != nil) continue;
+      // Fresh lookup: a recycled pid must not keep an old name here, since the
+      // daemon decides from this name whether a person has to act. Bounded by
+      // the nine probes, so no cap that could drop the auth process.
+      [hostedOwners addObject:[NSString stringWithFormat:@"%d=%@", hitPID, [self bundleIDForPID:hitPID fresh:YES] ?: @"?"]];
+    }
+    NSString *ownersText = hostedOwners.count
+      ? [@" hosted_owners:" stringByAppendingString:[hostedOwners.array componentsJoinedByString:@","]] : @"";
+    IPURForegroundDiagnosticText = [NSString stringWithFormat:@"votes %@ of %lu probes, %lu missed, %lu hosted;%@%@",
       [tally componentsJoinedByString:@" "], (unsigned long)hits.count, (unsigned long)missed, (unsigned long)hosted,
-      diagnostic.length ? diagnostic : @" no hosted proof attempted"];
+      diagnostic.length ? diagnostic : @" no hosted proof attempted", ownersText];
   }
   if (chosen != nil) {
     if (pid != NULL) *pid = chosenPID;
@@ -617,6 +633,11 @@ static BOOL IPURUseRequestCache(void)
 
 + (nullable NSString *)bundleIDForPID:(int)pid
 {
+  return [self bundleIDForPID:pid fresh:NO];
+}
+
++ (nullable NSString *)bundleIDForPID:(int)pid fresh:(BOOL)fresh
+{
   if (pid <= 0) return nil;
   // pid -> bundle id, kept for 60 s: pids are recycled after an app quits, and a stale
   // entry would name the wrong app (one lookup per minute per pid is cheap).
@@ -632,7 +653,7 @@ static BOOL IPURUseRequestCache(void)
   @synchronized(cache) {
     NSString *cached = cache[@(pid)];
     NSNumber *storedAt = cachedAt[@(pid)];
-    if (cached != nil && storedAt != nil && now - storedAt.doubleValue < kBundleIDCacheTTL) return cached;
+    if (!fresh && cached != nil && storedAt != nil && now - storedAt.doubleValue < kBundleIDCacheTTL) return cached;
     [cache removeObjectForKey:@(pid)];
     [cachedAt removeObjectForKey:@(pid)];
   }

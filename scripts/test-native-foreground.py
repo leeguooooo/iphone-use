@@ -41,6 +41,7 @@ typedef id (*IPURMsgSendHitTestSnapshot)(id, SEL, id, CGPoint, NSError **);
 + (id)axClient;
 + (id)requestSnapshotForElement:(id)element maxDepth:(NSInteger)depth maxNodes:(NSInteger)nodes error:(NSString **)error;
 + (int)pidForAXElement:(id)element;
++ (NSString *)bundleIDForPID:(int)pid fresh:(BOOL)fresh;
 + (void)setRequestCacheEnabled:(BOOL)enabled;
 + (void)invalidateRequestCache;
 + (void)forgetHostedOwners;
@@ -107,6 +108,7 @@ program += r'''
   return snapshot;
 }
 + (int)pidForAXElement:(id)element { return [element[@"pid"] intValue]; }
++ (NSString *)bundleIDForPID:(int)pid fresh:(BOOL)fresh { return pid == 701 ? @"com.apple.CoreAuthUI" : nil; }
 '''
 program += methods + "\n@end\n"
 program += r'''
@@ -139,6 +141,7 @@ int main(void) { @autoreleasepool {
   reset(@[root(77),root(42)],@[@77,@42,@42,@42,@42,@42,@42,@42,@42]);expect(42,9);
   reset(@[root(42),root(77)],@[@77,@42,@42,@42,@42,@42,@42,@42,@42]);expect(42,9);
   reset(@[root(77)],@[@42,@42,@42,@42,@42,@42,@42,@42,@42]);expect(0,9);
+  reset(@[root(42)],@[@81,@82,@83,@84,@701,@701,@701,@701,@701]);expect(0,9);check([[IPURBridge lastForegroundDiagnostic] containsString:@"701=com.apple.CoreAuthUI"],@"the refusal names iOS's auth sheet even behind four other hosted processes");
   reset(@[root(77),root(1)],@[@1,@1,@1]);expect(1,3);
   reset(@[root(42),root(43)],@[@42,@43,@42,@43,@42,@43,@42,@43,@0]);expect(0,9);
   reset(@[root(42)],@[@0,@0,@0,@0,@0,@0,@0,@0,@0]);expect(0,9);

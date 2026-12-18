@@ -101,6 +101,8 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
 /// Bundle id of a running process, via XCUIDevice.applicationMonitor
 /// monitoredApplicationWithProcessIdentifier:. Cached per pid.
 + (nullable NSString *)bundleIDForPID:(int)pid;
+/// fresh:YES skips the 60 s cache: a recycled pid must not keep its old name.
++ (nullable NSString *)bundleIDForPID:(int)pid fresh:(BOOL)fresh;
 
 /// XCUIApplication for a running pid (applicationMonitor), or nil.
 + (nullable XCUIApplication *)applicationForPID:(int)pid;

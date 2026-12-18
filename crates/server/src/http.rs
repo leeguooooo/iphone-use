@@ -9179,6 +9179,8 @@ async fn set_value_snapshot_element(
             receipt.store(detail);
             if result.is_ok() {
                 set_value_verification(detail, true, "element_value");
+            } else {
+                describe_uncertain_field(w, &element_id, detail).await;
             }
             return result;
         }
@@ -9239,6 +9241,33 @@ async fn set_value_snapshot_element(
         ))),
         // No readback: keep the dispatch outcome as runner reported it.
         _ => typed.map_err(set_value_dispatch_error),
+    }
+}
+
+/// After an uncertain write to an ordinary field, say what is there now and
+/// what is in the way, so the caller does not need another read to decide:
+/// the field's current value (`readback`) and a system prompt over it (iOS's
+/// paste permission prompt takes the focus from the field).
+async fn describe_uncertain_field(
+    w: &mut crate::runner::RunnerClient,
+    element_id: &str,
+    detail: &mut Option<serde_json::Value>,
+) {
+    let value = tokio::time::timeout(std::time::Duration::from_millis(1500), w.element_value(element_id))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let alert = probe_alert(w).await;
+    let detail = detail.get_or_insert_with(|| serde_json::json!({}));
+    if let Some(value) = value {
+        detail["readback"] = serde_json::json!({ "value": value });
+    }
+    // Only a paste prompt is named, and only by its buttons: the alert text
+    // can quote another app, and this receipt may not be behind a read fence.
+    if let Some((text, buttons)) = alert.filter(|(text, buttons)| paste_prompt(text, buttons)) {
+        let _ = text;
+        detail["blocked_by"] = "system_paste_prompt".into();
+        detail["next"] = serde_json::json!({ "hint": SYSTEM_PASTE_PROMPT_UNCERTAIN_HINT, "alert_buttons": buttons });
     }
 }
 
@@ -11990,6 +12019,22 @@ mod hardware_home_fallback_tests {
     }
 }
 
+/// iOS asks whether an app may paste what another app copied ("Allow Paste" /
+/// 「ペーストを許可」 / 「允许粘贴」). Apps that read the clipboard when a field
+/// is focused raise it, and it takes the focus away from the field.
+fn paste_prompt(text: &str, buttons: &[String]) -> bool {
+    let looks = |s: &str| {
+        let s = s.to_lowercase();
+        ["paste", "ペースト", "粘贴", "貼上", "붙여넣"].iter().any(|word| s.contains(word))
+    };
+    looks(text) || buttons.iter().any(|button| looks(button))
+}
+
+/// The same prompt after a write that may have partly landed: never "type again".
+const SYSTEM_PASTE_PROMPT_UNCERTAIN_HINT: &str = "iOS is asking whether this app may paste from another app, and the prompt took the focus from the field during the write, so the field may hold part of the text. Answer it with a phone_run_steps alert step naming the deny button exactly as listed in alert_buttons (allow only when the user wants that paste), then read the field before sending any more text. Do not replay the write.";
+
+const SYSTEM_PASTE_PROMPT_HINT: &str = "iOS is asking whether this app may paste from another app, and the prompt took the focus from the field, so nothing was typed. Answer it with a phone_run_steps alert step naming the deny button exactly as listed in the alert buttons, e.g. {\"kind\":\"alert\",\"button\":\"Don't Allow Paste\"} (allow only when the user wants that paste), then tap the field and type again. Add {\"kind\":\"alert\",\"button\":\"…\",\"if_present\":true} after the tap when the app asks on every focus.";
+
 /// A runner call failed after the request reached it. When the runner said it
 /// acted on nothing (see [`crate::runner::RunnerHttpError::nothing_sent`]) the
 /// action was refused: the session and the read path stay as they were, and
@@ -12497,6 +12542,18 @@ async fn type_text_chunked(
                 if let Some(refusal) = input_target_refusal(&error) {
                     if let Some(runner) = crate::runner::runner_http_error(&error) {
                         *detail = Some(serde_json::json!({ "runner_error": runner.to_json() }));
+                    }
+                    // iOS's "allow paste?" prompt took the focus away: name it,
+                    // so the caller answers it instead of tapping the field again.
+                    if matches!(refusal, RunnerControlOutcome::Refused("no_focused_field", _)) {
+                        if let Some((_, buttons)) = probe_alert(w).await.filter(|(text, buttons)| paste_prompt(text, buttons)) {
+                            // Buttons only (see describe_uncertain_field); the hint
+                            // rides in detail so the response helper keeps it.
+                            let detail = detail.get_or_insert_with(|| serde_json::json!({}));
+                            detail["alert"] = serde_json::json!({ "buttons": buttons });
+                            detail["hint"] = SYSTEM_PASTE_PROMPT_HINT.into();
+                            return RunnerControlOutcome::Refused("system_paste_prompt", SYSTEM_PASTE_PROMPT_HINT);
+                        }
                     }
                     return refusal;
                 }
@@ -15931,6 +15988,7 @@ async fn agent_actions_scoped(
                     if let Some(replacement) = step_detail.as_ref().and_then(|d| d.get("replacement")) {
                         body["replacement"] = replacement.clone();
                     }
+                    copy_field_diagnostic(&mut body, step_detail.as_ref());
                     // The runner's own reason for a refused or failed step.
                     if let Some(runner_error) =
                         step_detail.as_ref().and_then(|d| d.get("runner_error"))
@@ -16392,6 +16450,7 @@ async fn agent_actions_scoped(
             }
         }
         result["settle"] = report.to_json();
+        note_system_auth_settle(&state, report.error.as_ref(), &mut result);
         if capture_scope.current(&state) {
             if let Some(alert) = alert_json(scoped_observation(&state, &capture_scope, probe_alert(&mut w)).await) { result["alert"] = alert; }
         }
@@ -17011,6 +17070,10 @@ fn foreground_unproven(error: &anyhow::Error) -> bool {
 
 // Emit a stable reason even when an MCP client shortens the Runner message.
 fn foreground_check(message: &str) -> &'static str {
+    // iOS's own Face ID / passcode sheet over the app: a person has to act.
+    if SYSTEM_AUTH_BUNDLES.iter().any(|bundle| message.contains(&format!("={bundle}"))) {
+        return "system_auth_prompt";
+    }
     for (marker, reason) in [
         ("no active application", "no_active_app"),
         ("point hit-test unavailable", "hit_test_unavailable"),
@@ -17029,24 +17092,77 @@ fn foreground_check(message: &str) -> &'static str {
     "foreground_identity"
 }
 
+/// Processes that draw iOS's Face ID / Touch ID / passcode sheet over an app.
+const SYSTEM_AUTH_BUNDLES: [&str; 2] = ["com.apple.CoreAuthUI", "com.apple.LocalAuthenticationUIService"];
+
+const SYSTEM_AUTH_HINT: &str = "iOS's Face ID or passcode prompt is over the app, so no tree was returned. A person must answer it. When auto_hold_secs is present the phone is already held for them (it stays connected and awake, and your lease is kept); otherwise call phone_hold(secs=600) first: ask the user to authenticate on the phone and wait for their confirmation, then read again, and call phone_hold(secs=0) when the task no longer needs the hold. Do not retry the read in a loop.";
+
+/// How long a read that hit iOS's Face ID / passcode sheet holds the phone.
+const SYSTEM_AUTH_HOLD_SECS: u64 = 600;
+
+/// A read stopped at iOS's Face ID / passcode sheet: a person has to act, and
+/// waiting for them must not cost the phone. Reported 2026-12-18: the agent
+/// waited for a Face ID without phone_hold, its lease lapsed, keep-awake ended,
+/// the phone auto-locked and the reconnect needed USB. Keep the runner, the
+/// screen awake and the current owner's lease for SYSTEM_AUTH_HOLD_SECS, never
+/// shortening a longer hold. Not private: the caller reads again afterwards.
+/// Returns whether the phone is now held; call it only for a
+/// `system_auth_prompt` (see [`foreground_check`]).
+fn hold_for_system_auth(state: &AppState) -> bool {
+    if state.hold_remaining_secs() >= SYSTEM_AUTH_HOLD_SECS {
+        return true;
+    }
+    let mut slot = recover(state.owner.lock());
+    // A release already under way wins: report no hold rather than claim one.
+    if !try_take_hold(&state.runner_lifecycle, &state.hold_until, SYSTEM_AUTH_HOLD_SECS) {
+        return false;
+    }
+    if let Some(name) = slot.as_ref().map(|owner| owner.name.clone()) {
+        extend_hold_owner(state, &mut slot, &name, Instant::now(), SYSTEM_AUTH_HOLD_SECS);
+    }
+    tracing::info!("iOS Face ID / passcode prompt over the app: holding the phone {SYSTEM_AUTH_HOLD_SECS}s for the person");
+    true
+}
+
+/// Mark a post-action observation that stopped at iOS's auth sheet.
+fn note_system_auth_settle(state: &AppState, error: Option<&String>, body: &mut serde_json::Value) {
+    if error.is_none_or(|error| foreground_check(error) != "system_auth_prompt") {
+        return;
+    }
+    body["blocked_by"] = "system_auth_prompt".into();
+    body["next"] = SYSTEM_AUTH_HINT.into();
+    if hold_for_system_auth(state) {
+        body["auto_hold_secs"] = SYSTEM_AUTH_HOLD_SECS.into();
+    }
+}
+
 /// The runner names which foreground check failed (no proven process, an AX
 /// root from another process, or a fallback app that does not match) in a
 /// fixed message with no screen content; `runner_error` keeps it (#513).
-fn foreground_read_refusal(error: &anyhow::Error) -> Response {
+fn foreground_read_refusal(state: &AppState, error: &anyhow::Error) -> Response {
     let mut body = serde_json::json!({
         "ok":false,"elements":[],"error":"foreground_unproven","outcome":"not_sent","retry_safe":true,
         "hint":"The visible foreground process could not be proven, so no application tree was returned. Close the floating overlay or bring the intended app fully to the foreground, then read again. The runner was not restarted."
     });
     if let Some(runner) = crate::runner::runner_http_error(error) {
         body["runner_error"] = runner.to_json();
-        body["foreground_check"] = foreground_check(runner.message.as_deref().unwrap_or("")).into();
-        body["hint"] = "No tree was returned. Check foreground_check and runner_error. Dismiss the overlay or use phone_ocr for a read-only observation when permitted. The runner was not restarted.".into();
+        let check = foreground_check(runner.message.as_deref().unwrap_or(""));
+        body["foreground_check"] = check.into();
+        body["hint"] = if check == "system_auth_prompt" {
+            body["blocked_by"] = "system_auth_prompt".into();
+            if hold_for_system_auth(state) {
+                body["auto_hold_secs"] = SYSTEM_AUTH_HOLD_SECS.into();
+            }
+            SYSTEM_AUTH_HINT.into()
+        } else {
+            "No tree was returned. Check foreground_check and runner_error. Dismiss the overlay or use phone_ocr for a read-only observation when permitted. The runner was not restarted.".into()
+        };
     }
     json_response(StatusCode::CONFLICT, body)
 }
 
 fn first_read_failed(state: &AppState, error: &anyhow::Error) -> Response {
-    if foreground_unproven(error) { return foreground_read_refusal(error); }
+    if foreground_unproven(error) { return foreground_read_refusal(state, error); }
     tracing::warn!("list read failed before any swipe: {error:#}");
     mark_runner_read_path_unactionable(state);
     json_response(
@@ -18709,6 +18825,7 @@ async fn agent_input_inner(
                         body["delta_error"] = serde_json::Value::String(error.clone());
                     }
                     body["settle"] = report.to_json();
+                    note_system_auth_settle(&state, report.error.as_ref(), &mut body);
                     body.to_string()
                 }
             };
@@ -18841,12 +18958,37 @@ async fn agent_input_inner(
     response
 }
 
-/// A failed `set_value` says how far its replacement got (#399).
+/// What an uncertain field write found afterwards (see [`describe_uncertain_field`]).
+/// `readback` is field content: only a response behind a read fence (the
+/// batch path's BatchPrivacyFence) carries it.
+const FIELD_DIAGNOSTIC_KEYS: [&str; 3] = ["readback", "blocked_by", "next"];
+const FIELD_PROMPT_KEYS: [&str; 2] = ["blocked_by", "next"];
+
+fn copy_field_diagnostic(body: &mut serde_json::Value, detail: Option<&serde_json::Value>) {
+    copy_detail_keys(body, detail, &FIELD_DIAGNOSTIC_KEYS);
+}
+
+fn copy_detail_keys(body: &mut serde_json::Value, detail: Option<&serde_json::Value>, keys: &[&str]) {
+    for key in keys {
+        if let Some(value) = detail.and_then(|d| d.get(key)) {
+            body[key] = value.clone();
+        }
+    }
+}
+
+/// A failed `set_value` says how far its replacement got (#399), and what the
+/// field holds now.
 async fn with_replacement_receipt(response: Response, detail: Option<&serde_json::Value>) -> Response {
-    let Some(receipt) = detail.and_then(|d| d.get("replacement")) else { return response; };
+    let receipt = detail.and_then(|d| d.get("replacement"));
+    let diagnostic = FIELD_PROMPT_KEYS.iter().any(|key| detail.and_then(|d| d.get(*key)).is_some());
+    if receipt.is_none() && !diagnostic { return response; }
     let (response, body) = read_json_response(response).await;
     let Some(mut body) = body else { return response; };
-    body["replacement"] = receipt.clone();
+    if let Some(receipt) = receipt {
+        body["replacement"] = receipt.clone();
+    }
+    // No read fence on this single-input response: the prompt, not the field.
+    copy_detail_keys(&mut body, detail, &FIELD_PROMPT_KEYS);
     let (mut parts, _) = response.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(body.to_string()))
@@ -20293,7 +20435,7 @@ async fn agent_elements_inner(
     }
     if adaptive && !matches!(&result, Ok(Ok(_))) {
         if let Ok(Err(error)) = &result {
-            if foreground_unproven(error) { return foreground_read_refusal(error); }
+            if foreground_unproven(error) { return foreground_read_refusal(&state, error); }
         }
         return json_response(StatusCode::GATEWAY_TIMEOUT, serde_json::json!({
             "ok":false,"elements":[],"error":"bounded_read_unavailable","partial":true,
@@ -20303,7 +20445,7 @@ async fn agent_elements_inner(
     }
     if let Some(bounds)=explicit_bounds {
         if !matches!(&result,Ok(Ok(_))) {
-            if let Ok(Err(error)) = &result { if foreground_unproven(error) {return foreground_read_refusal(error);} }
+            if let Ok(Err(error)) = &result { if foreground_unproven(error) {return foreground_read_refusal(&state, error);} }
             return json_response(if result.is_err() {StatusCode::GATEWAY_TIMEOUT} else {StatusCode::BAD_GATEWAY},
                 serde_json::json!({"ok":false,"elements":[],"error":if result.is_err() {"bounded_read_timeout"} else {"bounded_read_failed"},
                     "read_mode":"bounded","partial":true,"read_limits":{"max_depth":bounds.max_depth,"max_nodes":bounds.max_nodes},
@@ -20312,7 +20454,7 @@ async fn agent_elements_inner(
     }
     let (rows, screen, alert, geometric, coverage) = match result {
         Ok(Ok(result)) => result,
-        Ok(Err(error)) if foreground_unproven(&error) => return foreground_read_refusal(&error),
+        Ok(Err(error)) if foreground_unproven(&error) => return foreground_read_refusal(&state, &error),
         Ok(Err(error)) if error.downcast_ref::<NativeSourceDeadline>().is_some() => {
             // A completed native timeout is a slow app, not a dead Runner.
             // begin_element_read already revoked the reused tree; no recovery
@@ -34948,6 +35090,15 @@ mod tests {
     }
 
     #[test]
+    fn the_paste_permission_prompt_is_recognised_in_any_language() {
+        let none: Vec<String> = vec![];
+        assert!(paste_prompt("“ゆうちょ通帳”が“WeChat Input Method”からペーストしようとしています", &none));
+        assert!(paste_prompt("“App” would like to paste from “Notes”", &none));
+        assert!(paste_prompt("", &["不允许粘贴".to_string(), "允许粘贴".to_string()]));
+        assert!(!paste_prompt("“App” Would Like to Send You Notifications", &["Allow".to_string()]));
+    }
+
+    #[test]
     fn typing_with_no_focused_field_is_a_named_refusal() {
         let runner = |message: &str| {
             anyhow::Error::new(crate::runner::RunnerHttpError::from_body(
@@ -34980,6 +35131,15 @@ mod tests {
         assert_eq!(foreground_check("distributed screen hits; 123:not_read(deadline) unproven_hits:7"), "hosted_scan_deadline");
         assert_eq!(foreground_check("the fallback application does not match the proven foreground process"), "fallback_pid_mismatch");
         assert_eq!(foreground_check("unknown"), "foreground_identity");
+        // The 2026-12-18 bank-app report: every probe hosted, the app's own tree complete.
+        assert_eq!(
+            foreground_check("distributed screen hits; no application tree was returned (votes 62609=0 of 9 probes, 0 missed, 9 hosted; 62609:81 complete unproven_hits:9 hosted_owners:701=com.apple.CoreAuthUI)"),
+            "system_auth_prompt"
+        );
+        assert_eq!(
+            foreground_check("votes 1=0 of 9 probes, 0 missed, 9 hosted; 1:81 complete unproven_hits:9 hosted_owners:702=com.example.Other"),
+            "hosted_owner_unproven"
+        );
     }
 
     #[test]

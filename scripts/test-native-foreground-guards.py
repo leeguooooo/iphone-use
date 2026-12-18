@@ -26,6 +26,7 @@ final class AXRoot: NSObject { let pid: Int32; init(_ pid:Int32) { self.pid=pid 
 var snapshots=0, privateReads=0, privateWorks=true
 var monitoredPID:Int32?=42, fallbackPID:Int32=1
 final class XCUIElementSnapshot: NSObject {}
+enum ScreenOrientation { static func landscapeRoot(_ root:Any,screen:CGSize) -> Any? { nil } }
 final class XCUIApplication {
   let processID:Int32
   init(pid:Int32) { processID=pid }
@@ -72,6 +73,10 @@ program += r'''
   var selected = Foreground(element:nil,pid:0)
   func foreground() -> Foreground { selected }
   func treeHeaders(_ tree:[String:Any],backend:String,pid:Int32) -> [String:String] { ["pid":String(pid)] }
+  // Portrait fixture: the landscape correction leaves every tree as it is.
+  func windowSizePoints() -> CGSize { CGSize(width:390,height:844) }
+  func landscapeTree(_ tree:[String:Any],target:Foreground,bounded:Bool,includeElements:Bool,
+    allowRetry:Bool=true) -> [String:Any] { tree }
   func alertBesideTree(_ root:[String:Any]?,pid:Int32,scanSpringBoard:Bool) -> String? { nil }
 '''
 program += block(tests, "  func source(") + "\n"

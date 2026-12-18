@@ -4445,7 +4445,8 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
         let validate_after = |after_ms: u64| -> Result<(), String> {
             if after_ms > MAX_AFTER_MS {
                 Err(format!(
-                    "steps[{index}].after_ms exceeds {MAX_AFTER_MS}; no action was sent"
+                    "steps[{index}].after_ms exceeds {MAX_AFTER_MS}; no action was sent. Set after_ms to at most {MAX_AFTER_MS} and wait for what should appear next with a following step, e.g. {{\"kind\":\"wait_for\",\"expect\":{{\"present\":[{{\"label\":\"…\"}}]}},\"timeout_ms\":{}}} (after launch_app, the app's first screen; up to {MAX_WAIT_MS} ms)",
+                    after_ms.min(MAX_WAIT_MS)
                 ))
             } else {
                 Ok(())
@@ -7056,6 +7057,18 @@ mod tests {
         }
         let tap: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([{"kind":"keyboard_dismiss_only"}])).unwrap();
         assert!(!batch_has_set_value(&phone_steps_request(tap).unwrap()));
+    }
+
+    #[test]
+    fn a_long_after_ms_is_refused_with_the_wait_to_use_instead() {
+        for step in [
+            serde_json::json!({"kind":"launch_app","bundle":"jp.example.bank","after_ms":8000}),
+            serde_json::json!({"kind":"tap","x":0.5,"y":0.5,"after_ms":45000}),
+        ] {
+            let steps: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([step])).unwrap();
+            let error = phone_steps_request(steps).unwrap_err();
+            assert!(error.contains("no action was sent") && error.contains("\"kind\":\"wait_for\""), "{error}");
+        }
     }
 
     #[test]

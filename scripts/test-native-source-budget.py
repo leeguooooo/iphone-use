@@ -27,6 +27,7 @@ enum RunnerError:Error { case failure(String)
   static func failed(_ text:String)->Self { .failure(text) }
 }
 final class XCUIElementSnapshot {}
+enum ScreenOrientation { static func landscapeRoot(_ root:Any,screen:CGSize)->Any? { nil } }
 final class App {
   func snapshot() throws -> XCUIElementSnapshot { Stats.xcui += 1; return XCUIElementSnapshot() }
 }
@@ -63,6 +64,10 @@ final class Harness {
   static let defaultMaxDepth=64,defaultMaxNodes=5000,defaultExtensionCalls=20
   var recordedIssues:[String]=[]
   func foreground()->Target { Target() }
+  // Portrait fixture: the landscape correction leaves every tree as it is.
+  func windowSizePoints()->CGSize { CGSize(width:390,height:844) }
+  func landscapeTree(_ tree:[String:Any],target:Target,bounded:Bool,includeElements:Bool,
+    allowRetry:Bool=true)->[String:Any] { tree }
   func alertBesideTree(_ root:[String:Any]?,pid:Int32,scanSpringBoard:Bool)->String? {
     Stats.alerts+=1; return "synthetic alert"
   }
