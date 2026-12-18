@@ -215,6 +215,88 @@ async fn devicectl_json(timeout: Duration, args: &[&str]) -> Option<String> {
         .filter(|text| !text.trim().is_empty())
 }
 
+/// A Wi-Fi phone's tunnel closes about ten seconds after its last CoreDevice
+/// client (devicectl, Xcode) lets go; the relay's own TCP connections through
+/// it do not keep it open. Measured on 2026-12-18 with an iPhone 17 Pro Max:
+/// woken by `devicectl device info details`, the tunnel was `connected` at
+/// 19 s and gone at 28 s; held by one `devicectl device notification
+/// observe`, it stayed up until that command ended. Without a holder the
+/// relay lost the runner between requests and setup kept relaunching it.
+///
+/// So a relay holds one such session open while it runs. Each session is
+/// short, so a holder orphaned by a killed relay ends on its own.
+const HOLD_SESSION_SECS: u64 = 120;
+/// The overall devicectl timeout; it must exceed the session timeout.
+const HOLD_TIMEOUT_SECS: u64 = HOLD_SESSION_SECS + 15;
+/// A session that ends sooner than this failed (phone gone, devicectl
+/// missing); wait before the next one instead of spinning.
+const HOLD_MIN_RUN: Duration = Duration::from_secs(20);
+const HOLD_RETRY: Duration = Duration::from_secs(10);
+/// While the phone is on the cable usbmuxd reaches it; check again this often.
+const HOLD_USB_RECHECK: Duration = Duration::from_secs(30);
+/// Never posted by anyone: observing it only keeps the session open.
+const HOLD_NOTIFICATION: &str = "com.leeguoo.iphone-use.tunnel-hold";
+
+/// The devicectl arguments of one holding session for `udid`.
+pub(crate) fn hold_args(udid: &str) -> Vec<String> {
+    [
+        "devicectl",
+        "device",
+        "notification",
+        "observe",
+        "--device",
+        udid,
+        "--name",
+        HOLD_NOTIFICATION,
+        "--session-timeout",
+        &HOLD_SESSION_SECS.to_string(),
+        "--timeout",
+        &HOLD_TIMEOUT_SECS.to_string(),
+        "--quiet",
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect()
+}
+
+/// Keep the CoreDevice tunnel to the Wi-Fi phone `udid` open for as long as
+/// the returned task runs (the life of a relay). Sessions are started one
+/// after another; none runs while the phone is on the cable.
+pub fn spawn_holder(udid: String) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let want = crate::usbmux::normalize_udid(&udid);
+        let mut announced = false;
+        loop {
+            if matches!(
+                crate::usbmux::find_attached(&want).await,
+                Ok(Some(found)) if found.usb
+            ) {
+                tokio::time::sleep(HOLD_USB_RECHECK).await;
+                continue;
+            }
+            if !announced {
+                tracing::info!(
+                    "holding the CoreDevice Wi-Fi tunnel to {udid} open while the relay runs"
+                );
+                announced = true;
+            }
+            let started = Instant::now();
+            let status = tokio::process::Command::new("/usr/bin/xcrun")
+                .args(hold_args(&udid))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status()
+                .await;
+            if started.elapsed() < HOLD_MIN_RUN {
+                tracing::debug!("tunnel holder for {udid} ended early: {status:?}");
+                tokio::time::sleep(HOLD_RETRY).await;
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +346,27 @@ mod tests {
         let json = r#"{"result":{"devices":[{"hardwareProperties":{"udid":"AA"},
             "connectionProperties":{"transportType":"localNetwork","tunnelState":"connected","tunnelIPAddress":"bogus"}}]}}"#;
         assert_eq!(tunnel_view(json, "AA"), TunnelView::WifiDown);
+    }
+
+    #[test]
+    fn the_holder_observes_one_session_shorter_than_its_timeout() {
+        let args = hold_args("00008150-000A60EC1A02401C");
+        assert_eq!(
+            &args[..4],
+            ["devicectl", "device", "notification", "observe"]
+        );
+        let value = |flag: &str| {
+            let at = args.iter().position(|arg| arg == flag).unwrap();
+            args[at + 1].clone()
+        };
+        assert_eq!(value("--device"), "00008150-000A60EC1A02401C");
+        let session: u64 = value("--session-timeout").parse().unwrap();
+        let timeout: u64 = value("--timeout").parse().unwrap();
+        assert!(
+            session < timeout,
+            "devicectl rejects a session timeout >= --timeout"
+        );
+        assert!(Duration::from_secs(session) > HOLD_MIN_RUN);
     }
 
     #[test]
