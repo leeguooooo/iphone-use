@@ -1355,3 +1355,27 @@ user's consent) when the API misleads them, and to send flow problems to the
 ## License
 
 [PolyForm Shield 1.0.0](../LICENSE). This project is source-available. Non-competing use, modification and distribution are permitted subject to the license; using the software to provide a competing product or service, including a free one, is prohibited. See [licensing scope and third-party notices](../LICENSING.md).
+
+## Connect back to your Mac over the Internet (experimental)
+
+Use the same signed Runner for ordinary USB/Wi-Fi launches and for manual launches away from the Mac. Build the Runner with the embedded daemon and install matching `iphone-use` and `iphone-use-mcp` executables side by side. Keep the Mac awake. This mode needs no VPS.
+
+1. Configure a trusted HTTPS origin with WebSocket upgrades. Forward only `/t/<32 lowercase hex digits>` to `http://127.0.0.1:44430`. The TLS terminator can see the bearer and traffic. Disable sensitive logging and use a provider you trust. Keep the local agent port 44431 private.
+2. With the unlocked phone paired and reachable via Apple device services, stop the running Runner. Use a dedicated instance and the full installed UI test bundle identifier.
+
+```sh
+iphone-use remote --instance remote-mac connect-back pair --url https://phone.example.org --device "$UDID" --bundle-id "$RUNNER_BUNDLE_ID"
+iphone-use remote --instance remote-mac connect-back serve
+```
+
+3. Leave the receiver running. Open the Runner icon on the unlocked phone, grant network access if prompted, then start the following command as your MCP client's stdio server.
+
+```sh
+iphone-use remote --instance remote-mac connect-back mcp
+```
+
+Check `phone_status` for `drivable` and read a fresh screen before acting. The icon alone cannot confirm connectivity. A dropped reply may mean an action ran. Inspect the screen before retrying. The receiver does not replay commands. Manual sessions end after five idle minutes. Reopen the icon to reconnect. A Mac-managed launch with a Runner token uses the existing direct path. Quit the active session before switching.
+
+Keep using the normal local setup for signing and updates. A remote session cannot wake the Runner or renew an expired profile. Repeat pairing after loss of app data. To unpair, stop the receiver, quit the Runner, reconnect locally and run `iphone-use remote --instance remote-mac connect-back forget`. This clears the private phone enrollment and the corresponding Mac pairing.
+
+Pairing also copies a snapshot of installed apps to the private Runner container. The embedded daemon uses the existing app lookup and launch checks against that snapshot. Its source is `paired_snapshot` and its timestamp is the pairing time. After installing, removing or renaming apps, repeat the same pair command locally. A remote refresh only reloads the saved list. Operations that need live Apple device services still require a local connection.

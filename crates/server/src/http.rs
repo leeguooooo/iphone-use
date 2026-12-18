@@ -23116,6 +23116,13 @@ async fn installed_inventory(
     if let DeviceServices::Simulator(simulator) = device_services(state) {
         return simulator_inventory(simulator, refresh, max_age).await;
     }
+    // The embedded Runner has no CoreDevice. Reload the selected enrollment
+    // on every request and retain the original acquisition time and source.
+    #[cfg(target_os = "ios")]
+    if let (Some(path), Some(id)) = (std::env::var_os("IPHONE_USE_PAIRED_INVENTORY"), state.device_udid.as_deref()) {
+        return std::fs::read(path).ok().and_then(|data| crate::apps::paired_inventory(&data, id))
+            .ok_or_else(|| InventoryFailure::Unavailable("refresh the pairing on the Mac".into()));
+    }
     // With a configured target the cache can answer before any CoreDevice
     // call; without one, the target is only known after detection.
     if let (Some(udid), false) = (state.device_udid.as_deref(), refresh) {
@@ -23595,6 +23602,12 @@ async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Res
     };
     let installed = crate::app_lookup::installed_from_inventory(&inventory);
     if installed.iter().any(|app| app.bundle_id == bundle) { return Ok(()); }
+    if inventory["source"] == "paired_snapshot" {
+        return Err(json_response(StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({
+            "ok":false,"error":"app_inventory_stale","bundle":bundle,"outcome":"not_sent",
+            "hint":"Bundle absent from the pairing snapshot. Refresh the pairing locally before retrying."
+        })));
+    }
     let suggestions = crate::app_lookup::bundle_suggestions(bundle, &installed);
     Err(json_response(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({
         "ok": false, "error": "app_not_installed", "bundle": bundle,

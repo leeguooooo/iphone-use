@@ -189,7 +189,11 @@ final class RunnerTests: XCTestCase {
     // unsupported SDKs retain their existing behavior and report that fact.
     axTimeoutConfiguration = IPURBridge.configureAXTimeout(5)
     NSLog("ipu-runner: AX timeout configured=%d", axTimeoutConfiguration["client_matches"] as? Bool == true ? 1 : 0)
-    let environment = ProcessInfo.processInfo.environment
+    let supplied = ProcessInfo.processInfo.environment
+    let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    let pairing = try RunnerConnectBack.resolve(supplied, home: home)
+    let environment = try pairing?.startEnvironment(home: home) ?? supplied
+    let activity = pairing == nil ? nil : ConnectBackActivity()
     let port = environment["IPU_RUNNER_PORT"].flatMap { UInt16($0) } ?? Self.defaultPort
     // Never logged: only whether there is one.
     let auth = RunnerAuth(token: environment["IPU_RUNNER_TOKEN"])
@@ -199,11 +203,24 @@ final class RunnerTests: XCTestCase {
           : "required, but no IPU_RUNNER_TOKEN was given: every request will be refused")
     let expectation = XCTestExpectation(description: "ipu-runner serves until /shutdown")
     serveExpectation = expectation
+    let expiry = activity.map { clock in
+      Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] timer in
+        if clock.idle() {
+          timer.invalidate()
+          self?.serveExpectation?.fulfill()
+        }
+      }
+    }
+    defer { expiry?.invalidate() }
 
     let server = try RunnerHTTPServer(
       port: port,
       auth: auth,
-      inlineHandler: { [weak self] request in self?.inlineResponse(request) },
+      loopbackOnly: pairing != nil,
+      inlineHandler: { [weak self] request in
+        activity?.note(request.path)
+        return self?.inlineResponse(request)
+      },
       captureHandler: { [weak self] request in self?.captureResponse(request) },
       mainHandler: { [weak self] request in
         guard let self else { return .error(503, "unknown error", "runner is shutting down") }
@@ -224,7 +241,7 @@ final class RunnerTests: XCTestCase {
     let mjpegPort = environment["IPU_RUNNER_MJPEG_PORT"].flatMap { UInt16($0) } ?? Self.defaultMJPEGPort
     if mjpegPort > 0 {
       do {
-        let mjpeg = try RunnerMJPEGServer(port: mjpegPort, auth: auth)
+        let mjpeg = try RunnerMJPEGServer(port: mjpegPort, auth: auth, loopbackOnly: pairing != nil)
         mjpeg.start()
         self.mjpeg = mjpeg
       } catch {

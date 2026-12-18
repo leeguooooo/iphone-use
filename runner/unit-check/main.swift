@@ -1217,5 +1217,40 @@ do {
   check(TypedTextCheck.landed(typed: "", before: "x", after: "x"), "nothing to type")
 }
 
+// Only explicit, private enrollment enables icon launches. Direct sessions
+// must ignore even a corrupt pairing, including an empty supplied token.
+do {
+  let fm = FileManager.default
+  let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? fm.removeItem(at: home) }
+  let file = home.appendingPathComponent(RunnerConnectBack.importPath)
+  try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+  let id = String(repeating: "a", count: 32)
+  let key = String(repeating: "b", count: 64)
+  let agent = String(repeating: "c", count: 64)
+  func writePair(_ origin: String) throws {
+    let profile = RunnerConnectBack(origin: origin, id: id, key: key, agent: agent)
+    try JSONEncoder().encode(profile).write(to: file)
+  }
+  check(try RunnerConnectBack.resolve([:], home: home) == nil, "unpaired runner")
+  try writePair("https://receiver.example")
+  check(try RunnerConnectBack.resolve([:], home: home)?.id == id, "manual start selects the paired receiver")
+  check(try RunnerConnectBack.resolve(["IPU_RUNNER_TOKEN":key], home: home) == nil, "host launch wins")
+  for url in ["http://receiver.example", "https://name@receiver.example", "https://receiver.example/other"] {
+    try writePair(url)
+    check((try? RunnerConnectBack.resolve([:], home: home)) == nil, "invalid receiver")
+  }
+  try Data("broken".utf8).write(to: file)
+  check(try RunnerConnectBack.resolve(["IPU_RUNNER_TOKEN":""], home: home) == nil, "no fallback on malformed host token")
+  try Data("{}".utf8).write(to: file)
+  check(try RunnerConnectBack.resolve([:], home: home) == nil, "unpaired again")
+  try fm.removeItem(at: file)
+  let shared = home.appendingPathComponent("Documents")
+  try fm.createDirectory(at: shared, withIntermediateDirectories: true)
+  try fm.createSymbolicLink(at: file, withDestinationURL: shared.appendingPathComponent("pair.json"))
+  try writePair("https://receiver.example")
+  check((try? RunnerConnectBack.resolve([:], home: home)) == nil, "never pair from shared Documents")
+}
+
 print(failures == 0 ? "unit check: \(checks) checks passed" : "unit check: \(failures) of \(checks) checks FAILED")
 exit(failures == 0 ? 0 : 1)

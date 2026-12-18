@@ -764,3 +764,27 @@ IPHONE_USE_HOST=0.0.0.0 IPHONE_USE_PASSWORD=secret ./target/release/iphone-use s
 ## 许可证
 
 [PolyForm Shield 1.0.0](../LICENSE)。本项目采用源码可见许可，允许符合条款的非竞争用途、修改和分发；禁止使用本软件提供竞争产品或服务，包括免费竞品。详见[许可范围与第三方声明](../LICENSING.md)。
+
+## 通过互联网回连 Mac（实验性）
+
+同一个已签名的 Runner 支持 USB、局域网直连和外出时手动回连。使用带内嵌守护进程的 Runner，把同版本的 `iphone-use` 与 `iphone-use-mcp` 放在同一目录。Mac 需要保持唤醒，无需 VPS。
+
+1. 准备支持 WebSocket 的可信 HTTPS 入口。只把 `/t/<32 位小写十六进制字符>` 转到 `http://127.0.0.1:44430`。终止 TLS 的服务能看到凭据和流量，应关闭敏感日志。切勿公开本地控制端口 44431。
+2. 手机解锁并通过 Apple 设备服务连接后，退出运行中的 Runner。使用独立实例和已安装测试包的完整标识符。
+
+```sh
+iphone-use remote --instance remote-mac connect-back pair --url https://phone.example.org --device "$UDID" --bundle-id "$RUNNER_BUNDLE_ID"
+iphone-use remote --instance remote-mac connect-back serve
+```
+
+3. 保持接收端运行。在解锁的手机上点开 Runner，按提示允许联网。将下面命令配置为 MCP 客户端的 stdio 服务。
+
+```sh
+iphone-use remote --instance remote-mac connect-back mcp
+```
+
+启动画面无法证明连接可用。先用 `phone_status` 检查 `drivable`，再读取当前屏幕。断线时动作可能已执行，接收端不会重放。先检查界面再决定是否重试。手动会话空闲五分钟后结束，再次点图标即可重连。切换方式前先退出当前会话。Mac 带凭据启动时沿用原直连流程。
+
+签名和更新仍走本地安装流程。公网无法唤醒已退出的 Runner 或续签过期的描述文件。应用数据丢失后需重新配对。解除配对时，先停止接收端并退出 Runner，恢复本地连接后运行 `iphone-use remote --instance remote-mac connect-back forget`，清除手机和 Mac 上的配对信息。
+
+配对会将当时已安装的应用清单同步到 Runner 私有目录，供手机端执行原有的应用查找和启动检查。清单来源标记为 `paired_snapshot`，时间为配对时间。安装、卸载或更名后，在本地重复原配对命令即可更新。远程刷新只会重读已保存的清单。依赖 Apple 设备服务实时通信的操作仍需本地连接。
