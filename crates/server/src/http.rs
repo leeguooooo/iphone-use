@@ -9262,13 +9262,12 @@ async fn describe_uncertain_field(
     if let Some(value) = value {
         detail["readback"] = serde_json::json!({ "value": value });
     }
-    if let Some((text, buttons)) = alert {
-        let paste = paste_prompt(&text, &buttons);
-        detail["alert"] = alert_json(Some((text, buttons))).unwrap_or_default();
-        if paste {
-            detail["blocked_by"] = "system_paste_prompt".into();
-            detail["next"] = SYSTEM_PASTE_PROMPT_HINT.into();
-        }
+    // Only a paste prompt is named, and only by its buttons: the alert text
+    // can quote another app, and this receipt may not be behind a read fence.
+    if let Some((text, buttons)) = alert.filter(|(text, buttons)| paste_prompt(text, buttons)) {
+        let _ = text;
+        detail["blocked_by"] = "system_paste_prompt".into();
+        detail["next"] = serde_json::json!({ "hint": SYSTEM_PASTE_PROMPT_HINT, "alert_buttons": buttons });
     }
 }
 
@@ -12031,7 +12030,7 @@ fn paste_prompt(text: &str, buttons: &[String]) -> bool {
     looks(text) || buttons.iter().any(|button| looks(button))
 }
 
-const SYSTEM_PASTE_PROMPT_HINT: &str = "iOS is asking whether this app may paste from another app (detail.alert), and the prompt took the focus from the field, so nothing was typed. Answer it with a phone_run_steps alert step naming the deny button exactly as listed in detail.alert.buttons, e.g. {\"kind\":\"alert\",\"button\":\"Don't Allow Paste\"} (allow only when the user wants that paste), then tap the field and type again. Add {\"kind\":\"alert\",\"button\":\"…\",\"if_present\":true} after the tap when the app asks on every focus.";
+const SYSTEM_PASTE_PROMPT_HINT: &str = "iOS is asking whether this app may paste from another app, and the prompt took the focus from the field, so nothing was typed. Answer it with a phone_run_steps alert step naming the deny button exactly as listed in the alert buttons, e.g. {\"kind\":\"alert\",\"button\":\"Don't Allow Paste\"} (allow only when the user wants that paste), then tap the field and type again. Add {\"kind\":\"alert\",\"button\":\"…\",\"if_present\":true} after the tap when the app asks on every focus.";
 
 /// A runner call failed after the request reached it. When the runner said it
 /// acted on nothing (see [`crate::runner::RunnerHttpError::nothing_sent`]) the
@@ -12544,9 +12543,12 @@ async fn type_text_chunked(
                     // iOS's "allow paste?" prompt took the focus away: name it,
                     // so the caller answers it instead of tapping the field again.
                     if matches!(refusal, RunnerControlOutcome::Refused("no_focused_field", _)) {
-                        if let Some(alert) = probe_alert(w).await.filter(|(text, buttons)| paste_prompt(text, buttons)) {
-                            detail.get_or_insert_with(|| serde_json::json!({}))["alert"] =
-                                alert_json(Some(alert)).unwrap_or_default();
+                        if let Some((_, buttons)) = probe_alert(w).await.filter(|(text, buttons)| paste_prompt(text, buttons)) {
+                            // Buttons only (see describe_uncertain_field); the hint
+                            // rides in detail so the response helper keeps it.
+                            let detail = detail.get_or_insert_with(|| serde_json::json!({}));
+                            detail["alert"] = serde_json::json!({ "buttons": buttons });
+                            detail["hint"] = SYSTEM_PASTE_PROMPT_HINT.into();
                             return RunnerControlOutcome::Refused("system_paste_prompt", SYSTEM_PASTE_PROMPT_HINT);
                         }
                     }
@@ -15983,6 +15985,7 @@ async fn agent_actions_scoped(
                     if let Some(replacement) = step_detail.as_ref().and_then(|d| d.get("replacement")) {
                         body["replacement"] = replacement.clone();
                     }
+                    copy_field_diagnostic(&mut body, step_detail.as_ref());
                     // The runner's own reason for a refused or failed step.
                     if let Some(runner_error) =
                         step_detail.as_ref().and_then(|d| d.get("runner_error"))
@@ -17089,7 +17092,7 @@ fn foreground_check(message: &str) -> &'static str {
 /// Processes that draw iOS's Face ID / Touch ID / passcode sheet over an app.
 const SYSTEM_AUTH_BUNDLES: [&str; 2] = ["com.apple.CoreAuthUI", "com.apple.LocalAuthenticationUIService"];
 
-const SYSTEM_AUTH_HINT: &str = "iOS's Face ID or passcode prompt is over the app, so no tree was returned. A person must answer it. The phone is already held for them (auto_hold_secs: it stays connected and awake, and your lease is kept): ask the user to authenticate on the phone and wait for their confirmation, then read again, and call phone_hold(secs=0) when the task no longer needs the hold. Do not retry the read in a loop.";
+const SYSTEM_AUTH_HINT: &str = "iOS's Face ID or passcode prompt is over the app, so no tree was returned. A person must answer it. When auto_hold_secs is present the phone is already held for them (it stays connected and awake, and your lease is kept); otherwise call phone_hold(secs=600) first: ask the user to authenticate on the phone and wait for their confirmation, then read again, and call phone_hold(secs=0) when the task no longer needs the hold. Do not retry the read in a loop.";
 
 /// How long a read that hit iOS's Face ID / passcode sheet holds the phone.
 const SYSTEM_AUTH_HOLD_SECS: u64 = 600;
@@ -17100,29 +17103,33 @@ const SYSTEM_AUTH_HOLD_SECS: u64 = 600;
 /// the phone auto-locked and the reconnect needed USB. Keep the runner, the
 /// screen awake and the current owner's lease for SYSTEM_AUTH_HOLD_SECS, never
 /// shortening a longer hold. Not private: the caller reads again afterwards.
-fn hold_for_system_auth(state: &AppState, message: &str) -> bool {
-    if foreground_check(message) != "system_auth_prompt" {
-        return false;
-    }
+/// Returns whether the phone is now held; call it only for a
+/// `system_auth_prompt` (see [`foreground_check`]).
+fn hold_for_system_auth(state: &AppState) -> bool {
     if state.hold_remaining_secs() >= SYSTEM_AUTH_HOLD_SECS {
         return true;
     }
     let mut slot = recover(state.owner.lock());
-    if try_take_hold(&state.runner_lifecycle, &state.hold_until, SYSTEM_AUTH_HOLD_SECS) {
-        if let Some(name) = slot.as_ref().map(|owner| owner.name.clone()) {
-            extend_hold_owner(state, &mut slot, &name, Instant::now(), SYSTEM_AUTH_HOLD_SECS);
-        }
-        tracing::info!("iOS Face ID / passcode prompt over the app: holding the phone {SYSTEM_AUTH_HOLD_SECS}s for the person");
+    // A release already under way wins: report no hold rather than claim one.
+    if !try_take_hold(&state.runner_lifecycle, &state.hold_until, SYSTEM_AUTH_HOLD_SECS) {
+        return false;
     }
+    if let Some(name) = slot.as_ref().map(|owner| owner.name.clone()) {
+        extend_hold_owner(state, &mut slot, &name, Instant::now(), SYSTEM_AUTH_HOLD_SECS);
+    }
+    tracing::info!("iOS Face ID / passcode prompt over the app: holding the phone {SYSTEM_AUTH_HOLD_SECS}s for the person");
     true
 }
 
 /// Mark a post-action observation that stopped at iOS's auth sheet.
 fn note_system_auth_settle(state: &AppState, error: Option<&String>, body: &mut serde_json::Value) {
-    if error.is_some_and(|error| hold_for_system_auth(state, error)) {
-        body["blocked_by"] = "system_auth_prompt".into();
+    if !error.is_some_and(|error| foreground_check(error) == "system_auth_prompt") {
+        return;
+    }
+    body["blocked_by"] = "system_auth_prompt".into();
+    body["next"] = SYSTEM_AUTH_HINT.into();
+    if hold_for_system_auth(state) {
         body["auto_hold_secs"] = SYSTEM_AUTH_HOLD_SECS.into();
-        body["next"] = SYSTEM_AUTH_HINT.into();
     }
 }
 
@@ -17140,7 +17147,7 @@ fn foreground_read_refusal(state: &AppState, error: &anyhow::Error) -> Response 
         body["foreground_check"] = check.into();
         body["hint"] = if check == "system_auth_prompt" {
             body["blocked_by"] = "system_auth_prompt".into();
-            if hold_for_system_auth(state, runner.message.as_deref().unwrap_or("")) {
+            if hold_for_system_auth(state) {
                 body["auto_hold_secs"] = SYSTEM_AUTH_HOLD_SECS.into();
             }
             SYSTEM_AUTH_HINT.into()
@@ -18948,12 +18955,29 @@ async fn agent_input_inner(
     response
 }
 
-/// A failed `set_value` says how far its replacement got (#399).
+/// What an uncertain field write found afterwards (see [`describe_uncertain_field`]).
+const FIELD_DIAGNOSTIC_KEYS: [&str; 3] = ["readback", "blocked_by", "next"];
+
+fn copy_field_diagnostic(body: &mut serde_json::Value, detail: Option<&serde_json::Value>) {
+    for key in FIELD_DIAGNOSTIC_KEYS {
+        if let Some(value) = detail.and_then(|d| d.get(key)) {
+            body[key] = value.clone();
+        }
+    }
+}
+
+/// A failed `set_value` says how far its replacement got (#399), and what the
+/// field holds now.
 async fn with_replacement_receipt(response: Response, detail: Option<&serde_json::Value>) -> Response {
-    let Some(receipt) = detail.and_then(|d| d.get("replacement")) else { return response; };
+    let receipt = detail.and_then(|d| d.get("replacement"));
+    let diagnostic = FIELD_DIAGNOSTIC_KEYS.iter().any(|key| detail.and_then(|d| d.get(*key)).is_some());
+    if receipt.is_none() && !diagnostic { return response; }
     let (response, body) = read_json_response(response).await;
     let Some(mut body) = body else { return response; };
-    body["replacement"] = receipt.clone();
+    if let Some(receipt) = receipt {
+        body["replacement"] = receipt.clone();
+    }
+    copy_field_diagnostic(&mut body, detail);
     let (mut parts, _) = response.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(body.to_string()))

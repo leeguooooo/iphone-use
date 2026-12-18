@@ -568,8 +568,10 @@ static BOOL IPURUseRequestCache(void)
       if (hit == NSNull.null) continue;
       int hitPID = [self pidForAXElement:hit];
       if (candidates[@(hitPID)] != nil) continue;
-      [hostedOwners addObject:[NSString stringWithFormat:@"%d=%@", hitPID, [self bundleIDForPID:hitPID] ?: @"?"]];
-      if (hostedOwners.count >= 4) break;
+      // Fresh lookup: a recycled pid must not keep an old name here, since the
+      // daemon decides from this name whether a person has to act. Bounded by
+      // the nine probes, so no cap that could drop the auth process.
+      [hostedOwners addObject:[NSString stringWithFormat:@"%d=%@", hitPID, [self bundleIDForPID:hitPID fresh:YES] ?: @"?"]];
     }
     NSString *ownersText = hostedOwners.count
       ? [@" hosted_owners:" stringByAppendingString:[hostedOwners.array componentsJoinedByString:@","]] : @"";
@@ -631,6 +633,11 @@ static BOOL IPURUseRequestCache(void)
 
 + (nullable NSString *)bundleIDForPID:(int)pid
 {
+  return [self bundleIDForPID:pid fresh:NO];
+}
+
++ (nullable NSString *)bundleIDForPID:(int)pid fresh:(BOOL)fresh
+{
   if (pid <= 0) return nil;
   // pid -> bundle id, kept for 60 s: pids are recycled after an app quits, and a stale
   // entry would name the wrong app (one lookup per minute per pid is cheap).
@@ -646,7 +653,7 @@ static BOOL IPURUseRequestCache(void)
   @synchronized(cache) {
     NSString *cached = cache[@(pid)];
     NSNumber *storedAt = cachedAt[@(pid)];
-    if (cached != nil && storedAt != nil && now - storedAt.doubleValue < kBundleIDCacheTTL) return cached;
+    if (!fresh && cached != nil && storedAt != nil && now - storedAt.doubleValue < kBundleIDCacheTTL) return cached;
     [cache removeObjectForKey:@(pid)];
     [cachedAt removeObjectForKey:@(pid)];
   }
