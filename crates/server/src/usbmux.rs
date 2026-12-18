@@ -58,21 +58,53 @@ pub async fn run_relay(
         ),
         Err(error) => tracing::warn!("relay {listen}: usbmuxd is not answering yet: {error:#}"),
     }
-    loop {
-        let (client, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                tracing::warn!("accept on {listen}: {error}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
+    // An iOS 15/16 phone off the cable is relayed to its LAN address and has
+    // no CoreDevice tunnel to hold.
+    let _holder = lan_host
+        .is_none()
+        .then(|| crate::tunnel::spawn_holder(udid.to_string()));
+    let accept = async {
+        loop {
+            let (client, peer) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    tracing::warn!("accept on {listen}: {error}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let want = want.clone();
+            tokio::spawn(async move {
+                if let Err(error) = forward(client, &want, device_port, lan_host).await {
+                    tracing::warn!("relay {peer} -> device:{device_port}: {error:#}");
+                }
+            });
+        }
+    };
+    // Setup stops a relay with SIGTERM. Returning (instead of dying on the
+    // signal) lets the runtime drop the tunnel holder, which kills its
+    // devicectl session, so the tunnel is not held after the relay is gone.
+    tokio::select! {
+        () = accept => {}
+        () = stop_signal() => tracing::info!("relay {listen} stopping"),
+    }
+    Ok(())
+}
+
+/// SIGTERM or SIGINT; never, if neither handler can be installed.
+async fn stop_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    match (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) {
+        (Ok(mut terminate), Ok(mut interrupt)) => {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
             }
-        };
-        let want = want.clone();
-        tokio::spawn(async move {
-            if let Err(error) = forward(client, &want, device_port, lan_host).await {
-                tracing::warn!("relay {peer} -> device:{device_port}: {error:#}");
-            }
-        });
+        }
+        _ => std::future::pending::<()>().await,
     }
 }
 
