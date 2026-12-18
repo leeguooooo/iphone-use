@@ -613,7 +613,8 @@ pub enum PhoneStep {
         /// start).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fresh: bool,
-        /// Pause after this step, ms.
+        /// Pause after this step, ms. Above 3000 it becomes a wait (up to
+        /// 30000 ms) for the app to be in front instead of a fixed pause.
         #[serde(default)]
         after_ms: u64,
     },
@@ -4413,6 +4414,20 @@ fn refuses_secure_set_value(capabilities: &serde_json::Value) -> bool {
     capabilities["supported"]["set_value_refuse_secure"].as_bool() == Some(true)
 }
 
+/// A launch_app asked to pause longer than a plain pause allows: instead of
+/// refusing the batch, launch at once and wait (up to `after_ms`) for the app
+/// to be in front. Returns the wait step, or None when `after_ms` fits a pause.
+fn launch_wait(app: &str, after_ms: u64, max_after_ms: u64, max_wait_ms: u64) -> Option<serde_json::Value> {
+    (after_ms > max_after_ms).then(|| {
+        serde_json::json!({
+            "kind": "wait_for",
+            "expect": {"application": app},
+            "timeout_ms": after_ms.min(max_wait_ms),
+            "poll_ms": 250
+        })
+    })
+}
+
 pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::Value, String> {
     const MAX_STEPS: usize = 24;
     const MAX_AFTER_MS: u64 = 3_000;
@@ -4445,7 +4460,8 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
         let validate_after = |after_ms: u64| -> Result<(), String> {
             if after_ms > MAX_AFTER_MS {
                 Err(format!(
-                    "steps[{index}].after_ms exceeds {MAX_AFTER_MS}; no action was sent"
+                    "steps[{index}].after_ms exceeds {MAX_AFTER_MS}; no action was sent. To wait longer, set after_ms to at most {MAX_AFTER_MS} and add a step after it that waits for what should appear, e.g. {{\"kind\":\"wait_for\",\"expect\":{{\"present\":[{{\"label\":\"…\"}}]}},\"timeout_ms\":{}}}",
+                    after_ms.min(MAX_WAIT_MS)
                 ))
             } else {
                 Ok(())
@@ -4738,7 +4754,6 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                 fresh,
                 after_ms,
             } => {
-                validate_after(after_ms)?;
                 let count = app.trim().chars().count();
                 if !(1..=100).contains(&count) {
                     return Err(format!(
@@ -4749,7 +4764,14 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                 if fresh {
                     action["fresh"] = serde_json::json!(true);
                 }
-                action_step(action, after_ms)
+                if let Some(wait) = launch_wait(&app, after_ms, MAX_AFTER_MS, MAX_WAIT_MS) {
+                    encoded.push(action_step(action, 0));
+                    declared_wait_ms = declared_wait_ms.saturating_add(after_ms);
+                    wait
+                } else {
+                    validate_after(after_ms)?;
+                    action_step(action, after_ms)
+                }
             }
             PhoneStep::LaunchApp {
                 bundle: None,
@@ -4771,7 +4793,6 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                 fresh,
                 after_ms,
             } => {
-                validate_after(after_ms)?;
                 if bundle.is_empty()
                     || bundle.len() > 200
                     || !bundle.chars().all(|character| {
@@ -4787,7 +4808,14 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                     if fresh {
                         action["fresh"] = serde_json::json!(true);
                     }
-                    action_step(action, after_ms)
+                    if let Some(wait) = launch_wait(&bundle, after_ms, MAX_AFTER_MS, MAX_WAIT_MS) {
+                        encoded.push(action_step(action, 0));
+                        declared_wait_ms = declared_wait_ms.saturating_add(after_ms);
+                        wait
+                    } else {
+                        validate_after(after_ms)?;
+                        action_step(action, after_ms)
+                    }
                 }
             }
             PhoneStep::OpenUrl { url, after_ms } => {
@@ -7056,6 +7084,30 @@ mod tests {
         }
         let tap: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([{"kind":"keyboard_dismiss_only"}])).unwrap();
         assert!(!batch_has_set_value(&phone_steps_request(tap).unwrap()));
+    }
+
+    #[test]
+    fn launch_app_with_a_long_after_ms_waits_for_the_app_instead_of_refusing() {
+        let steps: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([
+            {"kind":"launch_app","bundle":"jp.example.bank","after_ms":8000},
+            {"kind":"launch_app","app":"設定","after_ms":45000},
+            {"kind":"launch_app","bundle":"jp.example.bank","after_ms":800}
+        ])).unwrap();
+        let request = phone_steps_request(steps).unwrap();
+        let steps = request["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 5, "{request}");
+        assert_eq!(steps[0]["action"]["type"], "launch_app");
+        assert_eq!(steps[0]["after_ms"], 0);
+        assert_eq!(steps[1]["kind"], "wait_for");
+        assert_eq!(steps[1]["expect"]["application"], "jp.example.bank");
+        assert_eq!(steps[1]["timeout_ms"], 8000);
+        assert_eq!(steps[3]["expect"]["application"], "設定");
+        assert_eq!(steps[3]["timeout_ms"], 30000);
+        assert_eq!(steps[4]["after_ms"], 800);
+        let tap: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([
+            {"kind":"tap","x":0.5,"y":0.5,"after_ms":5000}])).unwrap();
+        let error = phone_steps_request(tap).unwrap_err();
+        assert!(error.contains("no action was sent") && error.contains("wait_for"), "{error}");
     }
 
     #[test]

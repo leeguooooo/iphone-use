@@ -559,9 +559,23 @@ static BOOL IPURUseRequestCache(void)
       if (candidates[@([self pidForAXElement:hit])] == nil) hosted++;
     }
     for (NSNumber *candidatePID in candidates) [tally addObject:[NSString stringWithFormat:@"%@=%lu", candidatePID, (unsigned long)[votes[candidatePID] unsignedIntegerValue]]];
-    IPURForegroundDiagnosticText = [NSString stringWithFormat:@"votes %@ of %lu probes, %lu missed, %lu hosted;%@",
+    // Name the processes the hosted hits landed on (bundle id only, never
+    // screen content): an iOS Face ID / passcode sheet over the app is hosted
+    // by a system process that is not an active application, and the caller
+    // should hand that to the person instead of retrying the read.
+    NSMutableOrderedSet *hostedOwners = [NSMutableOrderedSet orderedSet];
+    for (id hit in hits) {
+      if (hit == NSNull.null) continue;
+      int hitPID = [self pidForAXElement:hit];
+      if (candidates[@(hitPID)] != nil) continue;
+      [hostedOwners addObject:[NSString stringWithFormat:@"%d=%@", hitPID, [self bundleIDForPID:hitPID] ?: @"?"]];
+      if (hostedOwners.count >= 4) break;
+    }
+    NSString *ownersText = hostedOwners.count
+      ? [@" hosted_owners:" stringByAppendingString:[hostedOwners.array componentsJoinedByString:@","]] : @"";
+    IPURForegroundDiagnosticText = [NSString stringWithFormat:@"votes %@ of %lu probes, %lu missed, %lu hosted;%@%@",
       [tally componentsJoinedByString:@" "], (unsigned long)hits.count, (unsigned long)missed, (unsigned long)hosted,
-      diagnostic.length ? diagnostic : @" no hosted proof attempted"];
+      diagnostic.length ? diagnostic : @" no hosted proof attempted", ownersText];
   }
   if (chosen != nil) {
     if (pid != NULL) *pid = chosenPID;
