@@ -33,6 +33,26 @@ pub fn cache_get_within(target: &str, max_age: Duration) -> Option<Value> {
     (at.elapsed() < max_age.min(CACHE_TTL)).then(|| body.clone())
 }
 
+/// The last inventory read for `target`, however old, with its age. Only a
+/// launch preflight that could not reach CoreDevice in time falls back to it:
+/// apps are rarely removed, and launching one that was removed still fails on
+/// the phone itself, so an old list can let a launch through but never
+/// invents one.
+pub fn cache_get_stale(target: &str) -> Option<(Duration, Value)> {
+    let guard = CACHE.lock().ok()?;
+    let (at, body) = guard.as_ref()?.get(target)?;
+    Some((at.elapsed(), body.clone()))
+}
+
+/// Test support: store `body` as if it had been read `age` ago.
+#[doc(hidden)]
+pub fn cache_put_aged(target: &str, body: &Value, age: Duration) {
+    let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    if let Ok(mut guard) = CACHE.lock() {
+        guard.get_or_insert_with(HashMap::new).insert(target.to_string(), (at, body.clone()));
+    }
+}
+
 pub fn cache_put(target: &str, body: &Value) {
     if let Ok(mut guard) = CACHE.lock() {
         guard

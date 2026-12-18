@@ -23529,6 +23529,30 @@ where F: FnMut(bool) -> Fut, Fut: std::future::Future<Output = Result<serde_json
     }
 }
 
+/// Re-read the inventory once in the background with the normal (long)
+/// devicectl timeout after a launch preflight ran out of time. One refresh at a
+/// time; it starts after the preflight's own short devicectl call has been
+/// terminated, so two copies never run against the phone together.
+#[cfg(target_os = "macos")]
+fn spawn_launch_inventory_refresh(udid: String) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        match devicectl_installed_apps(Some(&udid), false) {
+            Ok((target, body)) => crate::apps::cache_put(&target, &body),
+            Err(_) => tracing::warn!("background installed-app refresh after a slow launch preflight failed"),
+        }
+        RUNNING.store(false, Ordering::Release);
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spawn_launch_inventory_refresh(_udid: String) {}
+
 /// Validate explicit bundles against this target, never a different locally
 /// attached phone. Inventory is a preflight read, not a launch attempt.
 async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Result<(), Response> {
@@ -23550,7 +23574,24 @@ async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Res
     let inventory = match tokio::time::timeout(std::time::Duration::from_secs(if managed { 6 } else { 3 }),
         launch_inventory(managed, |refresh| launch_inventory_read(state, refresh))).await {
         Ok(Ok(body)) => body,
-        _ => return Err(unavailable()),
+        _ => {
+            // A cold CoreDevice read can take longer than the launch budget
+            // (an iPhone 13 needs ~6 s), which made every scheduled flow on a
+            // phone idle for more than the cache window fail at its first
+            // launch. Accept the last list this target reported, and refresh
+            // it in the background with the full timeout for the next launch.
+            if let Some(udid) = state.device_udid.clone().filter(|_| managed) {
+                spawn_launch_inventory_refresh(udid.clone());
+                if let Some((age, body)) = crate::apps::cache_get_stale(&udid) {
+                    if crate::app_lookup::installed_from_inventory(&body).iter().any(|app| app.bundle_id == bundle) {
+                        tracing::info!(bundle, age_secs = age.as_secs(),
+                            "launch preflight: CoreDevice did not answer in time; using the last inventory");
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(unavailable());
+        }
     };
     let installed = crate::app_lookup::installed_from_inventory(&inventory);
     if installed.iter().any(|app| app.bundle_id == bundle) { return Ok(()); }
