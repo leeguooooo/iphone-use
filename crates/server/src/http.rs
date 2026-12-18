@@ -17123,7 +17123,7 @@ fn hold_for_system_auth(state: &AppState) -> bool {
 
 /// Mark a post-action observation that stopped at iOS's auth sheet.
 fn note_system_auth_settle(state: &AppState, error: Option<&String>, body: &mut serde_json::Value) {
-    if !error.is_some_and(|error| foreground_check(error) == "system_auth_prompt") {
+    if error.is_none_or(|error| foreground_check(error) != "system_auth_prompt") {
         return;
     }
     body["blocked_by"] = "system_auth_prompt".into();
@@ -17159,7 +17159,7 @@ fn foreground_read_refusal(state: &AppState, error: &anyhow::Error) -> Response 
 }
 
 fn first_read_failed(state: &AppState, error: &anyhow::Error) -> Response {
-    if foreground_unproven(error) { return foreground_read_refusal(&state, error); }
+    if foreground_unproven(error) { return foreground_read_refusal(state, error); }
     tracing::warn!("list read failed before any swipe: {error:#}");
     mark_runner_read_path_unactionable(state);
     json_response(
