@@ -53,7 +53,7 @@ static NSArray<NSNumber *> *hits;
 static id client;
 static id systemRoot;
 static NSInteger calls, probes, checks;
-static BOOL hitErrors, hitThrows;
+static BOOL hitErrors, hitThrows, landscape, rotateDuringRetry;
 static NSDictionary *snapshots;
 static NSInteger snapshotCalls;
 static BOOL slowSnapshot;
@@ -71,7 +71,12 @@ static NSNumber *hitIdentity;
   NSInteger index = calls++;
   if (hitThrows) @throw [NSException exceptionWithName:@"synthetic" reason:nil userInfo:nil];
   if (hitErrors && error) *error = [NSError errorWithDomain:@"synthetic" code:1 userInfo:nil];
-  if (point.x <= 0 || point.y <= 0 || point.x >= 390 || point.y >= 844) abort();
+  if (point.x <= 0 || point.y <= 0) abort();
+  if (landscape) {
+    if (index < 9) {
+      if (point.x >= 874 || point.y >= 402) abort();
+    } else if (point.x >= 402 || point.y >= 874) abort();
+  } else if (point.x >= 390 || point.y >= 844) abort();
   int pid = index < hits.count ? hits[index].intValue : hits.lastObject.intValue;
   return pid > 0 ? (hitIdentity ? @{@"pid":@(pid), @"identity":hitIdentity} : @{@"pid":@(pid)}) : nil;
 }
@@ -116,6 +121,7 @@ static id root(int pid) { return @{@"pid":@(pid)}; }
 static void reset(NSArray *roots, NSArray *owners) {
   [IPURBridge setRequestCacheEnabled:NO];
   [IPURBridge forgetHostedOwners];
+  landscape=NO; rotateDuringRetry=NO;
   active=roots; hits=owners; client=[HitClient new]; systemRoot=root(1);
   calls=0;probes=0;hitErrors=NO;hitThrows=NO;slowSnapshot=NO;snapshotError=nil;hitIdentity=nil;snapshotCalls=0;
   NSMutableDictionary *trees=[NSMutableDictionary dictionary];
@@ -129,7 +135,9 @@ static void check(BOOL condition, NSString *message) {
 static void expect(int wanted, NSInteger bound) {
   int pid=999;
   id chosen=[IPURBridge foregroundApplicationElementWithProbe:^CGPoint{
-    probes++; return CGPointMake(195,422);
+    probes++;
+    if (landscape && !(rotateDuringRetry && probes > 1)) return CGPointMake(437,201);
+    return CGPointMake(195,422);
   } pid:&pid];
   check(pid == wanted, [NSString stringWithFormat:@"wanted %d got %d",wanted,pid]);
   check((wanted > 0) == (chosen != nil), @"root and PID agree");
@@ -137,6 +145,20 @@ static void expect(int wanted, NSInteger bound) {
   check(calls <= bound, @"hit calls bounded");
 }
 int main(void) { @autoreleasepool {
+  // Only the x=0.4 column is within the portrait width at 874 x 402.
+  NSArray *clipped = @[@0,@42,@0,@0,@42,@0,@0,@0,@42];
+  reset(@[root(42)],clipped);landscape=YES;expect(42,14);
+  check(calls==14 && probes==2,@"stop at five matches and recheck geometry");
+  reset(@[root(42)],[clipped arrayByAddingObject:@0]);landscape=YES;expect(0,14);
+  check(calls==14 && [[IPURBridge lastForegroundDiagnostic] containsString:@"portrait_retry:0/5(no_majority)"],@"stop once five votes are impossible");
+  reset(@[root(42)],clipped);landscape=YES;rotateDuringRetry=YES;expect(0,14);
+  check([[IPURBridge lastForegroundDiagnostic] containsString:@"portrait_retry:5/5(geometry_changed)"],@"rotation discards a majority");
+  reset(@[root(42)],[clipped arrayByAddingObjectsFromArray:@[@0,@42,@0,@42,@0,@42,@0,@42,@42]]);
+  landscape=YES;expect(42,18);check(calls==18,@"a last-probe majority still counts");
+  reset(@[root(42)],@[@0,@42,@0,@0,@42,@0,@0,@42,@0]);landscape=YES;expect(0,9);
+  check([[IPURBridge lastForegroundDiagnostic] containsString:@"portrait_retry:skipped(pattern)"],@"misplaced misses never trigger a retry");
+  reset(@[root(77)],clipped);landscape=YES;expect(0,9);
+  check([[IPURBridge lastForegroundDiagnostic] containsString:@"portrait_retry:skipped(hosted)"],@"unknown hosted PID is not an active candidate");
   reset(@[root(42)],@[@42,@42,@42]);expect(42,3);check(calls==3,@"sole app is proven at three points");
   reset(@[root(77),root(42)],@[@77,@42,@42,@42,@42,@42,@42,@42,@42]);expect(42,9);
   reset(@[root(42),root(77)],@[@77,@42,@42,@42,@42,@42,@42,@42,@42]);expect(42,9);
