@@ -126,6 +126,12 @@ fn launch_agent_env_as(label: &str, key: &str) -> Option<String> {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ELEMENTS_TIMEOUT: Duration = Duration::from_secs(45);
+/// `GET /agent/ocr`: the daemon's worst case is 25 s waiting for a run in
+/// flight, then up to 20 s of capture, then at least 5 s of Vision (which may be
+/// compiling its models): 50 s. Ten more for the response, so the agent gets
+/// the daemon's answer (rows or a retryable `ocr_timeout`), not a cut
+/// connection. `phone_ocr` and both reads of `phone_tap_text` use it.
+const OCR_TIMEOUT: Duration = Duration::from_secs(60);
 /// Only for a request that asks the daemon to OBSERVE after acting.
 ///
 /// Such a request costs the action deadline plus the observation budget, and
@@ -782,6 +788,11 @@ impl DaemonClient {
         body: Option<&serde_json::Value>,
     ) -> anyhow::Result<DaemonResponse> {
         self.request_json_within(method, path, body, REQUEST_TIMEOUT).await
+    }
+
+    /// `GET /agent/ocr` with the OCR deadline.
+    pub async fn ocr(&self) -> anyhow::Result<DaemonResponse> {
+        self.request_json_within(reqwest::Method::GET, "/agent/ocr", None, OCR_TIMEOUT).await
     }
 
     /// `POST /agent/input {"type":"install",…}`: [`Self::request_json`] with
@@ -1515,6 +1526,15 @@ pub(crate) mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;
     use std::thread::JoinHandle;
+
+    #[test]
+    fn the_ocr_deadline_covers_the_daemons_whole_ocr_path() {
+        // Daemon: 25 s lane wait + 20 s capture + 5 s minimum recognition,
+        // plus room for the response.
+        let daemon_worst = Duration::from_secs(25 + 20 + 5);
+        assert!(OCR_TIMEOUT >= daemon_worst + Duration::from_secs(5), "{OCR_TIMEOUT:?}");
+        assert!(OCR_TIMEOUT > REQUEST_TIMEOUT);
+    }
 
     #[tokio::test]
     async fn selector_reply_must_acknowledge_the_requested_filter_before_caching() {
