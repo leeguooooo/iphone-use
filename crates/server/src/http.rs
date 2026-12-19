@@ -23575,8 +23575,10 @@ fn spawn_launch_inventory_refresh(_udid: String) {}
 /// How long a launch waits for the first inventory of a phone this daemon has
 /// never read. A cold CoreDevice read takes ~6.5 s on an iPhone 13, longer than
 /// the short preflight budget, and right after a daemon restart there is no
-/// earlier list for the stale fallback; below the client's 30 s request limit.
-const COLD_LAUNCH_INVENTORY_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+/// earlier list for the stale fallback. The launch itself then gets its own
+/// 15 s action budget, and the MCP client gives `/agent/input` 30 s in all,
+/// so this wait plus that budget must stay under 30 s.
+const COLD_LAUNCH_INVENTORY_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// After a cold read failed, launches on that phone take the short preflight
 /// for this long, so a phone CoreDevice cannot read does not make every launch
