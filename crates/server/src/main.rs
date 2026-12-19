@@ -1278,6 +1278,27 @@ fn serve() -> Result<()> {
     run_server(cfg, state, dir)
 }
 
+/// Run the OCR warm-up once, shortly after start, in the background lane.
+/// Opt out with `IPHONE_USE_OCR_NO_PREWARM=1` (also off under `CI`). Daemons
+/// starting together take turns inside the helper, so only the first one
+/// compiles Vision's models; the others find them cached.
+fn spawn_ocr_prewarm() {
+    let disabled = std::env::var("IPHONE_USE_OCR_NO_PREWARM")
+        .is_ok_and(|value| !matches!(value.trim(), "" | "0" | "false"));
+    if disabled || std::env::var_os("CI").is_some() {
+        tracing::info!("OCR warm-up disabled");
+        return;
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        match server::ocr::prewarm().await {
+            Ok(Some(took)) => tracing::info!(ms = took.as_millis() as u64, "OCR warm-up done"),
+            Ok(None) => tracing::debug!("OCR warm-up skipped: OCR never used on this instance"),
+            Err(error) => tracing::warn!("OCR warm-up failed: {error:#}"),
+        }
+    });
+}
+
 /// First fetch of the flow registry shortly after start, then a refresh
 /// whenever the store is older than `flows::AUTO_UPDATE_TTL`. Only the default
 /// instance does it (test daemons must not write the user's store); opt out
@@ -1403,6 +1424,9 @@ fn run_server(cfg: Config, state: Arc<AppState>, runtime_dir: std::path::PathBuf
         // something to name. Runs `iphone-use-mcp flow update`, never a
         // second implementation of fetching and verification.
         spawn_flow_registry_refresh();
+        // Pay Vision's model compile for OCR now rather than on an agent's
+        // first read (see `ocr::prewarm`).
+        spawn_ocr_prewarm();
         // Anonymous usage telemetry: a no-op unless a project token is set and
         // the user has not opted out (see `telemetry`, docs/telemetry.md).
         server::telemetry::init_from_env(server::instance::current().state_dir.clone());

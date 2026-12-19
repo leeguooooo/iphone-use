@@ -126,8 +126,8 @@ fn launch_agent_env_as(label: &str, key: &str) -> Option<String> {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ELEMENTS_TIMEOUT: Duration = Duration::from_secs(45);
-/// `GET /agent/ocr`: a fresh capture plus up to 25 s of Vision (a cold start
-/// after idle), or a little more after waiting for a run already in flight.
+/// `GET /agent/ocr`: a fresh capture plus up to 25 s of Vision (which may be
+/// compiling its models), or a little more after waiting for a run in flight.
 const OCR_TIMEOUT: Duration = Duration::from_secs(45);
 /// Only for a request that asks the daemon to OBSERVE after acting.
 ///

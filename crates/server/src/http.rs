@@ -25593,11 +25593,12 @@ fn parse_ocr_mode(raw: Option<&str>) -> Result<Option<OcrMode>, serde_json::Valu
     }
 }
 
-/// How long a read waits for recognition, the screenshot excluded. A warm
-/// run takes well under a second; the first run after Vision sat idle can
-/// take 20–46 s (#404). The read does not hold the whole observation for
-/// that: it returns at this budget with `ocr_status: "warming"` while the
-/// detached run keeps loading the models, and a retry then reads fast.
+/// How long a read waits for recognition, the screenshot excluded. A run with
+/// Vision's compiled models cached takes well under a second; a run that must
+/// compile them first (see `ocr::RUN_TIMEOUT`) takes 13–61 s (#404). The read
+/// does not hold the whole observation for that: it returns at this budget
+/// with `ocr_status: "warming"` while the detached run finishes the compile,
+/// and a retry then reads fast.
 const ELEMENTS_OCR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long a standalone `/agent/ocr` read waits, the screenshot excluded:
@@ -25605,7 +25606,7 @@ const ELEMENTS_OCR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// outlived its caller), then for its own. Longer than the elements fallback,
 /// which must not hold a whole observation, but under the MCP client's
 /// `/agent/ocr` deadline (45 s) with room for the capture. Daemons under
-/// load answered `ocr_timeout` at 10 s on every first read after idle.
+/// load answered `ocr_timeout` at 10 s whenever Vision had to recompile.
 const AGENT_OCR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// The least time an admitted `/agent/ocr` recognition gets after a long wait
@@ -25682,7 +25683,7 @@ async fn agent_screen_text(State(state): State<Arc<AppState>>, headers: HeaderMa
             Ok(Ok(rows)) => json_response(StatusCode::OK, normalized_ocr(rows, w, h)),
             Ok(Err(_)) => agent_error(StatusCode::SERVICE_UNAVAILABLE, "ocr_unavailable", "Local Vision OCR failed or is unavailable."),
             Err(_) => ocr_retry_error(StatusCode::GATEWAY_TIMEOUT, "ocr_timeout", format!(
-                "Vision cold start: after sitting idle it loads its models first, which can take 20-46 s on a busy Mac. That recognition keeps running in the background; retry in about {} s and the read is fast.",
+                "Vision is compiling its text models for this Mac (first use, or after macOS cleared that cache), which takes 15-60 s on a busy Mac. That recognition keeps running in the background and the compiled models are kept; retry in about {} s and the read is fast.",
                 OCR_WARMING_RETRY_MS / 1000), OCR_WARMING_RETRY_MS),
         }
     };
@@ -25761,7 +25762,7 @@ async fn elements_ocr(
         .await
         .map_err(|_| OcrFailure {
             message: format!(
-                "OCR is warming up: Vision had not finished after {} s, which happens on the first run after it sat idle. The tree and any screenshot in this read are current; the recognition keeps running, so retry the read in about {} s",
+                "OCR is warming up: Vision had not finished after {} s, which happens while it compiles its text models for this Mac (first use, or after macOS cleared that cache). The tree and any screenshot in this read are current; the recognition keeps running, so retry the read in about {} s",
                 ELEMENTS_OCR_TIMEOUT.as_secs(),
                 OCR_WARMING_RETRY_MS / 1000
             ),

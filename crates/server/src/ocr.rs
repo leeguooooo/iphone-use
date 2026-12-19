@@ -22,11 +22,16 @@ pub const SOURCE: &str = include_str!("../../../scripts/ocr/ocr.swift");
 /// Rows Vision is less sure of than this are dropped.
 pub const MIN_CONFIDENCE: f64 = 0.3;
 
-/// One recognition run on one screenshot. A warm run takes well under a
-/// second, but the first run after Vision's models were evicted took 20–46 s
-/// on a busy Mac (measured on i13, v0.26.1): a 10 s cap killed every cold run,
-/// so the models never warmed and every OCR read failed.
-pub const RUN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard cap on one helper run. A run with Vision's compiled models in place
+/// takes 0.3–1.4 s. Without them (first use, after macOS discards the cache in
+/// `~/Library/Caches/iphone-use-ocr/com.apple.e5rt.e5bundlecache`, or for a
+/// model variant no earlier screen needed) the helper compiles them for the
+/// Neural Engine first: 13–61 s of CPU per run on a Mac at load 10–27
+/// (measured 2026-12-19, macOS 27.0.1). A compile killed half-way leaves only
+/// a `.tmp.<pid>` bundle, so the next run starts over: the old 60 s cap killed
+/// runs at 55–60 s and kept OCR cold. The cap only ends a hung helper; callers
+/// stop waiting much earlier and the run finishes in the background lane.
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// A cold `swiftc -O` of the helper takes several seconds; allow headroom.
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -77,10 +82,13 @@ pub struct RecognitionReservation {
 }
 
 /// When the running background recognition started, if one is running.
-static BACKGROUND_STARTED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static BACKGROUND_STARTED: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
 
 fn set_background_started(at: Option<std::time::Instant>) {
-    *BACKGROUND_STARTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = at;
+    *BACKGROUND_STARTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = at;
 }
 
 /// How long the background recognition in flight has been running, if one is.
@@ -96,7 +104,7 @@ pub fn busy_for() -> Option<Duration> {
 fn reserve_on(lane: &std::sync::Arc<tokio::sync::Semaphore>) -> Result<RecognitionReservation> {
     let permit = lane.clone().try_acquire_owned().map_err(|_| match busy_for() {
         Some(running) => anyhow::anyhow!(
-            "OCR is already recognizing a screen ({} s so far: after sitting idle Vision loads its models first); retry a fresh read in a few seconds",
+            "OCR is already recognizing a screen ({} s so far: Vision is probably compiling its text models for this Mac, which happens on first use and after macOS clears that cache); retry a fresh read in about 15 s",
             running.as_secs()
         ),
         None => anyhow::anyhow!("OCR is already recognizing a screen; retry a fresh read after the current run finishes"),
@@ -176,6 +184,67 @@ pub async fn recognize_background(
     run_reserved(reservation, async move { recognize(&png, scale).await }).await
 }
 
+/// Recognize the helper's own rendered sample once, in the background lane,
+/// so the model compile a cold cache needs (see [`RUN_TIMEOUT`]) happens at
+/// daemon start instead of on an agent's first read. Waits for the lane
+/// rather than refusing; reads that arrive meanwhile wait or answer
+/// `ocr_busy` as for any running recognition. Does nothing (`Ok(None)`) off
+/// macOS, under a stand-in, or when this instance never compiled the helper
+/// (nobody used OCR here). Returns how long the warm run took.
+pub async fn prewarm() -> Result<Option<Duration>> {
+    if STAND_IN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+        || !cfg!(target_os = "macos")
+    {
+        return Ok(None);
+    }
+    prewarm_in(crate::instance::current().state_dir.clone()).await
+}
+
+async fn prewarm_in(state_dir: PathBuf) -> Result<Option<Duration>> {
+    if !helper_paths(&state_dir).bin.is_file() {
+        return Ok(None);
+    }
+    let lane = BACKGROUND_LANE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
+    let permit = lane
+        .clone()
+        .acquire_owned()
+        .await
+        .context("OCR lane closed")?;
+    run_reserved(RecognitionReservation { _permit: permit }, async move {
+        let helper = ensure_helper(&state_dir).await?;
+        let started = std::time::Instant::now();
+        let output = run_helper(&helper, std::ffi::OsStr::new(WARM_ARG)).await?;
+        if !output.status.success() {
+            bail!(
+                "OCR warm-up failed ({}): {}",
+                output.status,
+                first_lines(&String::from_utf8_lossy(&output.stderr))
+            );
+        }
+        Ok(Some(started.elapsed()))
+    })
+    .await
+}
+
+/// The helper argument that recognizes its rendered sample instead of a file.
+const WARM_ARG: &str = "--warm";
+
+/// Run the helper once, killed only at [`RUN_TIMEOUT`].
+async fn run_helper(helper: &Path, arg: &std::ffi::OsStr) -> Result<std::process::Output> {
+    let run = tokio::process::Command::new(helper)
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(RUN_TIMEOUT, run)
+        .await
+        .map_err(|_| anyhow::anyhow!("OCR timed out after {}s", RUN_TIMEOUT.as_secs()))?
+        .with_context(|| format!("OCR: run {}", helper.display()))
+}
+
 /// Recognize the text in a PNG screenshot. `scale` is pixels per point (the
 /// screenshot's width over the screen's width in points, e.g. 3.0).
 pub async fn recognize(png: &[u8], scale: f64) -> Result<Vec<OcrRow>> {
@@ -200,14 +269,7 @@ pub async fn recognize(png: &[u8], scale: f64) -> Result<Vec<OcrRow>> {
         .tempfile()
         .context("OCR: create a temporary screenshot file")?;
     std::io::Write::write_all(&mut image, png).context("OCR: write the temporary screenshot")?;
-    let run = tokio::process::Command::new(&helper)
-        .arg(image.path())
-        .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(RUN_TIMEOUT, run)
-        .await
-        .map_err(|_| anyhow::anyhow!("OCR timed out after {}s", RUN_TIMEOUT.as_secs()))?
-        .with_context(|| format!("OCR: run {}", helper.display()))?;
+    let output = run_helper(&helper, image.path().as_os_str()).await?;
     if !output.status.success() {
         bail!(
             "OCR failed ({}): {}",
@@ -551,6 +613,63 @@ mod tests {
     fn the_embedded_source_is_the_vision_helper() {
         assert!(SOURCE.contains("VNRecognizeTextRequest"));
         assert!(SOURCE.contains("zh-Hans"));
+        assert!(
+            SOURCE.contains(&format!("\"{WARM_ARG}\"")),
+            "the helper takes the warm-up argument"
+        );
+    }
+
+    #[test]
+    fn the_hard_cap_outlasts_a_model_compile() {
+        // A compile took up to 61 s per run on a loaded Mac; killing it there
+        // discards it and the next run compiles again.
+        assert!(RUN_TIMEOUT >= Duration::from_secs(150), "{RUN_TIMEOUT:?}");
+    }
+
+    #[test]
+    fn prewarm_does_nothing_where_ocr_was_never_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let warmed = runtime
+            .block_on(prewarm_in(dir.path().to_path_buf()))
+            .unwrap();
+        assert_eq!(warmed, None);
+        assert!(
+            !dir.path().join("bin").exists(),
+            "no helper compiled for a warm-up"
+        );
+    }
+
+    /// Compiles the real helper and runs its warm-up (Vision, so macOS only;
+    /// the first run on a Mac can spend a minute compiling Vision's models).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "compiles the Swift helper and runs Vision"]
+    fn the_warm_up_recognizes_its_rendered_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let output = runtime.block_on(async {
+            let helper = ensure_helper(dir.path()).await.unwrap();
+            run_helper(&helper, std::ffi::OsStr::new(WARM_ARG))
+                .await
+                .unwrap()
+        });
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rows = parse(&String::from_utf8_lossy(&output.stdout), 1.0).unwrap();
+        assert!(
+            rows.iter().any(|row| row.text.contains("Settings")),
+            "{rows:?}"
+        );
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -651,17 +770,28 @@ mod background_tests {
                 .contains("already recognizing"));
             let waiter = tokio::spawn({
                 let lane = lane.clone();
-                async move { reserve_on_within(&lane, Duration::from_secs(5)).await.map(|_| ()) }
+                async move {
+                    reserve_on_within(&lane, Duration::from_secs(5))
+                        .await
+                        .map(|_| ())
+                }
             });
             tokio::time::sleep(Duration::from_millis(50)).await;
-            assert!(!waiter.is_finished(), "the waiter must not jump the running recognition");
+            assert!(
+                !waiter.is_finished(),
+                "the waiter must not jump the running recognition"
+            );
             drop(held);
             tokio::time::timeout(Duration::from_secs(2), waiter)
                 .await
                 .expect("admitted once the lane opens")
                 .unwrap()
                 .unwrap();
-            assert_eq!(lane.available_permits(), 1, "the admitted waiter released its permit");
+            assert_eq!(
+                lane.available_permits(),
+                1,
+                "the admitted waiter released its permit"
+            );
         });
     }
 
