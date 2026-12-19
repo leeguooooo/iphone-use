@@ -42,14 +42,19 @@ async fn attach(
     key: &str,
 ) -> Result<WebSocketStream<TcpStream>> {
     let mut request = format!("ws://{addr}/t/{id}").into_client_request()?;
+    let token = server::relay_client::connect_back::upgrade_token(key, id);
     request
         .headers_mut()
-        .insert(header::AUTHORIZATION, format!("Bearer {key}").parse()?);
-    Ok(
-        tokio_tungstenite::client_async(request, TcpStream::connect(addr).await?)
-            .await?
-            .0,
-    )
+        .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+    let (mut socket, _) =
+        tokio_tungstenite::client_async(request, TcpStream::connect(addr).await?).await?;
+    let Some(Ok(Message::Text(challenge))) = socket.next().await else {
+        bail!("missing challenge")
+    };
+    let proof =
+        server::relay_client::connect_back::proof(key, id, &challenge).context("challenge")?;
+    socket.send(Message::Text(proof.into())).await?;
+    Ok(socket)
 }
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -250,6 +255,29 @@ fn silent_open_link_replacement_fails_pending_command_without_replay() {
 }
 
 #[test]
+fn pairing_operations_serialize_and_stale_owners_cannot_clear_new_enrollments() {
+    let home = tempfile::tempdir().unwrap();
+    let guard = pairing_guard(home.path()).unwrap();
+    assert!(pairing_guard(home.path()).is_err());
+    drop(guard);
+    let _next = pairing_guard(home.path()).unwrap();
+    let old = Pairing {
+        device: "fixture".into(),
+        bundle_id: "fixture.xctrunner".into(),
+        phone: phone(),
+    };
+    let newer = Pairing {
+        device: old.device.clone(),
+        bundle_id: old.bundle_id.clone(),
+        phone: phone(),
+    };
+    let bytes = serde_json::to_vec(&newer.enrollment(json!({}))).unwrap();
+    assert!(newer.owns_enrollment(&bytes));
+    assert!(!old.owns_enrollment(&bytes));
+    assert!(!old.owns_enrollment(b"{}"));
+}
+
+#[test]
 fn pairing_rotates_both_secrets_and_keeps_the_previous_pair_if_transfer_fails() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -371,6 +399,18 @@ fn broken_or_streaming_response_cancels_only_its_request() {
         assert_eq!(failed.try_recv().unwrap().status(), 502);
         assert!(calls.contains_key(&1));
     }
+    let (mut short, mut truncated) = pending();
+    short.head = Some(Response::builder().status(200));
+    short.body.extend_from_slice(b"partial");
+    calls.insert(4, short);
+    let cancel = receive(&mut calls, text(json!({"id":4,"t":"fail"})))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&cancel).unwrap(),
+        json!({"t":"cancel","id":4})
+    );
+    assert_eq!(truncated.try_recv().unwrap().status(), 502);
     let (mut large, mut failed) = pending();
     large.head = Some(Response::builder());
     large.body.resize(MAX_RESPONSE, 0);

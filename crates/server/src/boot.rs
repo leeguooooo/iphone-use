@@ -264,6 +264,7 @@ pub fn serve_embedded(options: EmbeddedOptions) -> Result<()> {
             anyhow::ensure!(cfg.host == "127.0.0.1" && origin.starts_with("https://")
                 && cfg.password.is_some(), "invalid paired Runner configuration");
             if crate::account::relay_env() != crate::account::RelayEnv::Off {
+                crate::relay_client::connect_back::use_daemon_hold(state.hold_until.clone());
                 crate::relay_client::spawn_paired(origin, file.into(), id, cfg.port, token);
             }
             spawn_registry_refresh_in_process();

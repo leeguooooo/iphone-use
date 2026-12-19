@@ -188,9 +188,14 @@ async fn run(
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1);
     let mut request = url.as_str().into_client_request().map_err(|e| e.to_string())?;
+    let bearer = if local_token.is_some() {
+        connect_back::upgrade_token(&identity.key, &identity.id)
+    } else {
+        identity.key.clone()
+    };
     request.headers_mut().insert(
         "authorization",
-        format!("Bearer {}", identity.key).parse().map_err(|_| "bad key".to_string())?,
+        format!("Bearer {bearer}").parse().map_err(|_| "bad key".to_string())?,
     );
     let uri = request.uri().clone();
     let host = uri.host().ok_or("relay url has no host")?.to_string();
@@ -203,7 +208,7 @@ async fn run(
         .map_err(|_| format!("connect {host}: timed out"))?
         .map_err(|e| format!("connect {host}: {e}"))?;
     let _ = tcp.set_nodelay(true);
-    let (socket, _) = if tls {
+    let (mut socket, _) = if tls {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(crate::transport_provider()))
@@ -227,8 +232,19 @@ async fn run(
             .await
             .map_err(|e| format!("handshake: {e}"))?
     };
+    if local_token.is_some() {
+        let Some(Ok(Message::Text(challenge))) = tokio::time::timeout(DIAL_TIMEOUT, socket.next())
+            .await.map_err(|_| "handshake: missing challenge".to_string())?
+        else { return Err("handshake: missing challenge".into()) };
+        let response = connect_back::proof(&identity.key, &identity.id, &challenge)
+            .ok_or_else(|| "handshake: invalid challenge".to_string())?;
+        tokio::time::timeout(DIAL_TIMEOUT, socket.send(Message::Text(response.into())))
+            .await.map_err(|_| "handshake: timeout".to_string())?
+            .map_err(|_| "handshake: proof failed".to_string())?;
+    } else {
+        tracing::debug!("relay public url: {}/p/{}", relay.trim_end_matches('/'), identity.id);
+    }
     tracing::info!("relay tunnel open: {}{}", relay.trim_end_matches('/'), redacted_public_path(&identity.id));
-    tracing::debug!("relay public url: {}/p/{}", relay.trim_end_matches('/'), identity.id);
 
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
@@ -402,7 +418,17 @@ async fn serve(
     };
     let mut body = response.bytes_stream();
     let mut parts = boundary.map(MultipartSplitter::new);
-    while let Some(Ok(chunk)) = body.next().await {
+    while let Some(item) = body.next().await {
+        let chunk = match item {
+            Ok(chunk) => chunk,
+            Err(_) if local_token.is_some() => {
+                // Never turn a short body into a successful, complete reply.
+                let failed = serde_json::json!({"t":"fail","id":id});
+                let _ = out.send(Message::Text(failed.to_string().into())).await;
+                return;
+            }
+            Err(_) => break,
+        };
         if let Some(splitter) = parts.as_mut() {
             for part in splitter.push(&chunk) {
                 // Too far ahead of the viewer: skip this frame, keep the newest.

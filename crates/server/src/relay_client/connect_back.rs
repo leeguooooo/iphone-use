@@ -1,9 +1,43 @@
 //! Policy for a manually started, paired Runner. The ordinary public relay
 //! has its own credential, URL, forwarding rules and identity lifecycle.
 use super::Identity;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ring::hmac;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
+
+// The TLS terminator is trusted for live traffic, but a recorded HTTP
+// upgrade must not be enough to replace the real phone after it leaves.
+// Authenticate a fresh receiver challenge before activating any new socket.
+fn mac_key(key: &str) -> hmac::Key {
+    hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes())
+}
+
+pub fn upgrade_token(key: &str, id: &str) -> String {
+    let msg = format!("iphone-use/upgrade/1/{id}");
+    URL_SAFE_NO_PAD.encode(hmac::sign(&mac_key(key), msg.as_bytes()).as_ref())
+}
+
+fn challenge_input(id: &str, nonce: &str) -> String {
+    format!("iphone-use/phone/1/{id}/{nonce}")
+}
+
+pub fn proof(key: &str, id: &str, challenge: &str) -> Option<String> {
+    let nonce = challenge.strip_prefix("challenge:")?;
+    if nonce.len() != 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let tag = hmac::sign(&mac_key(key), challenge_input(id, nonce).as_bytes());
+    Some(URL_SAFE_NO_PAD.encode(tag.as_ref()))
+}
+
+pub fn verified(key: &str, id: &str, nonce: &str, response: &str) -> bool {
+    response.len() == 43
+        && URL_SAFE_NO_PAD.decode(response).is_ok_and(|tag| {
+            hmac::verify(&mac_key(key), challenge_input(id, nonce).as_bytes(), &tag).is_ok()
+        })
+}
 
 /// No Host, cookies, forwarding headers or Authorization across this hop.
 pub const HEADERS: &[&str] = &[
@@ -21,7 +55,11 @@ pub const HEADERS: &[&str] = &[
 /// particular, a path that a URL parser would normalize must not cross roots.
 pub fn allowed(method: &str, target: &str) -> bool {
     let path = target.split('?').next().unwrap_or_default();
-    matches!(method, "GET" | "POST" | "PUT" | "DELETE")
+    let schedule_update = method == "PATCH"
+        && path
+            .strip_prefix("/agent/schedules/")
+            .is_some_and(|id| !id.is_empty() && id != "runs" && !id.contains('/'));
+    (matches!(method, "GET" | "POST" | "PUT" | "DELETE") || schedule_update)
         && path.starts_with("/agent/")
         && !path.contains(['%', '\\'])
         && !path.split('/').any(|segment| matches!(segment, "." | ".."))
@@ -84,11 +122,18 @@ impl Pairing {
 struct Activity {
     last: Option<Instant>,
     pending: usize,
+    hold: Option<Arc<Mutex<Option<Instant>>>>,
 }
 
 impl Activity {
     fn expired(&self, now: Instant) -> bool {
-        self.pending == 0
+        let held = self.hold.as_ref().is_some_and(|hold| {
+            hold.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|until| until > now)
+        });
+        !held
+            && self.pending == 0
             && self
                 .last
                 .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(300))
@@ -96,6 +141,13 @@ impl Activity {
 }
 
 static ACTIVITY: LazyLock<Mutex<Activity>> = LazyLock::new(|| Mutex::new(Activity::default()));
+
+/// Share the actual daemon lease, including release, expiry and private holds.
+pub(crate) fn use_daemon_hold(hold: Arc<Mutex<Option<Instant>>>) {
+    if let Ok(mut activity) = ACTIVITY.lock() {
+        activity.hold = Some(hold);
+    }
+}
 
 pub fn idle() -> bool {
     let Ok(mut clock) = ACTIVITY.lock() else {
@@ -129,16 +181,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_prior_upgrade_and_challenge_cannot_approve_a_new_session() {
+        let key = "test fixture";
+        let id = "a".repeat(32);
+        let nonce = "b".repeat(64);
+        let tag = proof(key, &id, &format!("challenge:{nonce}")).unwrap();
+        assert!(verified(key, &id, &nonce, &tag));
+        assert!(!verified(key, &id, &"c".repeat(64), &tag));
+        assert!(!verified(key, &id, &nonce, &upgrade_token(key, &id)));
+        assert!(proof(key, &id, "ping").is_none());
+    }
+
+    #[test]
     fn idle_window_excludes_local_polls_and_waits_for_active_requests() {
         let start = Instant::now();
         let mut clock = Activity {
             last: Some(start),
             pending: 0,
+            hold: None,
         };
         assert!(!clock.expired(start + Duration::from_secs(299)));
         assert!(clock.expired(start + Duration::from_secs(300)));
         clock.pending = 1;
         assert!(!clock.expired(start + Duration::from_secs(360)));
+        clock.pending = 0;
+        let lease = Arc::new(Mutex::new(Some(start + Duration::from_secs(600))));
+        clock.hold = Some(lease.clone());
+        assert!(!clock.expired(start + Duration::from_secs(599)));
+        assert!(clock.expired(start + Duration::from_secs(600)));
+        *lease.lock().unwrap() = None;
+        assert!(clock.expired(start + Duration::from_secs(301)));
     }
 
     #[test]
@@ -200,6 +272,41 @@ mod tests {
     }
 
     #[test]
+    fn truncated_loopback_body_never_signals_success() {
+        use super::super::{Message, WINDOW, serve};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::{Semaphore, mpsc};
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let sender=tokio::spawn(async move {
+                let (mut socket,_) = listener.accept().await.unwrap();
+                let mut request=Vec::new();
+                while !request.ends_with(b"\r\n\r\n") && request.len()<8192 {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                socket.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n").await.unwrap();
+                // Deliberately omit the terminating chunk.
+                socket.shutdown().await.unwrap();
+            });
+            let client=reqwest::Client::builder().no_proxy().build().unwrap();
+            let (tx,mut rx)=mpsc::channel(8);
+            let frame=serde_json::json!({"m":"GET","p":"/agent/status"});
+            serve(client,port,7,frame,tx,Arc::new(Semaphore::new(WINDOW)),Some("fixture".into())).await;
+            sender.await.unwrap();
+            let mut frames=Vec::new();
+            while let Some(msg)=rx.recv().await {
+                if let Message::Text(text)=msg {
+                    let value:serde_json::Value=serde_json::from_str(&text).unwrap();
+                    assert_eq!(value["id"],7);
+                    frames.push(value["t"].as_str().unwrap().to_owned());
+                }
+            }
+            assert_eq!(frames,["res","fail"]);
+        });
+    }
+
+    #[test]
     fn protected_pairing_survives_redial_and_unlock() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -246,6 +353,16 @@ mod tests {
             assert!(!allowed("GET", path));
         }
         assert!(!allowed("CONNECT", "/agent/status"));
+        assert!(allowed("PATCH", "/agent/schedules/example"));
+        for target in [
+            "/agent/status",
+            "/agent/schedules/",
+            "/agent/schedules/runs",
+            "/agent/schedules/example/run",
+            "/agent/schedules/%2e%2e",
+        ] {
+            assert!(!allowed("PATCH", target));
+        }
         assert!(!HEADERS.contains(&"authorization"));
         assert!(HEADERS.contains(&"x-phone-owner-process"));
     }

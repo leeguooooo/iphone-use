@@ -116,6 +116,33 @@ fn random(n: usize) -> Result<String> {
     getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("secure randomness unavailable"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
+// All instances for this Mac user can address the same app container.
+// Hold a single advisory lock through device I/O and the local commit.
+fn pairing_guard(home: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let root = home.join(".iphone-use");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)?;
+    ensure!(
+        root.symlink_metadata()?.is_dir(),
+        "invalid pairing directory"
+    );
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join(".connect-back.lock"))?;
+    ensure!(file.metadata()?.is_file(), "invalid pairing lock");
+    file.try_lock()
+        .context("another pairing operation is in progress")?;
+    Ok(file)
+}
+
 fn load(dir: &Path) -> Result<Pairing> {
     let bytes = runtime_dir::read_secret(dir, FILE).context("pair this instance first")?;
     let pair: Pairing = serde_json::from_slice(&bytes)?;
@@ -157,9 +184,51 @@ impl Pairing {
         json!({"origin":self.phone.origin, "id":self.phone.id, "key":self.phone.key, "inventory":inventory})
     }
 
+    fn owns_enrollment(&self, bytes: &[u8]) -> bool {
+        #[derive(Deserialize)]
+        struct Owner {
+            id: String,
+            origin: String,
+        }
+        serde_json::from_slice::<Owner>(bytes)
+            .is_ok_and(|p| p.id == self.phone.id && p.origin == self.phone.origin)
+    }
+
     fn transfer(&self, forget: bool) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let bytes = if forget {
+            // A later pair from another instance can own this Runner now.
+            // Refuse to erase it if ownership cannot be confirmed.
+            let current = temp.path().join("current.json");
+            let status = Command::new("xcrun")
+                .args([
+                    "devicectl",
+                    "device",
+                    "copy",
+                    "from",
+                    "--quiet",
+                    "--timeout",
+                    "25",
+                    "--device",
+                    &self.device,
+                    "--domain-type",
+                    "appDataContainer",
+                    "--domain-identifier",
+                    &self.bundle_id,
+                    "--source",
+                    IMPORT,
+                    "--destination",
+                ])
+                .arg(&current)
+                .output()?
+                .status;
+            ensure!(
+                status.success()
+                    && current.symlink_metadata()?.is_file()
+                    && current.metadata()?.len() <= 4 * 1024 * 1024
+                    && self.owns_enrollment(&std::fs::read(current)?),
+                "cannot confirm this Runner still belongs to this pairing, use forget --local to revoke only the Mac copy"
+            );
             b"{}".to_vec()
         } else {
             // Keep the inventory on the phone. The receiver needs no app list.
@@ -308,6 +377,7 @@ pub fn run(target: &Target, action: Action) -> Result<i32> {
             device,
             bundle_id,
         } => {
+            let _guard = pairing_guard(&instance.home)?;
             let origin = origin(&url)?;
             std::fs::DirBuilder::new()
                 .recursive(true)
@@ -319,6 +389,7 @@ pub fn run(target: &Target, action: Action) -> Result<i32> {
             );
         }
         Action::Forget { local } => {
+            let _guard = pairing_guard(&instance.home)?;
             forget(dir, local, |p| p.transfer(true))?;
             println!("Mac pairing revoked. Quit any running Runner to end its current session.");
         }
@@ -447,13 +518,14 @@ async fn accept_phones(tunnel: TcpListener, state: Arc<Receiver>) -> Result<()> 
 
 async fn handshake(stream: TcpStream, phone: &Phone) -> Result<WebSocketStream<TcpStream>> {
     let path = format!("/t/{}", phone.id);
+    let token = server::relay_client::connect_back::upgrade_token(&phone.key, &phone.id);
     // tungstenite fixes the error type of the handshake callback.
     #[allow(clippy::result_large_err)]
     let callback = |q: &Request, response: Upgrade| {
         if q.uri().authority().is_some()
             || q.uri().path_and_query().map(|p| p.as_str()) != Some(path.as_str())
             || q.headers().contains_key(header::ORIGIN)
-            || !authorized(q.headers(), &phone.key)
+            || !authorized(q.headers(), &token)
         {
             return Err(axum::http::Response::builder()
                 .status(401)
@@ -466,7 +538,18 @@ async fn handshake(stream: TcpStream, phone: &Phone) -> Result<WebSocketStream<T
     let config = WebSocketConfig::default()
         .max_message_size(Some(512 * 1024))
         .max_frame_size(Some(512 * 1024));
-    Ok(accept_hdr_async_with_config(stream, callback, Some(config)).await?)
+    let mut ws = accept_hdr_async_with_config(stream, callback, Some(config)).await?;
+    let nonce = random(32)?;
+    ws.send(Message::Text(format!("challenge:{nonce}").into()))
+        .await?;
+    let Some(Ok(Message::Text(response))) = ws.next().await else {
+        bail!("missing phone proof")
+    };
+    ensure!(
+        server::relay_client::connect_back::verified(&phone.key, &phone.id, &nonce, &response),
+        "invalid phone proof"
+    );
+    Ok(ws)
 }
 
 impl Receiver {
@@ -669,6 +752,7 @@ fn receive(pending: &mut HashMap<u32, Pending>, msg: Message) -> Result<Option<S
                         cancel(pending, id, "invalid_relay_response")
                     }
                 }
+                Some("fail") => cancel(pending, id, "incomplete_relay_body"),
                 _ => cancel(pending, id, "unexpected_relay_frame"),
             }
         }
