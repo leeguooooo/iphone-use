@@ -23572,6 +23572,80 @@ fn spawn_launch_inventory_refresh(udid: String) {
 #[cfg(not(target_os = "macos"))]
 fn spawn_launch_inventory_refresh(_udid: String) {}
 
+/// How long a launch waits for the first inventory of a phone this daemon has
+/// never read. A cold CoreDevice read takes ~6.5 s on an iPhone 13, longer than
+/// the short preflight budget, and right after a daemon restart there is no
+/// earlier list for the stale fallback; below the client's 30 s request limit.
+const COLD_LAUNCH_INVENTORY_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// After a cold read failed, launches on that phone take the short preflight
+/// for this long, so a phone CoreDevice cannot read does not make every launch
+/// wait the whole cold budget.
+const COLD_LAUNCH_INVENTORY_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// One full-timeout inventory read for a phone with no inventory in memory at
+/// all (the daemon just started). `None` means "not cold, or the cold read
+/// failed recently": the caller takes the normal short preflight. One cold read
+/// at a time; a waiter that finds the cache filled by it uses that list. The
+/// read caches its result even when the caller stopped waiting, so the next
+/// launch has it.
+async fn launch_inventory_cold<F>(
+    udid: &str,
+    budget: std::time::Duration,
+    read: F,
+) -> Option<Result<serde_json::Value, InventoryFailure>>
+where
+    F: FnOnce(String) -> Result<serde_json::Value, String> + Send + 'static,
+{
+    static COLD_READ: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static FAILED_AT: Mutex<Option<std::collections::HashMap<String, Instant>>> = Mutex::new(None);
+    let _one_at_a_time = COLD_READ.lock().await;
+    if let Some((_, body)) = crate::apps::cache_get_stale(udid) {
+        return Some(Ok(body));
+    }
+    if recover(FAILED_AT.lock()).get_or_insert_with(Default::default).get(udid)
+        .is_some_and(|at| at.elapsed() < COLD_LAUNCH_INVENTORY_RETRY)
+    {
+        return None;
+    }
+    let target = udid.to_string();
+    let job = tokio::task::spawn_blocking(move || {
+        let result = read(target.clone());
+        if let Ok(body) = &result {
+            crate::apps::cache_put(&target, body);
+        }
+        result
+    });
+    match tokio::time::timeout(budget, job).await {
+        Ok(Ok(Ok(body))) => Some(Ok(body)),
+        outcome => {
+            let reason = match outcome {
+                Ok(Ok(Err(reason))) => reason,
+                Ok(Err(_)) => "inventory worker failed".to_string(),
+                _ => "CoreDevice did not answer within the cold launch budget".to_string(),
+            };
+            tracing::warn!(reason, "launch preflight: first installed-app read for this phone failed");
+            recover(FAILED_AT.lock()).get_or_insert_with(Default::default)
+                .insert(udid.to_string(), Instant::now());
+            Some(Err(InventoryFailure::Unavailable(reason)))
+        }
+    }
+}
+
+/// The full (apps + device details) read the cold launch path waits for; it
+/// is what `/agent/apps` caches, so it never leaves a thinner body behind.
+fn cold_launch_inventory_read(udid: String) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "macos")]
+    return devicectl_installed_apps(Some(&udid), false)
+        .map(|(_, body)| body)
+        .map_err(|_| "CoreDevice inventory unavailable".to_string());
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = udid;
+        Err("devicectl is only available on macOS".to_string())
+    }
+}
+
 /// Validate explicit bundles against this target, never a different locally
 /// attached phone. Inventory is a preflight read, not a launch attempt.
 async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Result<(), Response> {
@@ -23597,27 +23671,39 @@ async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Res
         return Ok(());
     }
     let managed = state.managed_runner && state.simulator.is_none() && state.device_udid.is_some();
-    let inventory = match tokio::time::timeout(std::time::Duration::from_secs(if managed { 6 } else { 3 }),
-        launch_inventory(managed, |refresh| launch_inventory_read(state, refresh))).await {
-        Ok(Ok(body)) => body,
-        _ => {
-            // A cold CoreDevice read can take longer than the launch budget
-            // (an iPhone 13 needs ~6 s), which made every scheduled flow on a
-            // phone idle for more than the cache window fail at its first
-            // launch. Accept the last list this target reported, and refresh
-            // it in the background with the full timeout for the next launch.
-            if let Some(udid) = state.device_udid.clone().filter(|_| managed) {
-                spawn_launch_inventory_refresh(udid.clone());
-                if let Some((age, body)) = crate::apps::cache_get_stale(&udid) {
-                    if crate::app_lookup::installed_from_inventory(&body).iter().any(|app| app.bundle_id == bundle) {
-                        tracing::info!(bundle, age_secs = age.as_secs(),
-                            "launch preflight: CoreDevice did not answer in time; using the last inventory");
-                        return Ok(());
+    // Right after the daemon starts nothing about this phone is in memory, so
+    // the stale fallback below has nothing to offer: wait for one full read.
+    let cold = match state.device_udid.as_deref().filter(|_| managed) {
+        Some(udid) if crate::apps::cache_get_stale(udid).is_none() => {
+            launch_inventory_cold(udid, COLD_LAUNCH_INVENTORY_BUDGET, cold_launch_inventory_read).await
+        }
+        _ => None,
+    };
+    let inventory = match cold {
+        Some(Ok(body)) => body,
+        Some(Err(_)) => return Err(unavailable()),
+        None => match tokio::time::timeout(std::time::Duration::from_secs(if managed { 6 } else { 3 }),
+            launch_inventory(managed, |refresh| launch_inventory_read(state, refresh))).await {
+            Ok(Ok(body)) => body,
+            _ => {
+                // A cold CoreDevice read can take longer than the launch budget
+                // (an iPhone 13 needs ~6 s), which made every scheduled flow on a
+                // phone idle for more than the cache window fail at its first
+                // launch. Accept the last list this target reported, and refresh
+                // it in the background with the full timeout for the next launch.
+                if let Some(udid) = state.device_udid.clone().filter(|_| managed) {
+                    spawn_launch_inventory_refresh(udid.clone());
+                    if let Some((age, body)) = crate::apps::cache_get_stale(&udid) {
+                        if crate::app_lookup::installed_from_inventory(&body).iter().any(|app| app.bundle_id == bundle) {
+                            tracing::info!(bundle, age_secs = age.as_secs(),
+                                "launch preflight: CoreDevice did not answer in time; using the last inventory");
+                            return Ok(());
+                        }
                     }
                 }
+                return Err(unavailable());
             }
-            return Err(unavailable());
-        }
+        },
     };
     let installed = crate::app_lookup::installed_from_inventory(&inventory);
     if installed.iter().any(|app| app.bundle_id == bundle) { return Ok(()); }
@@ -35024,6 +35110,71 @@ mod tests {
             recover(state.runner_health.lock()).locked = Some(false);
             state.runner_actionable.store(true, Ordering::Release);
             assert!(recovery_launch_target(state,&launch).is_none());
+        });
+    }
+
+    #[test]
+    fn a_phone_never_read_waits_for_one_full_inventory_and_caches_it() {
+        block(async {
+            let udid = "synthetic-cold-inventory-ok";
+            let body = serde_json::json!({"apps":[{"bundle":"com.example.notes","name":"Notes"}]});
+            let read = body.clone();
+            let got = launch_inventory_cold(udid, std::time::Duration::from_secs(5), move |target| {
+                assert_eq!(target, "synthetic-cold-inventory-ok");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                Ok(read)
+            }).await;
+            assert_eq!(got.unwrap().ok(), Some(body.clone()));
+            assert_eq!(crate::apps::cache_get_stale(udid).map(|(_, b)| b), Some(body.clone()));
+            // Once a list exists the cold path reads nothing more.
+            let again = launch_inventory_cold(udid, std::time::Duration::from_secs(5),
+                |_| panic!("a phone with an inventory is not cold")).await;
+            assert_eq!(again.unwrap().ok(), Some(body));
+        });
+    }
+
+    #[test]
+    fn concurrent_cold_launches_read_the_phone_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let read = |_: String| {
+                READS.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Ok(serde_json::json!({"apps":[{"bundle":"com.example.notes","name":"Notes"}]}))
+            };
+            let budget = std::time::Duration::from_secs(5);
+            let (a, b) = tokio::join!(
+                launch_inventory_cold("synthetic-cold-inventory-race", budget, read),
+                launch_inventory_cold("synthetic-cold-inventory-race", budget, read),
+            );
+            assert!(a.unwrap().is_ok() && b.unwrap().is_ok());
+            assert_eq!(READS.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn a_failed_cold_read_is_unavailable_once_then_takes_the_short_preflight() {
+        block(async {
+            let udid = "synthetic-cold-inventory-fail";
+            let budget = std::time::Duration::from_secs(5);
+            let failed = launch_inventory_cold(udid, budget, |_| Err("no answer".to_string())).await;
+            assert!(matches!(failed, Some(Err(InventoryFailure::Unavailable(_)))));
+            assert!(crate::apps::cache_get_stale(udid).is_none());
+            let next = launch_inventory_cold(udid, budget,
+                |_| panic!("a phone whose cold read just failed must not wait again")).await;
+            assert!(next.is_none());
+            // A read slower than the budget fails the launch but still fills the
+            // cache for the next one.
+            let slow = "synthetic-cold-inventory-slow";
+            let timed_out = launch_inventory_cold(slow, std::time::Duration::from_millis(20), |_| {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                Ok(serde_json::json!({"apps":[{"bundle":"com.example.notes","name":"Notes"}]}))
+            }).await;
+            assert!(matches!(timed_out, Some(Err(_))));
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            assert!(crate::apps::cache_get_stale(slow).is_some());
         });
     }
 
