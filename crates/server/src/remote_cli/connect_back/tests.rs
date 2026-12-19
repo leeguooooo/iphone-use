@@ -98,7 +98,7 @@ fn official_relay_client_round_trip() {
                 get(|| async { Json(json!({"ok":true,"drivable":true})) }),
             )
             .route(
-                "/agent/action",
+                "/agent/actions",
                 post(move |h: HeaderMap, q: Uri, b: Bytes| async move {
                     assert!(authorized(&h, &expected));
                     assert_eq!(h["x-phone-owner-process"], "test-process");
@@ -141,6 +141,25 @@ fn official_relay_client_round_trip() {
                 .status(),
             404
         );
+        // The receiver must reject these before even checking for a phone.
+        for (method, path) in [
+            (Method::POST, "login"),
+            (Method::POST, "schedules"),
+            (Method::PATCH, "schedules/item"),
+            (Method::POST, "phone-daemon/pair"),
+            (Method::PUT, "app-notes"),
+            (Method::POST, "home-layout"),
+        ] {
+            assert_eq!(
+                c.request(method, format!("{root}/agent/{path}"))
+                    .bearer_auth(&agent)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                404
+            );
+        }
         assert!(attach(address, &id, &agent).await.is_err());
         assert_eq!(
             status()
@@ -153,7 +172,7 @@ fn official_relay_client_round_trip() {
             "offline"
         );
         assert_eq!(
-            c.post(format!("{root}/agent/action"))
+            c.post(format!("{root}/agent/actions"))
                 .bearer_auth(&agent)
                 .send()
                 .await
@@ -180,7 +199,7 @@ fn official_relay_client_round_trip() {
         .await
         .unwrap();
         let r = c
-            .post(format!("{root}/agent/action?check=1"))
+            .post(format!("{root}/agent/actions?check=1"))
             .bearer_auth(agent)
             .header("x-phone-owner", "test-session")
             .header("x-phone-owner-process", "test-process")
@@ -211,7 +230,7 @@ fn silent_open_link_replacement_fails_pending_command_without_replay() {
         s.send(Message::Text("ping".into())).await.unwrap();
         assert_eq!(s.next().await.unwrap().unwrap().to_text().unwrap(), "pong");
         let call = client()
-            .post(format!("{root}/agent/action"))
+            .post(format!("{root}/agent/actions"))
             .bearer_auth(&agent)
             .header("x-phone-owner-process", "sender")
             .send();

@@ -244,13 +244,6 @@ pub fn serve_embedded(options: EmbeddedOptions) -> Result<()> {
             cfg.host,
             cfg.port
         );
-        crate::schedules::start(
-            "127.0.0.1",
-            cfg.port,
-            cfg.agent_token.clone().or_else(|| cfg.password.clone()),
-            &instance.state_dir,
-            true,
-        );
         crate::keep_awake::spawn(state.clone());
         crate::lock_readiness::spawn(state.clone());
         // A manually paired Runner has no public relay URL or account
@@ -270,6 +263,15 @@ pub fn serve_embedded(options: EmbeddedOptions) -> Result<()> {
             spawn_registry_refresh_in_process();
             return axum::serve(listener, http::router(state)).await.context("axum serve");
         }
+        // Paired launches return above, before loading any scheduled jobs
+        // (including ones written by a previous draft or revoked pairing).
+        crate::schedules::start(
+            "127.0.0.1",
+            cfg.port,
+            cfg.agent_token.clone().or_else(|| cfg.password.clone()),
+            &instance.state_dir,
+            true,
+        );
         // The relay address is read on every dial so a `relay.json` dropped
         // later is picked up; the password is the daemon's for its lifetime,
         // so it decides here whether the relay runs at all.

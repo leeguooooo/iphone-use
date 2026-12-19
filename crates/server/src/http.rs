@@ -23069,6 +23069,8 @@ enum InventoryFailure {
     /// Several phones are connected and none is configured.
     TargetRequired(usize),
     Unavailable(String),
+    #[cfg(any(test, target_os = "ios"))]
+    Paired(&'static str),
 }
 
 impl InventoryFailure {
@@ -23078,6 +23080,8 @@ impl InventoryFailure {
                 "devicectl inventory needs an explicit target ({count} connected candidates); configure IPHONE_USE_UDID"
             ),
             Self::Unavailable(reason) => reason.clone(),
+            #[cfg(any(test, target_os = "ios"))]
+            Self::Paired(reason) => (*reason).into(),
         }
     }
 
@@ -23093,6 +23097,11 @@ impl InventoryFailure {
                     "hint": "configure IPHONE_USE_UDID (run setup-runner.sh) so the daemon knows which phone to ask",
                 }),
             ),
+            #[cfg(any(test, target_os = "ios"))]
+            Self::Paired(reason) => agent_apps_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"ok": false, "error": "apps_unavailable", "reason": reason, "hint": reason}),
+            ),
             Self::Unavailable(reason) => agent_apps_json(
                 StatusCode::SERVICE_UNAVAILABLE,
                 serde_json::json!({
@@ -23104,6 +23113,24 @@ impl InventoryFailure {
             ),
         }
     }
+}
+
+#[cfg(any(test, target_os = "ios"))]
+fn paired_app_snapshot(path: &std::path::Path, id: &str) -> Result<serde_json::Value, InventoryFailure> {
+    let bytes = crate::relay_client::connect_back::read_pairing(path)
+        .map_err(|_| InventoryFailure::Paired("Paired app list unavailable. Unlock the iPhone and retry."))?;
+    crate::apps::paired_inventory(&bytes, id)
+        .ok_or(InventoryFailure::Paired("Invalid paired app list. Refresh the pairing on the Mac."))
+}
+
+#[test]
+fn a_protected_app_list_suggests_unlock_before_repairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.json");
+    let reason = paired_app_snapshot(&path, "test").unwrap_err().reason();
+    assert!(reason.contains("Unlock") && !reason.contains("Mac"));
+    crate::runtime_dir::write_secret(dir.path(), "profile.json", b"{}").unwrap();
+    assert!(paired_app_snapshot(&path, "test").unwrap_err().reason().contains("Mac"));
 }
 
 /// The installed-app inventory body (`/agent/apps` contract), from the
@@ -23121,9 +23148,7 @@ async fn installed_inventory(
     #[cfg(target_os = "ios")]
     if let Some(path) = std::env::var_os("IPHONE_USE_PAIRED_INVENTORY") {
         let id = std::env::var("IPHONE_USE_PAIRED_ID").unwrap_or_default();
-        return crate::relay_client::connect_back::read_pairing(std::path::Path::new(&path)).ok()
-            .and_then(|data| crate::apps::paired_inventory(&data, &id))
-            .ok_or_else(|| InventoryFailure::Unavailable("refresh the pairing on the Mac".into()));
+        return paired_app_snapshot(std::path::Path::new(&path), &id);
     }
     // With a configured target the cache can answer before any CoreDevice
     // call; without one, the target is only known after detection.

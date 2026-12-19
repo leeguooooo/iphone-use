@@ -163,17 +163,34 @@ struct RunnerConnectBack: Codable {
 
   enum Failure: Error { case invalidPairing, missingDaemon, unavailable }
 
+  // Never reopen an earlier pairing's daemon data, even after an upgrade
+  // from a draft that supported persistent work. resolve validated the ID.
+  var statePath: String { "Library/Application Support/iphone-use/connect-back/\(id)" }
+
+  func prepareState(home: URL) throws -> URL {
+    let fm = FileManager.default
+    // Compare each component before using it as a parent. HOME itself may
+    // be a symlink (/var on iOS), and the final directory may not exist yet.
+    var folder = home.resolvingSymlinksInPath()
+    for part in statePath.split(separator: "/") {
+      folder.appendPathComponent(String(part), isDirectory: true)
+      if !fm.fileExists(atPath: folder.path) {
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      }
+      let info = try folder.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+      guard info.isSymbolicLink != true, info.isDirectory == true else { throw Failure.invalidPairing }
+    }
+    return folder
+  }
+
   func startEnvironment(home: URL) throws -> [String:String] {
     guard RunnerDaemon.linked, RunnerDaemon.connectBackIdle != nil else { throw Failure.missingDaemon }
-    // Keep the receiver's identity separate from any relay used by setup-app.
-    // Use the spelling of HOME seen by the daemon (on iOS /var can be a symlink).
     guard let rawHome = getenv("HOME") else { throw Failure.unavailable }
-    let path = String(cString: rawHome) + "/Library/Application Support/iphone-use/connect-back"
-    var folder = URL(fileURLWithPath: path, isDirectory: true)
+    let path = String(cString: rawHome) + "/" + statePath
     let fm = FileManager.default
-    try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    guard folder.resolvingSymlinksInPath().path == home.resolvingSymlinksInPath()
-      .appendingPathComponent("Library/Application Support/iphone-use/connect-back").path
+    var folder = try prepareState(home: home)
+    // Use the spelling of HOME seen by the daemon after verifying both paths.
+    guard URL(fileURLWithPath: path).resolvingSymlinksInPath().path == folder.path
     else { throw Failure.invalidPairing }
     var flags = URLResourceValues()
     flags.isExcludedFromBackup = true
@@ -184,7 +201,7 @@ struct RunnerConnectBack: Codable {
     #if os(iOS)
     try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: file.path)
     #endif
-    // Pair identity scopes the app snapshot only. It is never a CoreDevice UDID.
+    // Pair identity scopes private state and the app snapshot, never a CoreDevice UDID.
     guard setenv("IPHONE_USE_PAIRED_ID", id, 1) == 0,
           setenv("IPHONE_USE_PAIRED_INVENTORY", file.path, 1) == 0,
           setenv("IPHONE_USE_STATE_DIR", path, 1) == 0,
