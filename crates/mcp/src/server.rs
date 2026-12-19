@@ -1907,7 +1907,7 @@ impl PhoneHandler {
         description = "Read visible text using local Vision OCR without requesting the accessibility tree. Returns normalized coordinates, no image. Never infer action success from text alone."
     )]
     async fn phone_ocr(&self) -> CallToolResult {
-        match self.daemon.request_json(reqwest::Method::GET, "/agent/ocr", None).await {
+        match self.daemon.ocr().await {
             Ok(response) if response.ok() && response.json.as_ref().is_some_and(|v| v["rows"].is_array()) => {
                 let value = response.json.unwrap();
                 CallToolResult::success(vec![ContentBlock::text(value.to_string())])
@@ -1928,7 +1928,7 @@ impl PhoneHandler {
         }
         let mut previous: Option<(f64, f64, u64, u64)> = None;
         for _ in 0..2 {
-            let point = self.daemon.request_json(reqwest::Method::GET, "/agent/ocr", None).await
+            let point = self.daemon.ocr().await
                 .ok().filter(|r| r.ok()).and_then(|r| r.json)
                 .and_then(|v| ocr_tap_point(&v, &p.text));
             let Some((x,y,w,h)) = point else {

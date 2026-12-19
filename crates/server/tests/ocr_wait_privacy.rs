@@ -268,3 +268,52 @@ fn busy_ocr_refuses_wait_and_forced_elements_before_another_capture() {
         );
     });
 }
+
+#[test]
+fn standalone_ocr_waits_for_a_running_recognition_instead_of_answering_busy() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ocr = Ocr::new();
+    block(async {
+        let reservation = server::ocr::reserve_background().unwrap();
+        let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = captures.clone();
+        let png = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("fixtures/privacy.png"));
+        let runner = mock_runner(move |request, _| {
+            if request.contains("/screenshot") {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Some((Duration::ZERO, json!({"value":png}).to_string()));
+            }
+            Some((Duration::ZERO, responder(request)))
+        });
+        let state = build_state_with_runner(runner.url());
+        let read = tokio::spawn(server::http::router(state).oneshot(
+            Request::builder()
+                .uri("/agent/ocr")
+                .header("x-phone-owner", "wait-fixture")
+                .body(Body::empty())
+                .unwrap(),
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!read.is_finished(), "the read must wait for the running recognition");
+        assert_eq!(
+            captures.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no screenshot before the lane is free"
+        );
+        drop(reservation);
+        let response = tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the read finishes once the lane opens")
+            .unwrap()
+            .unwrap();
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rows"][0]["text"], "PRIVATE_BOARD", "{body}");
+    });
+}

@@ -126,6 +126,9 @@ fn launch_agent_env_as(label: &str, key: &str) -> Option<String> {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ELEMENTS_TIMEOUT: Duration = Duration::from_secs(45);
+/// `GET /agent/ocr`: a fresh capture plus up to 25 s of Vision (a cold start
+/// after idle), or a little more after waiting for a run already in flight.
+const OCR_TIMEOUT: Duration = Duration::from_secs(45);
 /// Only for a request that asks the daemon to OBSERVE after acting.
 ///
 /// Such a request costs the action deadline plus the observation budget, and
@@ -782,6 +785,11 @@ impl DaemonClient {
         body: Option<&serde_json::Value>,
     ) -> anyhow::Result<DaemonResponse> {
         self.request_json_within(method, path, body, REQUEST_TIMEOUT).await
+    }
+
+    /// `GET /agent/ocr` with the OCR deadline.
+    pub async fn ocr(&self) -> anyhow::Result<DaemonResponse> {
+        self.request_json_within(reqwest::Method::GET, "/agent/ocr", None, OCR_TIMEOUT).await
     }
 
     /// `POST /agent/input {"type":"install",…}`: [`Self::request_json`] with

@@ -25600,6 +25600,27 @@ fn parse_ocr_mode(raw: Option<&str>) -> Result<Option<OcrMode>, serde_json::Valu
 /// detached run keeps loading the models, and a retry then reads fast.
 const ELEMENTS_OCR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a standalone `/agent/ocr` read waits, the screenshot excluded:
+/// first for a recognition already running (usually an earlier cold run that
+/// outlived its caller), then for its own. Longer than the elements fallback,
+/// which must not hold a whole observation, but under the MCP client's
+/// `/agent/ocr` deadline (45 s) with room for the capture. Daemons under
+/// load answered `ocr_timeout` at 10 s on every first read after idle.
+const AGENT_OCR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// The least time an admitted `/agent/ocr` recognition gets after a long wait
+/// for the lane: the run before it has just warmed Vision.
+const AGENT_OCR_MIN_RUN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `agent_error` plus a retry hint for OCR reads that will work on retry.
+fn ocr_retry_error(status: StatusCode, error: &str, hint: String, retry_after_ms: u64) -> Response {
+    json_response(
+        status,
+        serde_json::json!({"ok": false, "error": error, "hint": hint,
+            "retry_safe": true, "retry_after_ms": retry_after_ms}),
+    )
+}
+
 /// When to retry after a read stopped waiting for a cold recognition.
 const OCR_WARMING_RETRY_MS: u64 = 15_000;
 
@@ -25637,9 +25658,11 @@ async fn agent_screen_text(State(state): State<Arc<AppState>>, headers: HeaderMa
     if let Some(refused) = auth_refusal(agent_auth(&state, &headers)) { return refused; }
     let generation = state.privacy_epoch.load(std::sync::atomic::Ordering::Acquire);
     let work = async {
-        let reservation = match crate::ocr::reserve_background() {
+        let deadline = tokio::time::Instant::now() + AGENT_OCR_TIMEOUT;
+        let reservation = match crate::ocr::reserve_background_within(AGENT_OCR_TIMEOUT).await {
             Ok(value) => value,
-            Err(_) => return agent_error(StatusCode::SERVICE_UNAVAILABLE, "ocr_busy", "A previous OCR read is still running."),
+            Err(error) => return ocr_retry_error(StatusCode::SERVICE_UNAVAILABLE, "ocr_busy",
+                format!("{error:#}"), OCR_WARMING_RETRY_MS),
         };
         let shot = agent_screenshot_capture(State(state.clone()), headers, Query(ScreenshotQuery {
             max_side: Some(OCR_MAX_SIDE), fresh: Some("1".into()), ..Default::default()
@@ -25654,10 +25677,13 @@ async fn agent_screen_text(State(state): State<Arc<AppState>>, headers: HeaderMa
         let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
         if h == 0 { return bad(); }
         let task = crate::ocr::recognize_background(reservation, png.to_vec(), 1.0);
-        match tokio::time::timeout(ELEMENTS_OCR_TIMEOUT, task).await {
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now()).max(AGENT_OCR_MIN_RUN);
+        match tokio::time::timeout(budget, task).await {
             Ok(Ok(rows)) => json_response(StatusCode::OK, normalized_ocr(rows, w, h)),
             Ok(Err(_)) => agent_error(StatusCode::SERVICE_UNAVAILABLE, "ocr_unavailable", "Local Vision OCR failed or is unavailable."),
-            Err(_) => agent_error(StatusCode::GATEWAY_TIMEOUT, "ocr_timeout", "Vision is still processing the image."),
+            Err(_) => ocr_retry_error(StatusCode::GATEWAY_TIMEOUT, "ocr_timeout", format!(
+                "Vision cold start: after sitting idle it loads its models first, which can take 20-46 s on a busy Mac. That recognition keeps running in the background; retry in about {} s and the read is fast.",
+                OCR_WARMING_RETRY_MS / 1000), OCR_WARMING_RETRY_MS),
         }
     };
     let result = unless_private(&state.private_until, &state.privacy_epoch, generation, work).await

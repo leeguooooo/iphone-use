@@ -104,6 +104,27 @@ fn reserve_on(lane: &std::sync::Arc<tokio::sync::Semaphore>) -> Result<Recogniti
     Ok(RecognitionReservation { _permit: permit })
 }
 
+/// Wait up to `wait` for the lane, then refuse like [`reserve_on`].
+async fn reserve_on_within(
+    lane: &std::sync::Arc<tokio::sync::Semaphore>,
+    wait: Duration,
+) -> Result<RecognitionReservation> {
+    match tokio::time::timeout(wait, lane.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(RecognitionReservation { _permit: permit }),
+        Ok(Err(_)) => bail!("OCR lane closed"),
+        Err(_) => reserve_on(lane),
+    }
+}
+
+/// Like [`reserve_background`], but waits up to `wait` for a running
+/// recognition to end instead of refusing at once. A cold run that outlived
+/// an earlier caller usually ends within seconds, and the run after it is
+/// warm, so a standalone OCR read waits rather than answering `ocr_busy`.
+pub async fn reserve_background_within(wait: Duration) -> Result<RecognitionReservation> {
+    let lane = BACKGROUND_LANE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
+    reserve_on_within(lane, wait).await
+}
+
 /// Refuse busy OCR before asking the phone for another screenshot.
 pub fn reserve_background() -> Result<RecognitionReservation> {
     let lane = BACKGROUND_LANE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
@@ -614,6 +635,33 @@ mod background_tests {
                 0,
                 "refused retries must never run later"
             );
+        });
+    }
+
+    #[test]
+    fn a_waiting_reservation_is_admitted_when_the_cold_run_ends_and_refused_after_its_wait() {
+        block_on(async {
+            let lane = Arc::new(tokio::sync::Semaphore::new(1));
+            let held = reserve_on(&lane).unwrap();
+            let refused = reserve_on_within(&lane, Duration::from_millis(50)).await;
+            assert!(refused
+                .err()
+                .expect("a held lane refuses after the wait")
+                .to_string()
+                .contains("already recognizing"));
+            let waiter = tokio::spawn({
+                let lane = lane.clone();
+                async move { reserve_on_within(&lane, Duration::from_secs(5)).await.map(|_| ()) }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!waiter.is_finished(), "the waiter must not jump the running recognition");
+            drop(held);
+            tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("admitted once the lane opens")
+                .unwrap()
+                .unwrap();
+            assert_eq!(lane.available_permits(), 1, "the admitted waiter released its permit");
         });
     }
 
