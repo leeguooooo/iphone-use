@@ -78,6 +78,13 @@ pub extern "C" fn ipu_daemon_start_runner(
     )
 }
 
+/// Queried only by a manually paired Runner. Local daemon polling, status
+/// checks and relay keepalives cannot extend the five-minute window.
+#[no_mangle]
+pub extern "C" fn ipu_daemon_connect_back_idle() -> i32 {
+    i32::from(server::relay_client::connect_back::idle())
+}
+
 // Both C entry points preserve the existing seven argument ABI; the host role
 // is set by the entry point, not by a file from the public Documents directory.
 #[allow(clippy::too_many_arguments)]

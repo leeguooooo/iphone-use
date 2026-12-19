@@ -35,12 +35,13 @@ final class RunnerMJPEGServer {
     init(_ connection: NWConnection) { self.connection = connection }
   }
 
-  init(port: UInt16, auth: RunnerAuth) throws {
+  init(port: UInt16, auth: RunnerAuth, loopbackOnly: Bool = false) throws {
     self.auth = auth
     guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
       throw RunnerError.invalidArgument("invalid MJPEG port \(port)")
     }
     let parameters = NWParameters.tcp
+    if loopbackOnly { parameters.requiredInterfaceType = .loopback }
     parameters.allowLocalEndpointReuse = true
     listener = try NWListener(using: parameters, on: endpointPort)
   }

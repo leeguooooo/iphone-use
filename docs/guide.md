@@ -1355,3 +1355,34 @@ user's consent) when the API misleads them, and to send flow problems to the
 ## License
 
 [PolyForm Shield 1.0.0](../LICENSE). This project is source-available. Non-competing use, modification and distribution are permitted subject to the license; using the software to provide a competing product or service, including a free one, is prohibited. See [licensing scope and third-party notices](../LICENSING.md).
+
+## Connect back to your Mac over the Internet (experimental)
+
+Use the same signed Runner for ordinary USB/Wi-Fi launches and for manual launches away from the Mac. Build the Runner with the embedded daemon and install matching `iphone-use` and `iphone-use-mcp` executables side by side. Keep the Mac awake. This mode needs no VPS.
+
+1. Use a stable HTTPS hostname you control with WebSocket upgrades. Avoid temporary tunnel names that can be reassigned. Forward only `/t/<32 lowercase hex digits>` to `http://127.0.0.1:44430`. Treat the TLS terminator as a controller. It can read traffic, send actions and forge replies on an established connection. It could even keep its side of the socket open after the Runner exits. Disable sensitive logging and rate-limit upgrades there. Never publish the local agent port 44431.
+2. With the unlocked phone paired and reachable via Apple device services, stop the running Runner. Use a dedicated instance and the full installed UI test bundle identifier.
+
+```sh
+iphone-use remote --instance remote-mac connect-back pair --url https://phone.example.org --device "$UDID" --bundle-id "$RUNNER_BUNDLE_ID"
+iphone-use remote --instance remote-mac connect-back serve
+```
+
+3. Leave the receiver running. Open the Runner icon on the unlocked phone, grant network access if prompted, then start the following command as your MCP client's stdio server.
+
+```sh
+iphone-use remote --instance remote-mac connect-back mcp
+```
+
+Check `phone_status` for `drivable` and read the screen before acting. Inspect the result after a dropped reply. The receiver never replays an action. A truncated response has an unknown outcome and requires a readback. It buffers finite replies up to 32 MiB. Multipart streams and invalid or oversized replies cancel only that request. Operation deadlines come from the caller.
+
+The receiver and the phone both check an explicit method and route list. Use this path for interactive work such as app lookup, reading the screen, input and releasing control. Use a direct connection for login, account or daemon pairing, saved flow and app-note writes, home layout changes and all schedule commands, including enable/disable (PATCH). A paired launch does not start the scheduler. Each new enrollment has a separate state directory and cannot pick up jobs from an earlier pairing. Revoking access cannot undo actions already delivered to apps.
+
+A host launch with a Runner token keeps the existing direct path. Quit the active Runner before switching. Manual sessions expire after five idle minutes unless a daemon hold is in effect. Clearing or expiring a hold restores normal idle checks. Only paired agent requests other than status checks count as activity. Tunnel pings and background daemon polling do not reset the clock. After a locked redial, unlock the phone to let the Runner read the protected enrollment again. A stopped Runner must be opened locally. Signing and renewal still require local setup.
+
+### Pairing and revocation
+
+- Keep the CLI, embedded daemon and Runner on matching builds. Each successful `pair` replaces the enrollment ID, tunnel key and Mac MCP bearer. Restart the receiver and MCP, then reopen the Runner. A fresh challenge verifies the phone on each connection before it can replace the previous socket. The upgrade uses a derived token, so a recorded upgrade alone cannot open a fresh session. Drafts before 037c3d28 sent the key through the TLS endpoint. Treat that key as exposed until re-pairing or revocation. Re-pair when upgrading. The Mac bearer stays on the Mac. The phone accepts only `/agent/` requests on this path and adds its own per-launch loopback credential.
+- The `paired_snapshot` list only supports app lookup. Pair again locally to update names. Remote refresh reloads the saved list. Launching by explicit bundle ID on iOS does not consult the list, so a newly installed app can launch before the next pair. Live Apple device services still need a local connection.
+- To unpair, stop the receiver, quit the Runner, connect locally and run `iphone-use remote --instance remote-mac connect-back forget`. The phone enrollment is cleared first. A failed transfer preserves the Mac pairing. Pair and forget operations are serialized across instances for the same Mac user. The Mac checks the current enrollment before clearing it. Coordinate handoffs across different Macs or users. The file check and the device write are separate operations. If interrupted after a device write, pair again to restore both copies, or finish revoking the Mac copy with `forget --local`.
+- If the phone is lost or unavailable, use `iphone-use remote --instance remote-mac connect-back forget --local`. This revokes the Mac side without contacting the device. The running receiver checks for replacement or removal every second and stops. The device copy remains. Closing a separate compromised TLS endpoint or disabling its route is still necessary. Clear the old enrollment locally when the phone is available again.

@@ -1217,5 +1217,64 @@ do {
   check(TypedTextCheck.landed(typed: "", before: "x", after: "x"), "nothing to type")
 }
 
+// Only explicit, private enrollment enables icon launches. Direct sessions
+// must ignore even a corrupt pairing, including an empty supplied token.
+do {
+  let fm = FileManager.default
+  let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? fm.removeItem(at: home) }
+  let file = home.appendingPathComponent(RunnerConnectBack.importPath)
+  try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+  let id = String(repeating: "a", count: 32)
+  let key = String(repeating: "b", count: 64)
+  func writePair(_ origin: String) throws {
+    let profile = RunnerConnectBack(origin: origin, id: id, key: key)
+    try JSONEncoder().encode(profile).write(to: file)
+  }
+  check(try RunnerConnectBack.resolve([:], home: home) == nil, "unpaired runner")
+  try writePair("https://receiver.example")
+  check(try RunnerConnectBack.resolve([:], home: home)?.id == id, "manual start selects the paired receiver")
+  let first = RunnerConnectBack(origin: "https://receiver.example", id: id, key: key)
+  let next = RunnerConnectBack(origin: first.origin, id: String(repeating: "c", count: 32), key: key)
+  check(first.statePath != next.statePath, "each enrollment has its own daemon state")
+  let firstState = try first.prepareState(home: home)
+  let nextState = try next.prepareState(home: home)
+  let jobs = "schedules.json"
+  try Data("fixture".utf8).write(to: firstState.appendingPathComponent(jobs))
+  try Data("legacy".utf8).write(to: firstState.deletingLastPathComponent().appendingPathComponent(jobs))
+  check(!fm.fileExists(atPath: nextState.appendingPathComponent(jobs).path), "never load earlier schedules")
+  let alias = home.appendingPathComponent("alias")
+  try fm.createSymbolicLink(at: alias, withDestinationURL: home)
+  check(try first.prepareState(home: alias).path == firstState.path, "resolve a symlinked HOME")
+  let redirect = RunnerConnectBack(origin: first.origin, id: String(repeating: "d", count: 32), key: key)
+  try fm.createSymbolicLink(at: home.appendingPathComponent(redirect.statePath), withDestinationURL: firstState)
+  check((try? redirect.prepareState(home: home)) == nil, "a new enrollment cannot redirect to another state")
+  check(try RunnerConnectBack.resolve(["IPU_RUNNER_TOKEN":key], home: home) == nil, "host launch wins")
+  for url in ["http://receiver.example", "https://name@receiver.example", "https://receiver.example/other"] {
+    try writePair(url)
+    check((try? RunnerConnectBack.resolve([:], home: home)) == nil, "invalid receiver")
+  }
+  try Data("broken".utf8).write(to: file)
+  check(try RunnerConnectBack.resolve(["IPU_RUNNER_TOKEN":""], home: home) == nil, "no fallback on malformed host token")
+  let legacy = home.appendingPathComponent("Library/Application Support/iphone-use/connect-back/relay-identity.json")
+  try fm.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
+  try Data("legacy".utf8).write(to: legacy)
+  try Data("{}".utf8).write(to: file)
+  check(try RunnerConnectBack.resolve([:], home: home) == nil, "unpaired again")
+  check(!fm.fileExists(atPath: legacy.path), "forget removes the old relay identity")
+  let redirected = home.appendingPathComponent("outside")
+  try Data("keep".utf8).write(to: redirected)
+  try fm.createSymbolicLink(at: legacy, withDestinationURL: redirected)
+  check((try? RunnerConnectBack.resolve([:], home: home)) == nil, "legacy symlink rejected")
+  check(try Data(contentsOf: redirected) == Data("keep".utf8), "cleanup never touches a symlink target")
+  try fm.removeItem(at: legacy)
+  try fm.removeItem(at: file)
+  let shared = home.appendingPathComponent("Documents")
+  try fm.createDirectory(at: shared, withIntermediateDirectories: true)
+  try fm.createSymbolicLink(at: file, withDestinationURL: shared.appendingPathComponent("pair.json"))
+  try writePair("https://receiver.example")
+  check((try? RunnerConnectBack.resolve([:], home: home)) == nil, "never pair from shared Documents")
+}
+
 print(failures == 0 ? "unit check: \(checks) checks passed" : "unit check: \(failures) of \(checks) checks FAILED")
 exit(failures == 0 ? 0 : 1)

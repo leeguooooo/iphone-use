@@ -244,6 +244,27 @@ pub fn serve_embedded(options: EmbeddedOptions) -> Result<()> {
             cfg.host,
             cfg.port
         );
+        crate::keep_awake::spawn(state.clone());
+        crate::lock_readiness::spawn(state.clone());
+        // A manually paired Runner has no public relay URL or account
+        // fallback. Never pass its protected enrollment to load_identity.
+        if let (EmbeddedHost::Runner, Some(file)) =
+            (options.host_kind, std::env::var_os("IPHONE_USE_PAIRED_INVENTORY"))
+        {
+            let id = std::env::var("IPHONE_USE_PAIRED_ID").context("missing pairing id")?;
+            let origin = relay_url(None).context("missing pairing origin")?;
+            let token = cfg.agent_token.clone().context("missing local agent token")?;
+            anyhow::ensure!(cfg.host == "127.0.0.1" && origin.starts_with("https://")
+                && cfg.password.is_some(), "invalid paired Runner configuration");
+            if crate::account::relay_env() != crate::account::RelayEnv::Off {
+                crate::relay_client::connect_back::use_daemon_hold(state.hold_until.clone());
+                crate::relay_client::spawn_paired(origin, file.into(), id, cfg.port, token);
+            }
+            spawn_registry_refresh_in_process();
+            return axum::serve(listener, http::router(state)).await.context("axum serve");
+        }
+        // Paired launches return above, before loading any scheduled jobs
+        // (including ones written by a previous draft or revoked pairing).
         crate::schedules::start(
             "127.0.0.1",
             cfg.port,
@@ -251,8 +272,6 @@ pub fn serve_embedded(options: EmbeddedOptions) -> Result<()> {
             &instance.state_dir,
             true,
         );
-        crate::keep_awake::spawn(state.clone());
-        crate::lock_readiness::spawn(state.clone());
         // The relay address is read on every dial so a `relay.json` dropped
         // later is picked up; the password is the daemon's for its lifetime,
         // so it decides here whether the relay runs at all.
