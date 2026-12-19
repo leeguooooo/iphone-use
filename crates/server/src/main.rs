@@ -1278,7 +1278,8 @@ fn serve() -> Result<()> {
     run_server(cfg, state, dir)
 }
 
-/// Run the OCR warm-up once, shortly after start, in the background lane.
+/// Run the OCR warm-up once, shortly after start, outside the recognition
+/// lane: real reads never wait for it or answer busy because of it.
 /// Opt out with `IPHONE_USE_OCR_NO_PREWARM=1` (also off under `CI`). Daemons
 /// starting together take turns inside the helper, so only the first one
 /// compiles Vision's models; the others find them cached.
@@ -1425,7 +1426,7 @@ fn run_server(cfg: Config, state: Arc<AppState>, runtime_dir: std::path::PathBuf
         // second implementation of fetching and verification.
         spawn_flow_registry_refresh();
         // Pay Vision's model compile for OCR now rather than on an agent's
-        // first read (see `ocr::prewarm`).
+        // first read (see `ocr::prewarm`); it does not block real reads.
         spawn_ocr_prewarm();
         // Anonymous usage telemetry: a no-op unless a project token is set and
         // the user has not opted out (see `telemetry`, docs/telemetry.md).

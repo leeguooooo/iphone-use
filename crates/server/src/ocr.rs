@@ -184,11 +184,13 @@ pub async fn recognize_background(
     run_reserved(reservation, async move { recognize(&png, scale).await }).await
 }
 
-/// Recognize the helper's own rendered sample once, in the background lane,
-/// so the model compile a cold cache needs (see [`RUN_TIMEOUT`]) happens at
-/// daemon start instead of on an agent's first read. Waits for the lane
-/// rather than refusing; reads that arrive meanwhile wait or answer
-/// `ocr_busy` as for any running recognition. Does nothing (`Ok(None)`) off
+/// Recognize the helper's own rendered sample once, so the model compile a
+/// cold cache needs (see [`RUN_TIMEOUT`]) happens at daemon start instead of
+/// on an agent's first read. It does not take the recognition lane: a real
+/// read that arrives meanwhile runs at once and is never refused or made to
+/// wait for the warm-up (if the cache is cold, both may compile; the second
+/// finishes no later than it would have alone). Warm-ups of several daemons
+/// take turns on the helper's lock file. Does nothing (`Ok(None)`) off
 /// macOS, under a stand-in, or when this instance never compiled the helper
 /// (nobody used OCR here). Returns how long the warm run took.
 pub async fn prewarm() -> Result<Option<Duration>> {
@@ -207,13 +209,7 @@ async fn prewarm_in(state_dir: PathBuf) -> Result<Option<Duration>> {
     if !helper_paths(&state_dir).bin.is_file() {
         return Ok(None);
     }
-    let lane = BACKGROUND_LANE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
-    let permit = lane
-        .clone()
-        .acquire_owned()
-        .await
-        .context("OCR lane closed")?;
-    run_reserved(RecognitionReservation { _permit: permit }, async move {
+    tokio::spawn(async move {
         let helper = ensure_helper(&state_dir).await?;
         let started = std::time::Instant::now();
         let output = run_helper(&helper, std::ffi::OsStr::new(WARM_ARG)).await?;
@@ -227,6 +223,7 @@ async fn prewarm_in(state_dir: PathBuf) -> Result<Option<Duration>> {
         Ok(Some(started.elapsed()))
     })
     .await
+    .context("OCR warm-up task")?
 }
 
 /// The helper argument that recognizes its rendered sample instead of a file.
@@ -641,6 +638,55 @@ mod tests {
             !dir.path().join("bin").exists(),
             "no helper compiled for a warm-up"
         );
+    }
+
+    /// A warm-up in progress leaves the recognition lane free for real reads.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_warm_up_does_not_hold_the_recognition_lane() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = helper_paths(dir.path());
+        std::fs::create_dir_all(paths.bin.parent().unwrap()).unwrap();
+        let started = dir.path().join("started");
+        let release = dir.path().join("release");
+        std::fs::write(
+            &paths.bin,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = {WARM_ARG} ] || exit 2\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\necho '[]'\n",
+                started.display(),
+                release.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&paths.bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&paths.stamp, cache_key(SOURCE)).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let warm = tokio::spawn(prewarm_in(dir.path().to_path_buf()));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the fake helper started its warm-up");
+            let read = reserve_background_within(Duration::from_secs(2))
+                .await
+                .expect("a real read is admitted while the warm-up runs");
+            drop(read);
+            std::fs::write(&release, b"").unwrap();
+            let took = tokio::time::timeout(Duration::from_secs(10), warm)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(took.is_some(), "the warm-up ran");
+        });
     }
 
     /// Compiles the real helper and runs its warm-up (Vision, so macOS only;

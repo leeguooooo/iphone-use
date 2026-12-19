@@ -25622,6 +25622,18 @@ fn ocr_retry_error(status: StatusCode, error: &str, hint: String, retry_after_ms
     )
 }
 
+/// What is left of the `/agent/ocr` budget once the lane is admitted, at
+/// least [`AGENT_OCR_MIN_RUN`]. Taken before the screenshot, so a slow capture
+/// (up to `SCREENSHOT_DEADLINE`) does not shorten the recognition. The whole
+/// read then lasts at most 25 s (lane) + 20 s (capture) + 5 s, under the MCP
+/// client's 60 s `/agent/ocr` deadline.
+fn agent_ocr_recognition_budget(
+    deadline: tokio::time::Instant,
+    admitted_at: tokio::time::Instant,
+) -> std::time::Duration {
+    deadline.saturating_duration_since(admitted_at).max(AGENT_OCR_MIN_RUN)
+}
+
 /// When to retry after a read stopped waiting for a cold recognition.
 const OCR_WARMING_RETRY_MS: u64 = 15_000;
 
@@ -25665,6 +25677,9 @@ async fn agent_screen_text(State(state): State<Arc<AppState>>, headers: HeaderMa
             Err(error) => return ocr_retry_error(StatusCode::SERVICE_UNAVAILABLE, "ocr_busy",
                 format!("{error:#}"), OCR_WARMING_RETRY_MS),
         };
+        // Fixed before the capture: the screenshot has its own deadline and
+        // must not eat into the recognition's share.
+        let budget = agent_ocr_recognition_budget(deadline, tokio::time::Instant::now());
         let shot = agent_screenshot_capture(State(state.clone()), headers, Query(ScreenshotQuery {
             max_side: Some(OCR_MAX_SIDE), fresh: Some("1".into()), ..Default::default()
         })).await;
@@ -25678,7 +25693,6 @@ async fn agent_screen_text(State(state): State<Arc<AppState>>, headers: HeaderMa
         let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
         if h == 0 { return bad(); }
         let task = crate::ocr::recognize_background(reservation, png.to_vec(), 1.0);
-        let budget = deadline.saturating_duration_since(tokio::time::Instant::now()).max(AGENT_OCR_MIN_RUN);
         match tokio::time::timeout(budget, task).await {
             Ok(Ok(rows)) => json_response(StatusCode::OK, normalized_ocr(rows, w, h)),
             Ok(Err(_)) => agent_error(StatusCode::SERVICE_UNAVAILABLE, "ocr_unavailable", "Local Vision OCR failed or is unavailable."),
@@ -35998,6 +36012,23 @@ mod tests {
         ] {
             assert!(parse_location(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn agent_ocr_recognition_budget_is_fixed_before_the_capture_with_a_floor() {
+        let admitted = tokio::time::Instant::now();
+        let deadline = admitted + AGENT_OCR_TIMEOUT;
+        // Admitted at once: the whole 25 s, however long the capture takes after.
+        assert_eq!(agent_ocr_recognition_budget(deadline, admitted), AGENT_OCR_TIMEOUT);
+        // Admitted late (a long wait for the lane): never under the floor.
+        let late = admitted + AGENT_OCR_TIMEOUT - std::time::Duration::from_secs(1);
+        assert_eq!(agent_ocr_recognition_budget(deadline, late), AGENT_OCR_MIN_RUN);
+        let past = deadline + std::time::Duration::from_secs(3);
+        assert_eq!(agent_ocr_recognition_budget(deadline, past), AGENT_OCR_MIN_RUN);
+        // Worst case of the whole read stays under the MCP client's deadline:
+        // lane wait + capture + recognition (+ margin for the response).
+        let worst = AGENT_OCR_TIMEOUT + SCREENSHOT_DEADLINE + AGENT_OCR_MIN_RUN;
+        assert!(worst + std::time::Duration::from_secs(5) <= std::time::Duration::from_secs(60), "{worst:?}");
     }
 
     #[test]
