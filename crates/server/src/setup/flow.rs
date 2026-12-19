@@ -3504,11 +3504,25 @@ fn runner_status(url: &str, auth: &crate::runner_token::TokenSource) -> Option<O
 /// A minimal screen read through the runner's relay: 2xx with a tree, not an
 /// error envelope. The read is the root element only, but it still queues
 /// behind whatever the runner's main thread is doing, hence the budget.
+///
+/// A 409 `foreground_unproven` also counts as a working read: the runner
+/// answered and only could not prove the foreground app (an overlay, a
+/// split screen). Restarting it would not change that (#447).
 fn runner_reads(url: &str, auth: &crate::runner_token::TokenSource) -> bool {
     let Some((status, body)) = sys::runner_get(url, Duration::from_secs(15), auth) else {
         return false;
     };
-    status < 400 && read_body_ok(&body)
+    if status < 400 {
+        return read_body_ok(&body);
+    }
+    reqwest::StatusCode::from_u16(status).is_ok_and(|status| {
+        crate::runner::RunnerHttpError::from_body(
+            "GET /source (minimal)",
+            status,
+            &String::from_utf8_lossy(&body),
+        )
+        .foreground_unproven()
+    })
 }
 
 /// The runner at `status_url` refuses unsigned requests: an unsigned
@@ -4476,6 +4490,27 @@ mod tests {
             &format!("http://127.0.0.1:{healthy}/source?format=json"),
             &none
         ));
+    }
+
+    #[test]
+    fn a_foreground_refusal_is_a_working_read() {
+        // #447: the runner answered and only could not prove the app in
+        // front. Counting that as a failed read restarted a working runner.
+        let none = crate::runner_token::TokenSource::none();
+        let reads = |status, body| {
+            let port = canned_runner(status, body);
+            runner_reads(&format!("http://127.0.0.1:{port}/source?format=json"), &none)
+        };
+        assert!(reads(
+            409,
+            r#"{"value":{"error":"foreground_unproven","message":"distributed hits do not prove the foreground app"}}"#
+        ));
+        assert!(!reads(409, r#"{"value":{"error":"unknown error","message":"x"}}"#));
+        assert!(!reads(
+            500,
+            r#"{"value":{"error":"foreground_unproven","message":"x"}}"#
+        ));
+        assert!(!reads(409, "<html>"));
     }
 
     #[test]
