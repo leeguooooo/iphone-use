@@ -23568,6 +23568,13 @@ async fn validate_installed_launch_bundle(state: &AppState, bundle: &str) -> Res
         "outcome": "not_sent", "retry_safe": true, "installation_checked": false,
         "hint": "No launch was sent. Check the selected target and GET /agent/apps?refresh=1. This preflight did not open or dismiss Spotlight. If Spotlight was already open, verify the foreground before continuing."
     }));
+    // The daemon the runner hosts on the phone has no CoreDevice and no UDID to
+    // read an inventory with. Its own runner launches the bundle and reports a
+    // missing app, as every on-phone version before this preflight did; refusing
+    // here made every on-phone flow and schedule fail at its first launch_app.
+    if cfg!(target_os = "ios") {
+        return Ok(());
+    }
     if state.device_udid.is_none() && state.simulator.is_none() {
         return Err(unavailable());
     }
