@@ -769,7 +769,7 @@ IPHONE_USE_HOST=0.0.0.0 IPHONE_USE_PASSWORD=secret ./target/release/iphone-use s
 
 同一个已签名的 Runner 支持 USB、局域网直连和外出时手动回连。使用带内嵌守护进程的 Runner，把同版本的 `iphone-use` 与 `iphone-use-mcp` 放在同一目录。Mac 需要保持唤醒，无需 VPS。
 
-1. 准备支持 WebSocket 的可信 HTTPS 入口。只把 `/t/<32 位小写十六进制字符>` 转到 `http://127.0.0.1:44430`。终止 TLS 的服务能看到凭据和流量，应关闭敏感日志。切勿公开本地控制端口 44431。
+1. 准备支持 WebSocket 的可信 HTTPS 入口。只把 `/t/<32 位小写十六进制字符>` 转到 `http://127.0.0.1:44430`。终止 TLS 的服务可以看到流量，并在连接期间插入控制指令，完整操作手机。只使用可信服务，在入口限制升级请求频率并关闭敏感日志。切勿公开本地控制端口 44431。
 2. 手机解锁并通过 Apple 设备服务连接后，退出运行中的 Runner。使用独立实例和已安装测试包的完整标识符。
 
 ```sh
@@ -783,8 +783,13 @@ iphone-use remote --instance remote-mac connect-back serve
 iphone-use remote --instance remote-mac connect-back mcp
 ```
 
-启动画面无法证明连接可用。先用 `phone_status` 检查 `drivable`，再读取当前屏幕。断线时动作可能已执行，接收端不会重放。先检查界面再决定是否重试。手动会话空闲五分钟后结束，再次点图标即可重连。切换方式前先退出当前会话。Mac 带凭据启动时沿用原直连流程。
+先用 `phone_status` 检查 `drivable`，再读屏。断线时先检查操作结果，接收端不会重放动作。接收端支持最多 32 MiB 的有限响应。多段视频流、异常帧或超大响应只取消对应请求。操作超时由调用端决定。
 
-签名和更新仍走本地安装流程。公网无法唤醒已退出的 Runner 或续签过期的描述文件。应用数据丢失后需重新配对。解除配对时，先停止接收端并退出 Runner，恢复本地连接后运行 `iphone-use remote --instance remote-mac connect-back forget`，清除手机和 Mac 上的配对信息。
+切换方式前先退出运行中的 Runner。主机带凭据启动时沿用原直连方式。手动会话空闲五分钟后结束。只有回连的实际操作或读取能延长会话，状态查询、心跳和守护进程内部轮询都不计入。锁屏时重连可能暂时无法读取受保护的配对文件，解锁后可再次读到原配对。公网无法唤醒已退出的 Runner，签名和更新仍走本地安装流程。
 
-配对会将当时已安装的应用清单同步到 Runner 私有目录，供手机端执行原有的应用查找和启动检查。清单来源标记为 `paired_snapshot`，时间为配对时间。安装、卸载或更名后，在本地重复原配对命令即可更新。远程刷新只会重读已保存的清单。依赖 Apple 设备服务实时通信的操作仍需本地连接。
+### 配对和撤销
+
+- 命令行、内嵌守护进程和 Runner 使用配套版本。每次成功配对都会更换设备配对标识、隧道凭据和 Mac 的 MCP 凭据。重启接收端和 MCP，再打开 Runner。Mac 的控制凭据只在本机使用，手机端只接收 `/agent/` 请求，并在本机加入每次启动新生成的控制凭据。
+- `paired_snapshot` 清单仅供应用查找。需要更新名称时在本地重新配对，远程刷新只会重读原清单。在 iOS 上使用完整应用标识启动时跳过清单检查，新装应用也可以直接尝试启动。依赖实时 Apple 设备服务的功能仍需本地连接。
+- 正常解除配对时，先停止接收端、退出 Runner 并连回本地，再运行 `iphone-use remote --instance remote-mac connect-back forget`。先清空手机配对，再撤销 Mac 配对。手机写入失败会保留 Mac 原配对。
+- 手机丢失或无法连接时，用 `iphone-use remote --instance remote-mac connect-back forget --local` 单独撤销 Mac 配对。运行中的接收端每秒检查一次，发现配对更换或消失就会退出。手机上的副本仍然存在。如果 TLS 入口也失去信任，还需单独关闭入口或路由。取回手机后在本地清除旧配对。

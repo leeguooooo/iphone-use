@@ -14,10 +14,13 @@ use clap::Subcommand;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use server::runtime_dir;
+use server::{
+    relay_client::connect_back::{HEADERS, allowed},
+    runtime_dir,
+};
 use std::{
-    collections::HashMap,
-    net::Ipv4Addr,
+    collections::{HashMap, VecDeque},
+    net::{IpAddr, Ipv4Addr},
     os::unix::{fs::DirBuilderExt, process::CommandExt},
     path::Path,
     process::Command,
@@ -56,8 +59,12 @@ pub enum Action {
         #[arg(long)]
         bundle_id: String,
     },
-    /// Stop the receiver first. Disable manual launches on the paired phone.
-    Forget,
+    /// Revoke this pairing and clear the enrollment on a locally reachable phone.
+    Forget {
+        /// Revoke on this Mac only, even if the phone is lost or offline.
+        #[arg(long)]
+        local: bool,
+    },
     /// Listen on loopback. Publish only the tunnel port through a trusted HTTPS tunnel.
     Serve {
         #[arg(long, default_value_t = 44430)]
@@ -82,7 +89,7 @@ struct Pairing {
     #[serde(flatten)]
     phone: Phone,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Phone {
     origin: String,
     id: String,
@@ -144,6 +151,12 @@ impl Pairing {
         Ok(())
     }
 
+    // The local MCP bearer belongs to the Mac. Do not include it in the
+    // enrollment or in any request frame. The Runner makes its own at launch.
+    fn enrollment(&self, inventory: Value) -> Value {
+        json!({"origin":self.phone.origin, "id":self.phone.id, "key":self.phone.key, "inventory":inventory})
+    }
+
     fn transfer(&self, forget: bool) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let bytes = if forget {
@@ -171,6 +184,8 @@ impl Pairing {
                 "could not read apps from the selected phone"
             );
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            // The inventory schema calls its cache key "udid". Scope this
+            // snapshot to the enrollment without disclosing a hardware UDID.
             let mut inventory = server::apps::from_devicectl(
                 &self.phone.id,
                 std::str::from_utf8(&output.stdout)?,
@@ -179,9 +194,7 @@ impl Pairing {
             )
             .map_err(|_| anyhow::anyhow!("invalid device inventory"))?;
             inventory["source"] = json!("paired_snapshot");
-            let mut enrollment = serde_json::to_value(&self.phone)?;
-            enrollment["inventory"] = inventory;
-            let bytes = serde_json::to_vec(&enrollment)?;
+            let bytes = serde_json::to_vec(&self.enrollment(inventory))?;
             ensure!(
                 bytes.len() <= 4 * 1024 * 1024,
                 "pairing with inventory too large"
@@ -189,31 +202,99 @@ impl Pairing {
             bytes
         };
         runtime_dir::write_secret(temp.path(), FILE, &bytes)?;
-        let status = Command::new("xcrun")
-            .args([
-                "devicectl",
-                "device",
-                "copy",
-                "to",
-                "--quiet",
-                "--timeout",
-                "45",
-                "--device",
-                &self.device,
-                "--domain-type",
-                "appDataContainer",
-                "--domain-identifier",
-                &self.bundle_id,
-                "--source",
-            ])
-            .arg(temp.path().join(FILE))
-            .args(["--destination", IMPORT])
-            .status()?;
+        let copy = |destination: &str| {
+            Command::new("xcrun")
+                .args([
+                    "devicectl",
+                    "device",
+                    "copy",
+                    "to",
+                    "--quiet",
+                    "--timeout",
+                    "45",
+                    "--device",
+                    &self.device,
+                    "--domain-type",
+                    "appDataContainer",
+                    "--domain-identifier",
+                    &self.bundle_id,
+                    "--source",
+                ])
+                .arg(temp.path().join(FILE))
+                .args(["--destination", destination])
+                .output()
+        };
         ensure!(
-            status.success(),
+            copy(IMPORT)?.status.success(),
             "device transfer failed; check pairing, unlock the phone and verify its Runner bundle ID"
         );
+        // Older draft Runners made a second copy. Invalidate its contents,
+        // even if that build is still installed. New builds remove the file
+        // on the next manual start. A never-opened app may lack this folder.
+        if forget
+            && !copy("Library/Application Support/iphone-use/connect-back/relay-identity.json")
+                .is_ok_and(|out| out.status.success())
+        {
+            eprintln!(
+                "Could not overwrite the legacy identity if present. Open the updated Runner once to clean it up."
+            );
+        }
         Ok(())
+    }
+}
+
+fn pair(
+    dir: &Path,
+    origin: String,
+    device: String,
+    bundle_id: String,
+    deliver: impl FnOnce(&Pairing) -> Result<()>,
+) -> Result<()> {
+    if dir.join(FILE).try_exists()? {
+        let old = load(dir)?;
+        ensure!(
+            old.device == device && old.bundle_id == bundle_id && old.phone.origin == origin,
+            "forget the old pairing before changing the phone or origin"
+        );
+    }
+    let next = Pairing {
+        device,
+        bundle_id,
+        phone: Phone {
+            origin,
+            id: random(16)?,
+            key: random(32)?,
+            agent: random(32)?,
+        },
+    };
+    next.validate()?;
+    // Prepare the replacement first. A failed inventory read or device
+    // transfer must not destroy the working Mac pairing.
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(staged.as_file_mut(), &next)?;
+    staged.as_file().sync_all()?;
+    deliver(&next)?;
+    staged
+        .persist(dir.join(FILE))
+        .context("phone updated but Mac commit failed, pair again")?;
+    Ok(())
+}
+
+fn forget(dir: &Path, local: bool, clear: impl FnOnce(&Pairing) -> Result<()>) -> Result<()> {
+    if local {
+        eprintln!("Revoking on this Mac only. The phone's enrollment remains on the device.");
+    } else {
+        clear(&load(dir)?)?;
+    }
+    std::fs::remove_file(dir.join(FILE)).context("remove Mac pairing")?;
+    Ok(())
+}
+
+// An already running receiver must not continue using a revoked in-memory
+// credential. A new pair also requires a fresh receiver and MCP session.
+async fn revoked(dir: &Path, expected: &Phone) {
+    while load(dir).is_ok_and(|p| p.phone == *expected) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -232,38 +313,14 @@ pub fn run(target: &Target, action: Action) -> Result<i32> {
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)?;
-            let pair = if dir.join(FILE).try_exists()? {
-                let p = load(dir)?;
-                ensure!(
-                    p.device == device && p.bundle_id == bundle_id && p.phone.origin == origin,
-                    "forget the old pairing before changing the phone or origin"
-                );
-                p
-            } else {
-                let p = Pairing {
-                    device,
-                    bundle_id,
-                    phone: Phone {
-                        origin,
-                        id: random(16)?,
-                        key: random(32)?,
-                        agent: random(32)?,
-                    },
-                };
-                p.validate()?;
-                runtime_dir::write_secret(dir, FILE, &serde_json::to_vec(&p)?)?;
-                p
-            };
-            pair.transfer(false)?;
-            println!("Paired. Stop any local Runner before opening the Runner icon on the phone.");
-        }
-        Action::Forget => {
-            let p = load(dir)?;
-            p.transfer(true)?;
-            std::fs::remove_file(dir.join(FILE))?;
+            pair(dir, origin, device, bundle_id, |p| p.transfer(false))?;
             println!(
-                "Pairing cleared. Quit an active Runner on the phone to end the current session."
+                "Paired with fresh credentials. Restart the receiver and MCP, then open the Runner."
             );
+        }
+        Action::Forget { local } => {
+            forget(dir, local, |p| p.transfer(true))?;
+            println!("Mac pairing revoked. Quit any running Runner to end its current session.");
         }
         Action::Serve {
             tunnel_port,
@@ -278,7 +335,13 @@ pub fn run(target: &Target, action: Action) -> Result<i32> {
                 let tunnel = TcpListener::bind((Ipv4Addr::LOCALHOST, tunnel_port)).await?;
                 let agent = TcpListener::bind((Ipv4Addr::LOCALHOST, agent_port)).await?;
                 eprintln!("Connect-back ready. Forward only port {tunnel_port} from {}. Local agent port: {agent_port}.",pair.phone.origin);
-                serve(tunnel,agent,pair.phone).await
+                tokio::select! {
+                    result = serve(tunnel, agent, pair.phone.clone()) => result,
+                    () = revoked(dir, &pair.phone) => {
+                        eprintln!("Pairing changed or unavailable. Stopping the receiver.");
+                        Ok(())
+                    }
+                }
             })?;
         }
         Action::Mcp { agent_port, label } => {
@@ -334,21 +397,51 @@ async fn serve(tunnel: TcpListener, agent: TcpListener, phone: Phone) -> Result<
 }
 
 async fn accept_phones(tunnel: TcpListener, state: Arc<Receiver>) -> Result<()> {
-    let handshakes = Arc::new(Semaphore::new(16));
+    // A reverse proxy can map every user to the same loopback IP. Bound
+    // pending upgrades per TCP peer, evicting its oldest incomplete handshake
+    // so a fresh dial never has to wait for a whole batch of idle sockets.
+    // Only the trusted front end can enforce limits per actual network client.
+    const PER_PEER: usize = 8;
+    const TOTAL: usize = 32;
+    let mut pending: VecDeque<(IpAddr, tokio::task::AbortHandle)> = VecDeque::new();
     loop {
-        let (stream, _) = tunnel.accept().await?;
-        let Ok(permit) = handshakes.clone().try_acquire_owned() else {
-            continue;
+        let (stream, peer) = match tunnel.accept().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("Tunnel accept failed ({:?}), retrying", err.kind());
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
         };
-        let state = state.clone();
-        tokio::spawn(async move {
-            if let Ok(Ok(socket)) =
-                timeout(Duration::from_secs(8), handshake(stream, &state.phone)).await
+        pending.retain(|(_, task)| !task.is_finished());
+        let ip = peer.ip();
+        let same = |(other, _): &(IpAddr, tokio::task::AbortHandle)| *other == ip;
+        if pending.iter().filter(|p| same(p)).count() >= PER_PEER {
+            if let Some((_, old)) = pending
+                .iter()
+                .position(same)
+                .and_then(|i| pending.remove(i))
             {
-                drop(permit);
-                state.attach(socket).await;
+                old.abort();
+            }
+        } else if pending.len() >= TOTAL {
+            if let Some((_, old)) = pending.pop_front() {
+                old.abort();
+            }
+        }
+        let state = state.clone();
+        let task = tokio::spawn(async move {
+            // The callback checks target, Origin and bearer before the 101.
+            if let Ok(Ok(socket)) =
+                timeout(Duration::from_secs(3), handshake(stream, &state.phone)).await
+            {
+                // Never evict an authenticated session as a pending handshake.
+                tokio::spawn(async move {
+                    state.attach(socket).await;
+                });
             }
         });
+        pending.push_back((ip, task.abort_handle()));
     }
 }
 
@@ -357,7 +450,8 @@ async fn handshake(stream: TcpStream, phone: &Phone) -> Result<WebSocketStream<T
     // tungstenite fixes the error type of the handshake callback.
     #[allow(clippy::result_large_err)]
     let callback = |q: &Request, response: Upgrade| {
-        if q.uri().path_and_query().map(|p| p.as_str()) != Some(path.as_str())
+        if q.uri().authority().is_some()
+            || q.uri().path_and_query().map(|p| p.as_str()) != Some(path.as_str())
             || q.headers().contains_key(header::ORIGIN)
             || !authorized(q.headers(), &phone.key)
         {
@@ -414,14 +508,10 @@ async fn forward(
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if !uri.path().starts_with("/agent/")
-        || uri.path().contains("..")
-        || uri.path().contains('%')
-        || !matches!(
-            method,
-            Method::GET | Method::POST | Method::PUT | Method::DELETE
-        )
-    {
+    let Some(target) = uri.path_and_query() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if uri.authority().is_some() || !allowed(method.as_str(), target.as_str()) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(link) = state.link.borrow().clone() else {
@@ -438,37 +528,30 @@ async fn forward(
     let Ok(_slot) = state.slots.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let h: Vec<_> = [
-        "authorization",
-        "content-type",
-        "accept",
-        "x-phone-owner",
-        "x-phone-control",
-        "x-agent-call",
-        "x-agent-run",
-        "x-phone-flow-run",
-    ]
-    .iter()
-    .filter_map(|k| Some([*k, headers.get(*k)?.to_str().ok()?]))
-    .collect();
+    let h: Vec<_> = HEADERS
+        .iter()
+        .filter_map(|k| Some([*k, headers.get(*k)?.to_str().ok()?]))
+        .collect();
     let request = json!({
-        "t": "req", "p": uri.path_and_query().unwrap().as_str(),
+        "t": "req", "p": target.as_str(),
         "m": method.as_str(), "h": h, "b": STANDARD.encode(body)
     });
     let (reply, wait) = oneshot::channel();
     if link.try_send(Call { request, reply }).is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    match timeout(Duration::from_secs(150), wait).await {
-        Ok(Ok(response)) => response,
-        _ => (
-            StatusCode::BAD_GATEWAY,
-            Json(
-                json!({"error":"connection_interrupted","outcome":"unknown","retry_allowed":false}),
-            ),
-        )
-            .into_response(),
-    }
+    // The MCP caller sets operation-specific deadlines. Dropping the HTTP
+    // request closes the one-shot, which the relay turns into a cancel.
+    wait.await
+        .unwrap_or_else(|_| interrupted("connection_interrupted"))
+}
+
+fn interrupted(reason: &str) -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"error":reason,"outcome":"unknown","retry_allowed":false})),
+    )
+        .into_response()
 }
 
 struct Pending {
@@ -520,63 +603,94 @@ fn cancelled(pending: &HashMap<u32, Pending>) -> Option<u32> {
         .find_map(|(id, p)| p.reply.is_closed().then_some(*id))
 }
 
-// Same framing as relay/src/index.ts. Only acknowledge bytes we accepted.
-// Late replies for a cancelled request never belong to a newer call.
+// Framing follows relay/src/index.ts. Only transport failure or silence
+// ends the socket. A bad response with a known ID cancels just that call.
+fn cancel(pending: &mut HashMap<u32, Pending>, id: u32, reason: &str) -> Option<String> {
+    let call = pending.remove(&id)?;
+    let _ = call.reply.send(interrupted(reason));
+    Some(json!({"t":"cancel", "id":id}).to_string())
+}
+
+fn response_head(f: &Value) -> Option<axum::http::response::Builder> {
+    let status = StatusCode::from_u16(f["s"].as_u64()?.try_into().ok()?).ok()?;
+    if status.is_informational() || status.is_redirection() {
+        return None;
+    }
+    let mut head = Response::builder().status(status);
+    for pair in f["h"].as_array().into_iter().flatten() {
+        if let (Some(name @ ("content-type" | "retry-after")), Some(value)) =
+            (pair[0].as_str(), pair[1].as_str())
+        {
+            // The MCP bridge returns finite bodies. Do not collect an
+            // indefinite video stream into its bounded response buffer.
+            if name == "content-type" && value.to_ascii_lowercase().starts_with("multipart/") {
+                return None;
+            }
+            head = head.header(name, value);
+            head.headers_ref()?;
+        }
+    }
+    Some(head)
+}
+
 fn receive(pending: &mut HashMap<u32, Pending>, msg: Message) -> Result<Option<String>> {
-    match msg {
-        Message::Text(line) if line == "ping" => return Ok(Some("pong".into())),
+    Ok(match msg {
+        Message::Text(line) if line == "ping" => Some("pong".into()),
         Message::Text(line) => {
-            let f: Value = serde_json::from_str(&line)?;
-            let id: u32 = serde_json::from_value(f["id"].clone())?;
+            let Ok(f) = serde_json::from_str::<Value>(&line) else {
+                return Ok(None);
+            };
+            let Some(id) = f["id"].as_u64().and_then(|id| u32::try_from(id).ok()) else {
+                return Ok(None);
+            };
             let Some(p) = pending.get_mut(&id) else {
                 return Ok(None);
             };
             match f["t"].as_str() {
                 Some("res") if p.head.is_none() => {
-                    let status = StatusCode::from_u16(serde_json::from_value(f["s"].clone())?)?;
-                    ensure!(
-                        !status.is_informational() && !status.is_redirection(),
-                        "invalid status"
-                    );
-                    let mut head = Response::builder().status(status);
-                    for pair in f["h"].as_array().into_iter().flatten() {
-                        if let (Some(name @ ("content-type" | "retry-after")), Some(value)) =
-                            (pair[0].as_str(), pair[1].as_str())
-                        {
-                            head = head.header(name, value);
-                        }
+                    p.head = response_head(&f);
+                    if p.head.is_none() {
+                        cancel(pending, id, "unsupported_relay_response")
+                    } else {
+                        None
                     }
-                    p.head = Some(head);
                 }
-                Some("end") => {
-                    let p = pending.remove(&id).unwrap();
-                    let response = p
-                        .head
-                        .context("missing headers")?
-                        .body(axum::body::Body::from(p.body))?;
-                    let _ = p.reply.send(response);
+                Some("end") if p.head.is_some() => {
+                    let response = p.head.take().and_then(|head| {
+                        head.body(axum::body::Body::from(std::mem::take(&mut p.body)))
+                            .ok()
+                    });
+                    if let Some(response) = response {
+                        if let Some(done) = pending.remove(&id) {
+                            let _ = done.reply.send(response);
+                        }
+                        None
+                    } else {
+                        cancel(pending, id, "invalid_relay_response")
+                    }
                 }
-                _ => bail!("invalid response frame"),
+                _ => cancel(pending, id, "unexpected_relay_frame"),
             }
         }
         Message::Binary(frame) => {
-            ensure!(frame.len() > 4, "invalid frame");
+            if frame.len() < 4 {
+                return Ok(None);
+            }
             let id = u32::from_be_bytes(frame[..4].try_into()?);
             let Some(p) = pending.get_mut(&id) else {
                 return Ok(None);
             };
             let size = frame.len() - 4;
-            ensure!(
-                p.head.is_some() && p.body.len() + size <= MAX_RESPONSE,
-                "invalid or oversized body"
-            );
-            p.body.extend_from_slice(&frame[4..]);
-            return Ok(Some(json!({"t":"ack","id":id,"n":size}).to_string()));
+            if p.head.is_none() || size == 0 || size > MAX_RESPONSE.saturating_sub(p.body.len()) {
+                cancel(pending, id, "invalid_or_oversized_body")
+            } else {
+                p.body.extend_from_slice(&frame[4..]);
+                Some(json!({"t":"ack","id":id,"n":size}).to_string())
+            }
         }
         Message::Close(_) => bail!("link closed"),
-        _ => {}
-    }
-    Ok(None)
+        _ => None,
+    })
 }
 
 #[cfg(test)]

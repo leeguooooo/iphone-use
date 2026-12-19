@@ -27,6 +27,13 @@ enum RunnerDaemon {
   static var linked: Bool {
     symbol("ipu_daemon_start_runner", as: Start.self) != nil || symbol("ipu_daemon_start", as: Start.self) != nil
   }
+  // A matching embedded daemon attributes activity to paired agent calls.
+  // Runner-internal probes never participate in this clock.
+  static var connectBackIdle: Bool? {
+    guard let idle = symbol("ipu_daemon_connect_back_idle", as: State.self) else { return nil }
+    return idle() != 0
+  }
+
   private(set) static var port: UInt16?
   private(set) static var startRefusal: String?
 
@@ -122,8 +129,6 @@ struct RunnerConnectBack: Codable {
   let origin: String
   let id: String
   let key: String
-  let agent: String
-
   static let importPath = "Library/Application Support/iphone-use-connect-back.json"
 
   static func resolve(_ environment: [String: String], home: URL) throws -> Self? {
@@ -135,12 +140,23 @@ struct RunnerConnectBack: Codable {
           file.resolvingSymlinksInPath().path == home.resolvingSymlinksInPath().appendingPathComponent(importPath).path
     else { throw Failure.invalidPairing }
     let data = try Data(contentsOf: file)
+    // Early drafts kept a second copy. Never leave a usable legacy key on
+    // disk after an upgrade or a local forget. Do not follow a redirected path.
+    let legacyPath = "Library/Application Support/iphone-use/connect-back/relay-identity.json"
+    let legacy = home.appendingPathComponent(legacyPath)
+    if FileManager.default.fileExists(atPath: legacy.path) {
+      let info = try legacy.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+      guard info.isRegularFile == true, info.isSymbolicLink != true,
+            legacy.resolvingSymlinksInPath().path == home.resolvingSymlinksInPath().appendingPathComponent(legacyPath).path
+      else { throw Failure.invalidPairing }
+      try FileManager.default.removeItem(at: legacy)
+    }
     if data == Data("{}".utf8) { return nil }  // Explicitly forgotten.
     let p = try JSONDecoder().decode(Self.self, from: data)
     guard let u = URLComponents(string: p.origin), u.scheme == "https", u.host?.isEmpty == false,
           u.user == nil, u.password == nil, u.path.isEmpty, u.query == nil, u.fragment == nil,
-          p.id.utf8.count == 32, p.key.utf8.count == 64, p.agent.utf8.count == 64, p.key != p.agent,
-          [p.id, p.key, p.agent].allSatisfy(RunnerAuth.validToken)
+          p.id.utf8.count == 32, p.key.utf8.count == 64,
+          [p.id, p.key].allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } })
     else { throw Failure.invalidPairing }
     return p
   }
@@ -148,7 +164,7 @@ struct RunnerConnectBack: Codable {
   enum Failure: Error { case invalidPairing, missingDaemon, unavailable }
 
   func startEnvironment(home: URL) throws -> [String:String] {
-    guard RunnerDaemon.linked else { throw Failure.missingDaemon }
+    guard RunnerDaemon.linked, RunnerDaemon.connectBackIdle != nil else { throw Failure.missingDaemon }
     // Keep the receiver's identity separate from any relay used by setup-app.
     // Use the spelling of HOME seen by the daemon (on iOS /var can be a symlink).
     guard let rawHome = getenv("HOME") else { throw Failure.unavailable }
@@ -164,14 +180,12 @@ struct RunnerConnectBack: Codable {
     var file = home.appendingPathComponent(Self.importPath)
     try file.setResourceValues(flags)
     try folder.setResourceValues(flags)
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     #if os(iOS)
     try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: file.path)
     #endif
-    let identity = try JSONEncoder().encode(["id": id, "key": key])
-    let destination = folder.appendingPathComponent("relay-identity.json")
-    try identity.write(to: destination, options: [.atomic, .completeFileProtection])
-    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
-    guard setenv("IPHONE_USE_UDID", id, 1) == 0,
+    // Pair identity scopes the app snapshot only. It is never a CoreDevice UDID.
+    guard setenv("IPHONE_USE_PAIRED_ID", id, 1) == 0,
           setenv("IPHONE_USE_PAIRED_INVENTORY", file.path, 1) == 0,
           setenv("IPHONE_USE_STATE_DIR", path, 1) == 0,
           setenv("IPHONE_USE_RELAY_URL", origin, 1) == 0 else { throw Failure.unavailable }
@@ -179,27 +193,7 @@ struct RunnerConnectBack: Codable {
       var generator = SystemRandomNumberGenerator()
       return (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &generator)) }.joined()
     }
-    return ["IPU_RUNNER_TOKEN": randomSecret(), "IPU_DAEMON_TOKEN": agent,
+    return ["IPU_RUNNER_TOKEN": randomSecret(), "IPU_DAEMON_TOKEN": randomSecret(),
             "IPU_DAEMON_PASSWORD": randomSecret(), "IPU_DAEMON_HOST": "127.0.0.1"]
-  }
-}
-
-// Losing the controller must not leave an unattended automation session open.
-final class ConnectBackActivity {
-  private let lock = NSLock()
-  private var last = ProcessInfo.processInfo.systemUptime
-
-  func note(_ path: String) {
-    guard !["/status", "/session", "/window/size"].contains(path),
-          !path.hasSuffix("/wda/keepawake"), !path.hasSuffix("/wda/locked") else { return }
-    lock.lock()
-    last = ProcessInfo.processInfo.systemUptime
-    lock.unlock()
-  }
-
-  func idle() -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return ProcessInfo.processInfo.systemUptime - last >= 300
   }
 }

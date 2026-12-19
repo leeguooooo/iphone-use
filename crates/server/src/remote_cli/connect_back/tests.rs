@@ -59,175 +59,332 @@ fn client() -> reqwest::Client {
         .unwrap()
 }
 
-#[test]
-fn official_relay_client_round_trip() {
+fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(async {
-            let pair = phone();
-            let agent = pair.agent.clone();
-            let tmp = tempfile::tempdir().unwrap();
-            runtime_dir::write_secret(
-                tmp.path(),
-                "relay-identity.json",
-                &serde_json::to_vec(&json!({"id":pair.id,"key":pair.key})).unwrap(),
+}
+
+#[test]
+fn official_relay_client_round_trip() {
+    runtime().block_on(async {
+        let pair = phone();
+        let agent = pair.agent.clone();
+        let tmp = tempfile::tempdir().unwrap();
+        let tunnel = listener().await;
+        let address = tunnel.local_addr().unwrap();
+        let origin = format!("http://{address}");
+        runtime_dir::write_secret(
+            tmp.path(),
+            FILE,
+            &serde_json::to_vec(&json!({"origin":origin,"id":pair.id,"key":pair.key})).unwrap(),
+        )
+        .unwrap();
+        let daemon = random(32).unwrap();
+        let expected = daemon.clone();
+        let api = listener().await;
+        let root = format!("http://{}", api.local_addr().unwrap());
+        let device = listener().await;
+        let port = device.local_addr().unwrap().port();
+        let router = Router::new()
+            .route(
+                "/agent/status",
+                get(|| async { Json(json!({"ok":true,"drivable":true})) }),
             )
-            .unwrap();
-            let tunnel = listener().await;
-            let address = tunnel.local_addr().unwrap();
-            let api = listener().await;
-            let root = format!("http://{}", api.local_addr().unwrap());
-            let device = listener().await;
-            let port = device.local_addr().unwrap().port();
-            let router = Router::new()
-                .route(
-                    "/agent/status",
-                    get(|| async { Json(json!({"ok":true,"drivable":true})) }),
-                )
-                .route(
-                    "/agent/action",
-                    post(|h: HeaderMap, q: Uri, b: Bytes| async move {
-                        assert_eq!(h["x-phone-owner"], "test-session");
-                        assert_eq!(h["x-phone-control"], "1");
-                        assert_eq!(q.query(), Some("check=1"));
-                        assert_eq!(&b[..], b"test body");
-                        assert!(!h.contains_key("cookie"));
-                        (StatusCode::OK, vec![12u8; 1024 * 1024 + 1])
-                    }),
-                );
-            tokio::spawn(async move { axum::serve(device, router).await.unwrap() });
-            let id = pair.id.clone();
-            tokio::spawn(serve(tunnel, api, pair));
-            let c = client();
-            let status = || c.get(format!("{root}/agent/status")).bearer_auth(&agent);
-            assert_eq!(
-                c.get(format!("{root}/agent/status"))
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                401
+            .route(
+                "/agent/action",
+                post(move |h: HeaderMap, q: Uri, b: Bytes| async move {
+                    assert!(authorized(&h, &expected));
+                    assert_eq!(h["x-phone-owner-process"], "test-process");
+                    assert_eq!(h["x-phone-owner"], "test-session");
+                    assert_eq!(h["x-phone-control"], "1");
+                    assert_eq!(q.query(), Some("check=1"));
+                    assert_eq!(&b[..], b"test body");
+                    assert!(!h.contains_key("cookie"));
+                    (StatusCode::OK, vec![12u8; 1024 * 1024 + 1])
+                }),
             );
-            assert_eq!(
-                status()
-                    .header("origin", "https://example.org")
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                401
-            );
-            assert_eq!(
-                c.get(format!("{root}/login"))
-                    .bearer_auth(&agent)
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                404
-            );
-            assert!(attach(address, &id, &agent).await.is_err());
-            assert_eq!(
-                status()
+        tokio::spawn(async move { axum::serve(device, router).await.unwrap() });
+        let id = pair.id.clone();
+        tokio::spawn(serve(tunnel, api, pair));
+        let c = client();
+        let status = || c.get(format!("{root}/agent/status")).bearer_auth(&agent);
+        assert_eq!(
+            c.get(format!("{root}/agent/status"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            status()
+                .header("origin", "https://example.org")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            c.get(format!("{root}/login"))
+                .bearer_auth(&agent)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert!(attach(address, &id, &agent).await.is_err());
+        assert_eq!(
+            status()
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()["transport"],
+            "offline"
+        );
+        assert_eq!(
+            c.post(format!("{root}/agent/action"))
+                .bearer_auth(&agent)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            503
+        );
+        server::relay_client::spawn_paired(origin, tmp.path().join(FILE), id, port, daemon);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let v = status()
                     .send()
                     .await
                     .unwrap()
                     .json::<Value>()
                     .await
-                    .unwrap()["transport"],
-                "offline"
-            );
-            assert_eq!(
-                c.post(format!("{root}/agent/action"))
-                    .bearer_auth(&agent)
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                503
-            );
-            server::relay_client::spawn(
-                move || Some(format!("http://{address}")),
-                tmp.path().to_path_buf(),
-                port,
-            );
-            timeout(Duration::from_secs(5), async {
-                loop {
-                    let v = status()
-                        .send()
-                        .await
-                        .unwrap()
-                        .json::<Value>()
-                        .await
-                        .unwrap();
-                    if v["drivable"] == true {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    .unwrap();
+                if v["drivable"] == true {
+                    break;
                 }
-            })
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let r = c
+            .post(format!("{root}/agent/action?check=1"))
+            .bearer_auth(agent)
+            .header("x-phone-owner", "test-session")
+            .header("x-phone-owner-process", "test-process")
+            .header("x-phone-control", "1")
+            .header("cookie", "omitted")
+            .body("test body")
+            .send()
             .await
             .unwrap();
-            let r = c
-                .post(format!("{root}/agent/action?check=1"))
-                .bearer_auth(agent)
-                .header("x-phone-owner", "test-session")
-                .header("x-phone-control", "1")
-                .header("cookie", "omitted")
-                .body("test body")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(
-                r.bytes().await.unwrap().as_ref(),
-                vec![12u8; 1024 * 1024 + 1].as_slice()
-            );
-        });
+        assert_eq!(
+            r.bytes().await.unwrap().as_ref(),
+            vec![12u8; 1024 * 1024 + 1].as_slice()
+        );
+    });
 }
 
 #[test]
-fn link_replacement_never_replays_an_inflight_command() {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let p = phone();
-            let (id, key, agent) = (p.id.clone(), p.key.clone(), p.agent.clone());
-            let tunnel = listener().await;
-            let address = tunnel.local_addr().unwrap();
-            let api = listener().await;
-            let root = format!("http://{}", api.local_addr().unwrap());
-            tokio::spawn(serve(tunnel, api, p));
-            let mut s = attach(address, &id, &key).await.unwrap();
-            s.send(Message::Text("ping".into())).await.unwrap();
-            assert_eq!(s.next().await.unwrap().unwrap().to_text().unwrap(), "pong");
-            let call = client()
-                .post(format!("{root}/agent/action"))
-                .bearer_auth(agent)
-                .send();
-            let task = tokio::spawn(call);
-            let frame = timeout(Duration::from_secs(2), s.next())
+fn silent_open_link_replacement_fails_pending_command_without_replay() {
+    runtime().block_on(async {
+        let p = phone();
+        let (id, key, agent) = (p.id.clone(), p.key.clone(), p.agent.clone());
+        let tunnel = listener().await;
+        let address = tunnel.local_addr().unwrap();
+        let api = listener().await;
+        let root = format!("http://{}", api.local_addr().unwrap());
+        tokio::spawn(serve(tunnel, api, p));
+        let mut s = attach(address, &id, &key).await.unwrap();
+        s.send(Message::Text("ping".into())).await.unwrap();
+        assert_eq!(s.next().await.unwrap().unwrap().to_text().unwrap(), "pong");
+        let call = client()
+            .post(format!("{root}/agent/action"))
+            .bearer_auth(&agent)
+            .header("x-phone-owner-process", "sender")
+            .send();
+        let task = tokio::spawn(call);
+        let frame = timeout(Duration::from_secs(2), s.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(frame.to_text().unwrap()).unwrap()["t"],
+            "req"
+        );
+        let wire = frame.to_text().unwrap();
+        assert!(!wire.contains(&agent) && !wire.contains("authorization"));
+        assert!(wire.contains("x-phone-owner-process"));
+        // Keep the old client open and silent. The pending request has
+        // a longer HTTP timeout, so only replacement can end it here.
+        let mut new = attach(address, &id, &key).await.unwrap();
+        new.send(Message::Text("ping".into())).await.unwrap();
+        assert_eq!(
+            new.next().await.unwrap().unwrap().to_text().unwrap(),
+            "pong"
+        );
+        let r = timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.status(), 502);
+        let body = r.json::<Value>().await.unwrap();
+        assert_eq!(body["outcome"], "unknown");
+        assert_eq!(body["retry_allowed"], false);
+        assert!(
+            timeout(Duration::from_millis(75), new.next())
                 .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(frame.to_text().unwrap()).unwrap()["t"],
-                "req"
-            );
-            let mut new = attach(address, &id, &key).await.unwrap();
-            new.send(Message::Text("ping".into())).await.unwrap();
-            assert_eq!(
-                new.next().await.unwrap().unwrap().to_text().unwrap(),
-                "pong"
-            );
-            let r = task.await.unwrap().unwrap();
-            assert_eq!(r.status(), 502);
-            let body = r.json::<Value>().await.unwrap();
-            assert_eq!(body["outcome"], "unknown");
-            assert_eq!(body["retry_allowed"], false);
-        });
+                .is_err()
+        );
+        drop(s);
+    });
+}
+
+#[test]
+fn pairing_rotates_both_secrets_and_keeps_the_previous_pair_if_transfer_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let enroll = |ok: bool| {
+        pair(
+            dir,
+            "https://receiver.example".into(),
+            "test-device".into(),
+            "org.example.demo.xctrunner".into(),
+            |p| {
+                let json = p.enrollment(json!({}));
+                assert!(json.get("agent").is_none());
+                assert!(!json.to_string().contains(&p.phone.agent));
+                ensure!(ok, "transfer failed");
+                Ok(())
+            },
+        )
+    };
+    enroll(true).unwrap();
+    let first = load(dir).unwrap().phone;
+    assert!(enroll(false).is_err());
+    assert!(load(dir).unwrap().phone == first);
+    enroll(true).unwrap();
+    let next = load(dir).unwrap().phone;
+    assert!(next.key != first.key && next.agent != first.agent && next.id != first.id);
+    assert!(forget(dir, false, |_| bail!("phone unavailable")).is_err());
+    assert!(load(dir).unwrap().phone == next);
+    forget(dir, true, |_| {
+        panic!("local revocation must not require the phone")
+    })
+    .unwrap();
+    assert!(!dir.join(FILE).exists());
+}
+
+#[test]
+fn revocation_stops_an_existing_receiver() {
+    runtime().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Pairing {
+            phone: phone(),
+            device: "test".into(),
+            bundle_id: "test.xctrunner".into(),
+        };
+        runtime_dir::write_secret(dir.path(), FILE, &serde_json::to_vec(&p).unwrap()).unwrap();
+        let watch = revoked(dir.path(), &p.phone);
+        tokio::pin!(watch);
+        assert!(
+            timeout(Duration::from_millis(30), &mut watch)
+                .await
+                .is_err()
+        );
+        forget(dir.path(), true, |_| unreachable!()).unwrap();
+        timeout(Duration::from_secs(2), watch).await.unwrap();
+    });
+}
+
+#[test]
+fn new_phone_can_connect_while_older_handshakes_stall() {
+    runtime().block_on(async {
+        let p = phone();
+        let tunnel = listener().await;
+        let addr = tunnel.local_addr().unwrap();
+        let api = listener().await;
+        tokio::spawn(serve(tunnel, api, p.clone()));
+        let mut stalled = Vec::new();
+        for _ in 0..16 {
+            stalled.push(TcpStream::connect(addr).await.unwrap());
+        }
+        let mut peer = timeout(Duration::from_secs(1), attach(addr, &p.id, &p.key))
+            .await
+            .unwrap()
+            .unwrap();
+        peer.send(Message::Text("ping".into())).await.unwrap();
+        let response = timeout(Duration::from_secs(1), peer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.to_text().unwrap(), "pong");
+        drop(stalled);
+    });
+}
+
+fn pending() -> (Pending, oneshot::Receiver<Response>) {
+    let (reply, rx) = oneshot::channel();
+    (
+        Pending {
+            reply,
+            head: None,
+            body: Vec::new(),
+        },
+        rx,
+    )
+}
+
+#[test]
+fn broken_or_streaming_response_cancels_only_its_request() {
+    let (good, mut complete) = pending();
+    let mut calls = HashMap::from([(1, good)]);
+    let text = |v: Value| Message::Text(v.to_string().into());
+    let head = |id| text(json!({"id":id,"t":"res","s":200,"h":[]}));
+    receive(&mut calls, head(1)).unwrap();
+    for frame in [
+        text(json!({"id":2,"t":"unexpected"})),
+        text(json!({"id":2,"t":"end"})),
+        text(json!({"id":2,"t":"res","s":99999})),
+        text(
+            json!({"id":2,"t":"res","s":200,"h":[["content-type","multipart/x-mixed-replace; boundary=test"]]}),
+        ),
+        Message::Binary(vec![0, 0, 0, 2, 1].into()),
+    ] {
+        let (bad, mut failed) = pending();
+        calls.insert(2, bad);
+        let cancel = receive(&mut calls, frame).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&cancel).unwrap(),
+            json!({"t":"cancel","id":2})
+        );
+        assert_eq!(failed.try_recv().unwrap().status(), 502);
+        assert!(calls.contains_key(&1));
+    }
+    let (mut large, mut failed) = pending();
+    large.head = Some(Response::builder());
+    large.body.resize(MAX_RESPONSE, 0);
+    calls.insert(3, large);
+    let cancel = receive(&mut calls, Message::Binary(vec![0, 0, 0, 3, 4].into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&cancel).unwrap(),
+        json!({"t":"cancel","id":3})
+    );
+    assert_eq!(failed.try_recv().unwrap().status(), 502);
+    assert!(receive(&mut calls, head(3)).unwrap().is_none());
+    receive(&mut calls, text(json!({"id":1,"t":"end"}))).unwrap();
+    assert_eq!(complete.try_recv().unwrap().status(), 200);
+    assert!(calls.is_empty());
 }

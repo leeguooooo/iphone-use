@@ -193,7 +193,6 @@ final class RunnerTests: XCTestCase {
     let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
     let pairing = try RunnerConnectBack.resolve(supplied, home: home)
     let environment = try pairing?.startEnvironment(home: home) ?? supplied
-    let activity = pairing == nil ? nil : ConnectBackActivity()
     let port = environment["IPU_RUNNER_PORT"].flatMap { UInt16($0) } ?? Self.defaultPort
     // Never logged: only whether there is one.
     let auth = RunnerAuth(token: environment["IPU_RUNNER_TOKEN"])
@@ -203,9 +202,9 @@ final class RunnerTests: XCTestCase {
           : "required, but no IPU_RUNNER_TOKEN was given: every request will be refused")
     let expectation = XCTestExpectation(description: "ipu-runner serves until /shutdown")
     serveExpectation = expectation
-    let expiry = activity.map { clock in
+    let expiry = pairing.map { _ in
       Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] timer in
-        if clock.idle() {
+        if RunnerDaemon.connectBackIdle != false {
           timer.invalidate()
           self?.serveExpectation?.fulfill()
         }
@@ -217,10 +216,7 @@ final class RunnerTests: XCTestCase {
       port: port,
       auth: auth,
       loopbackOnly: pairing != nil,
-      inlineHandler: { [weak self] request in
-        activity?.note(request.path)
-        return self?.inlineResponse(request)
-      },
+      inlineHandler: { [weak self] request in self?.inlineResponse(request) },
       captureHandler: { [weak self] request in self?.captureResponse(request) },
       mainHandler: { [weak self] request in
         guard let self else { return .error(503, "unknown error", "runner is shutting down") }

@@ -1,0 +1,252 @@
+//! Policy for a manually started, paired Runner. The ordinary public relay
+//! has its own credential, URL, forwarding rules and identity lifecycle.
+use super::Identity;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+/// No Host, cookies, forwarding headers or Authorization across this hop.
+pub const HEADERS: &[&str] = &[
+    "content-type",
+    "accept",
+    "x-phone-owner",
+    "x-phone-owner-process",
+    "x-phone-control",
+    "x-agent-call",
+    "x-agent-run",
+    "x-phone-flow-run",
+];
+
+/// Check both ends. Accept only a local origin-form agent target. In
+/// particular, a path that a URL parser would normalize must not cross roots.
+pub fn allowed(method: &str, target: &str) -> bool {
+    let path = target.split('?').next().unwrap_or_default();
+    matches!(method, "GET" | "POST" | "PUT" | "DELETE")
+        && path.starts_with("/agent/")
+        && !path.contains(['%', '\\'])
+        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+        && !target.contains('#')
+        && !target.bytes().any(|b| b.is_ascii_control() || b == b' ')
+}
+
+pub(super) struct Pairing {
+    pub(super) file: PathBuf,
+    pub(super) id: String,
+    pub(super) local_token: Arc<str>,
+}
+
+/// Unlike a cloud relay identity, this file belongs to local pairing. A
+/// protected file can be unreadable until unlock. Never replace or repair it.
+pub(crate) fn read_pairing(path: &Path) -> std::io::Result<Vec<u8>> {
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let parent = path.parent().ok_or_else(invalid)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(invalid)?;
+    if path.symlink_metadata()?.len() > 4 * 1024 * 1024 {
+        return Err(invalid());
+    }
+    crate::runtime_dir::read_secret(parent, name)
+}
+
+impl Pairing {
+    pub(super) fn identity(&self, origin: &str) -> Result<Identity, String> {
+        #[derive(serde::Deserialize)]
+        struct Enrollment {
+            origin: String,
+            #[serde(flatten)]
+            identity: Identity,
+        }
+        let profile = read_pairing(&self.file)
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Enrollment>(&data).ok())
+            .filter(|p| {
+                p.origin == origin
+                    && p.identity.id == self.id
+                    && p.identity.id.len() == 32
+                    && p.identity.key.len() == 64
+                    && p.identity
+                        .id
+                        .bytes()
+                        .chain(p.identity.key.bytes())
+                        .all(|b| b.is_ascii_hexdigit())
+            });
+        profile
+            .map(|p| p.identity)
+            .ok_or_else(|| "paired Runner identity unavailable".into())
+    }
+}
+
+// Only work arriving through the paired relay extends the idle window.
+// Local daemon activity and tunnel keepalives do not call begin().
+#[derive(Default)]
+struct Activity {
+    last: Option<Instant>,
+    pending: usize,
+}
+
+impl Activity {
+    fn expired(&self, now: Instant) -> bool {
+        self.pending == 0
+            && self
+                .last
+                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(300))
+    }
+}
+
+static ACTIVITY: LazyLock<Mutex<Activity>> = LazyLock::new(|| Mutex::new(Activity::default()));
+
+pub fn idle() -> bool {
+    let Ok(mut clock) = ACTIVITY.lock() else {
+        return true;
+    };
+    let now = Instant::now();
+    clock.last.get_or_insert(now);
+    clock.expired(now)
+}
+
+pub(super) struct InFlight;
+
+pub(super) fn begin() -> InFlight {
+    if let Ok(mut clock) = ACTIVITY.lock() {
+        clock.pending += 1;
+    }
+    InFlight
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Ok(mut clock) = ACTIVITY.lock() {
+            clock.pending = clock.pending.saturating_sub(1);
+            clock.last = Some(Instant::now());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_window_excludes_local_polls_and_waits_for_active_requests() {
+        let start = Instant::now();
+        let mut clock = Activity {
+            last: Some(start),
+            pending: 0,
+        };
+        assert!(!clock.expired(start + Duration::from_secs(299)));
+        assert!(clock.expired(start + Duration::from_secs(300)));
+        clock.pending = 1;
+        assert!(!clock.expired(start + Duration::from_secs(360)));
+    }
+
+    #[test]
+    fn paired_runner_checks_the_target_and_injects_just_its_local_credential() {
+        use super::super::{Message, WINDOW, serve};
+        use axum::{Router, http::HeaderMap, routing::get};
+        use tokio::sync::{Semaphore, mpsc};
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let routes = Router::new().route(
+                    "/agent/status",
+                    get(|h: HeaderMap| async move {
+                        assert_eq!(h.get_all("authorization").iter().count(), 1);
+                        assert_eq!(h["authorization"], "Bearer local-fixture");
+                        assert_eq!(h["x-phone-owner-process"], "fixture-process");
+                        assert!(!h.contains_key("cookie"));
+                        "ok"
+                    }),
+                );
+                let daemon =
+                    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                for (target, expected) in [("/login", 400), ("/agent/status", 200)] {
+                    let frame = serde_json::json!({
+                        "m":"GET","p":target,"h":[
+                            ["authorization","Bearer remote-fixture"],
+                            ["cookie","fixture"],
+                            ["x-phone-owner-process","fixture-process"]
+                        ]
+                    });
+                    let (tx, mut rx) = mpsc::channel(4);
+                    serve(
+                        client.clone(),
+                        port,
+                        1,
+                        frame,
+                        tx,
+                        Arc::new(Semaphore::new(WINDOW)),
+                        Some("local-fixture".into()),
+                    )
+                    .await;
+                    let Some(Message::Text(head)) = rx.recv().await else {
+                        panic!("missing response")
+                    };
+                    let meta: serde_json::Value = serde_json::from_str(&head).unwrap();
+                    assert_eq!(meta["s"], expected);
+                    assert!(!head.contains("local-fixture"));
+                }
+                daemon.abort();
+            });
+    }
+
+    #[test]
+    fn protected_pairing_survives_redial_and_unlock() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pair.json");
+        let origin = "https://receiver.example";
+        let id = "a".repeat(32);
+        let profile = serde_json::to_vec(&serde_json::json!({
+            "origin":origin,"id":id,"key":"b".repeat(64)
+        }))
+        .unwrap();
+        let pairing = Pairing {
+            file: file.clone(),
+            id: id.clone(),
+            local_token: "test".into(),
+        };
+        assert!(pairing.identity(origin).is_err());
+        assert!(!file.exists());
+        crate::runtime_dir::write_secret(dir.path(), "pair.json", &profile).unwrap();
+        assert!(pairing.identity("https://other.example").is_err());
+        // A permission refusal models a locked container, even when run as root.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(pairing.identity(origin).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), profile);
+        assert_eq!(pairing.identity(origin).unwrap().id, id);
+        assert!(!dir.path().join("relay-identity.json").exists());
+        std::fs::write(&file, b"{}").unwrap();
+        assert!(pairing.identity(origin).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn only_agent_paths_and_safe_headers_cross_the_link() {
+        assert!(allowed("GET", "/agent/status?q=one%20two"));
+        for path in [
+            "/login",
+            "/agent",
+            "/agent/../login",
+            "/agent/%2e%2e/login",
+            "/agent/\\../login",
+            "/agent/\t../login",
+            "http://example.org/agent/status",
+        ] {
+            assert!(!allowed("GET", path));
+        }
+        assert!(!allowed("CONNECT", "/agent/status"));
+        assert!(!HEADERS.contains(&"authorization"));
+        assert!(HEADERS.contains(&"x-phone-owner-process"));
+    }
+}
