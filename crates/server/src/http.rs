@@ -15225,6 +15225,11 @@ async fn agent_wait_elements(
     match tokio::time::timeout_at(deadline, w.element_snapshot()).await {
         Ok(Ok(rows)) => Ok(rows),
         Ok(Err(first_error)) => {
+            // A foreground refusal is the runner's answer about the screen,
+            // not a stale session: never rebuild the session for it (#481).
+            if foreground_unproven(&first_error) {
+                return Err(AgentWaitReadError::Failed(first_error));
+            }
             // Source reads are idempotent. A WebView transition can invalidate
             // one runner session, so rebuild once within the same wait deadline.
             if !w.observation_scope_current() {
@@ -15233,6 +15238,10 @@ async fn agent_wait_elements(
             w.invalidate_session();
             match tokio::time::timeout_at(deadline, w.element_snapshot()).await {
                 Ok(Ok(rows)) => Ok(rows),
+                // Keep the runner's typed error so the caller still sees it.
+                Ok(Err(second_error)) if foreground_unproven(&second_error) => {
+                    Err(AgentWaitReadError::Failed(second_error))
+                }
                 Ok(Err(second_error)) => Err(AgentWaitReadError::Failed(anyhow::anyhow!(
                     "source retry failed: {second_error:#}; first attempt: {first_error:#}"
                 ))),
@@ -16266,17 +16275,28 @@ async fn agent_actions_scoped(
                             // window instead of failing on the first two quick
                             // connection refusals. No mutation is replayed.
                             if single_read || tokio::time::Instant::now() >= wait_deadline {
-                                tracing::warn!(
-                                    "runner batch wait_for source never recovered: {error:#}"
-                                );
-                                mark_runner_read_path_unactionable(&state);
+                                // A foreground refusal is the runner answering
+                                // that it cannot prove the app in front: the
+                                // read path works, so it stays drivable and the
+                                // step fails as that refusal (#447, #481).
+                                let refused = foreground_unproven(&error);
+                                if refused {
+                                    tracing::info!(
+                                        "runner batch wait_for: foreground unproven: {error:#}"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        "runner batch wait_for source never recovered: {error:#}"
+                                    );
+                                    mark_runner_read_path_unactionable(&state);
+                                }
                                 let error = format!("{error:#}");
                                 return agent_actions_failure(
-                                    StatusCode::BAD_GATEWAY,
+                                    if refused { StatusCode::CONFLICT } else { StatusCode::BAD_GATEWAY },
                                     index,
                                     completed,
                                     applied_actions,
-                                    "runner_source_failed",
+                                    if refused { "foreground_unproven" } else { "runner_source_failed" },
                                     "not_sent",
                                     applied_actions == 0,
                                     &step_results,
@@ -17064,8 +17084,7 @@ fn remember_page(
 }
 
 fn foreground_unproven(error: &anyhow::Error) -> bool {
-    crate::runner::runner_http_error(error).is_some_and(|error|
-        error.status == reqwest::StatusCode::CONFLICT && error.code.as_deref() == Some("foreground_unproven"))
+    crate::runner::runner_http_error(error).is_some_and(crate::runner::RunnerHttpError::foreground_unproven)
 }
 
 // Emit a stable reason even when an MCP client shortens the Runner message.

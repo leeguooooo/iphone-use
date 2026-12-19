@@ -1017,3 +1017,73 @@ fn malformed_source_is_not_a_readable_complete_snapshot() {
         assert_eq!(result["observation"]["read"], false);
     });
 }
+
+/// #447: a `wait_for` whose reads the runner refuses with 409
+/// `foreground_unproven` saw a working runner that could not prove the app in
+/// front. It must fail as that refusal, never mark the read path broken (the
+/// daemon would then keep the runner undrivable) and never rebuild the session.
+#[test]
+fn an_unproven_foreground_in_wait_for_keeps_the_runner_drivable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    for (single_read, body) in [
+        (true, r#"{"steps":[{"kind":"wait_for","expect":{"absent":[{"kind":"Button","label":"搜索"}]},"timeout_ms":0}]}"#),
+        (false, r#"{"steps":[{"kind":"wait_for","expect":{"absent":[{"kind":"Button","label":"搜索"}]},"timeout_ms":600,"poll_ms":100}]}"#),
+    ] {
+        block(async {
+            let sessions = Arc::new(AtomicUsize::new(0));
+            let sources = Arc::new(AtomicUsize::new(0));
+            let (s, r) = (sessions.clone(), sources.clone());
+            let runner = mock_runner(move |request, _| {
+                if request.starts_with("POST /session ") {
+                    s.fetch_add(1, Ordering::SeqCst);
+                    return Some((Duration::ZERO, SESSION.to_string()));
+                }
+                if request.contains("/source") {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"value":{"error":"foreground_unproven","message":"distributed hits do not prove the foreground app"}}"#;
+                    return Some((Duration::ZERO, format!(
+                        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )));
+                }
+                Some((Duration::ZERO, r#"{"value":null}"#.to_string()))
+            });
+            let state = build_state_with_runner(runner.url());
+            state.runner_actionable.store(true, Ordering::Release);
+            let (status, json) = run_actions_with_state(state.clone(), body).await;
+
+            assert_eq!(status, StatusCode::CONFLICT, "single_read={single_read}: {json}");
+            if single_read {
+                assert_eq!(json["error"], "foreground_unproven", "{json}");
+            } else {
+                // The window may end on a refused read or on the deadline;
+                // neither is a broken read path.
+                assert!(
+                    json["error"] == "foreground_unproven" || json["error"] == "expectation_timeout",
+                    "{json}"
+                );
+            }
+            assert_eq!(json["outcome"], "not_sent", "{json}");
+            assert_eq!(json["retry_safe"], true, "{json}");
+            assert!(
+                json["observation"]["read_error"].as_str().is_some_and(|e| e.contains("foreground_unproven")),
+                "{json}"
+            );
+            assert!(sources.load(Ordering::SeqCst) >= 1, "{json}");
+            assert!(
+                state.runner_actionable.load(Ordering::Acquire),
+                "single_read={single_read}: the runner stays drivable"
+            );
+            assert!(
+                !state.runner_read_degraded.load(Ordering::Acquire),
+                "single_read={single_read}: the read path is not marked degraded"
+            );
+            assert!(
+                sessions.load(Ordering::SeqCst) <= 1,
+                "single_read={single_read}: the refusal never rebuilt the session ({} sessions)",
+                sessions.load(Ordering::SeqCst)
+            );
+        });
+    }
+}

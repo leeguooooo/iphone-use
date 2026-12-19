@@ -890,13 +890,17 @@ impl RunnerClient {
         let Ok(response) = self.http.get(url).send_signed(&self.auth).await else {
             return false;
         };
-        let Ok(response) = response.error_for_status() else {
+        let status = response.status();
+        let Ok(body) = response.text().await else {
             return false;
         };
-        match response.text().await {
-            Ok(body) => parse_runner_value(&body, "GET /source (minimal)").is_ok(),
-            Err(_) => false,
+        if !status.is_success() {
+            // A foreground refusal is the runner reading and answering: the
+            // read path works, the screen is just ambiguous (#447).
+            return RunnerHttpError::from_body("GET /source (minimal)", status, &body)
+                .foreground_unproven();
         }
+        parse_runner_value(&body, "GET /source (minimal)").is_ok()
     }
 
     /// [`Self::source`] with runner's `excluded_attributes` (comma-separated
@@ -4252,6 +4256,14 @@ impl RunnerHttpError {
                 .is_some_and(|m| m.trim_end().ends_with("nothing was sent"))
     }
 
+    /// The runner's 409 `foreground_unproven` refusal: it answered, but could
+    /// not prove which app is in front, so it returned no tree. That is a
+    /// verdict about the screen, not a broken runner (#447, #481).
+    pub fn foreground_unproven(&self) -> bool {
+        self.status == reqwest::StatusCode::CONFLICT
+            && self.code.as_deref() == Some("foreground_unproven")
+    }
+
     /// `runner_error` for a response body.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
@@ -5910,6 +5922,36 @@ mod tests {
         let mut client = RunnerClient::new(base).unwrap();
         assert!(block(client.read_probe()));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn read_probe_counts_a_foreground_refusal_as_a_working_read() {
+        // #447: a 409 foreground_unproven is the runner reading and answering;
+        // only that refusal passes, any other error still fails the probe.
+        let probe = |status: &'static str, body: &'static str| {
+            let (base, server) = mock_runner(1, move |_| {
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            });
+            let mut client = RunnerClient::new(base).unwrap();
+            let ok = block(client.read_probe());
+            server.join().unwrap();
+            ok
+        };
+        assert!(probe(
+            "409 Conflict",
+            r#"{"value":{"error":"foreground_unproven","message":"distributed hits do not prove the foreground app"}}"#
+        ));
+        assert!(!probe(
+            "409 Conflict",
+            r#"{"value":{"error":"unknown error","message":"x"}}"#
+        ));
+        assert!(!probe(
+            "500 Internal Server Error",
+            r#"{"value":{"error":"foreground_unproven","message":"x"}}"#
+        ));
     }
 
     #[test]
