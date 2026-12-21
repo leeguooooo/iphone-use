@@ -2508,6 +2508,10 @@ impl PhoneHandler {
                     if error.status==reqwest::StatusCode::CONFLICT {
                         if let Ok(body)=serde_json::from_str::<serde_json::Value>(&error.body) {
                             if matches!(body.get("error").and_then(serde_json::Value::as_str), Some("ordinal_unproven" | "foreground_unproven")) {
+                                let mut body = body;
+                                if body["error"] == "foreground_unproven" {
+                                    body["fallback"] = serde_json::json!("Check phone_status and verify the foreground. When permitted, use phone_ocr or phone_screenshot(inline:false).");
+                                }
                                 let mut result=CallToolResult::error(vec![ContentBlock::text(body.to_string())]);
                                 result.structured_content=Some(body);
                                 return result;
@@ -3828,6 +3832,18 @@ fn finish_result(tool: &str, result: CallToolResult, mode: StructuredMode) -> Ca
     }
 }
 
+fn supports_error_detail(tool: &str) -> bool {
+    matches!(tool, "phone_tap" | "phone_type" | "phone_tap_text" | "phone_run_steps")
+}
+
+fn error_mode(mode: StructuredMode, detail: bool, failed: bool) -> StructuredMode {
+    if detail && failed && mode == StructuredMode::Slim {
+        StructuredMode::Full
+    } else {
+        mode
+    }
+}
+
 /// What `tools/list` answers under `profile`: the tools it exposes, with
 /// slimmed schemas plus the MCP Apps `_meta`.
 fn listed_tools(profile: &ToolProfile) -> Vec<rmcp::model::Tool> {
@@ -3864,6 +3880,11 @@ fn listed_tools(profile: &ToolProfile) -> Vec<rmcp::model::Tool> {
                 if let Some(properties) = properties.as_object_mut() {
                     // Short on purpose: it is repeated on 42 tools; the
                     // server instructions explain it once.
+                    if supports_error_detail(&tool.name) {
+                        properties.insert("detail".into(), serde_json::json!({
+                            "type":"boolean", "description":"Full structured error for this call"
+                        }));
+                    }
                     properties.insert("instance".into(), serde_json::json!({"type":"string",
                         "description":"daemon instance name"}));
                 }
@@ -4189,13 +4210,25 @@ impl ServerHandler for PhoneHandler {
             None => None,
         };
         let handler = selected.as_ref().unwrap_or(self);
+        // Display the endpoint change, not a credential change on the same
+        // daemon. Routing and handler reuse still require same_target.
+        let show_instance = instance.as_deref().filter(|_| handler.daemon.base_url() != self.daemon.base_url());
+        let detail = if supports_error_detail(&name) {
+            match request.arguments.as_mut().and_then(|args| args.remove("detail")) {
+                Some(serde_json::Value::Bool(value)) => value,
+                None => false,
+                Some(_) => return Err(rmcp::ErrorData::invalid_params("detail must be boolean", None)),
+            }
+        } else {
+            false
+        };
         let mut reconnected = None;
         if !observer() && reconnect_on_use(&name, request.arguments.as_ref()) {
             match handler.reconnect_for_use(&name).await {
                 Ok(note) => reconnected = note,
                 Err(stopped) => {
-                    let mut result = finish_result(&name, stopped, StructuredMode::from_env());
-                    if let Some(instance) = instance.as_deref().filter(|name| *name != "default") {
+                    let mut result = finish_result(&name, stopped, error_mode(StructuredMode::from_env(), detail, true));
+                    if let Some(instance) = show_instance {
                         result.content.insert(0, ContentBlock::text(format!("instance: {instance}")));
                     }
                     return Ok(result.into());
@@ -4231,11 +4264,12 @@ impl ServerHandler for PhoneHandler {
                     serde_json::json!(format!("iphone-use-screen-{instance}")));
             }
         }
+        let mode = error_mode(StructuredMode::from_env(), detail, result.is_error == Some(true));
         let mut result = keep_codex_images(
-            finish_result(&name, result, StructuredMode::from_env()),
+            finish_result(&name, result, mode),
             codex_client,
         );
-        if let Some(instance) = instance.as_deref().filter(|name| *name != "default") {
+        if let Some(instance) = show_instance {
             result.content.insert(0, ContentBlock::text(format!("instance: {instance}")));
         }
         Ok(result.into())
@@ -6597,6 +6631,9 @@ mod tests {
     /// parameter is short.
     #[test]
     fn listed_schemas_are_compact() {
+        assert_eq!(error_mode(StructuredMode::Slim, true, true), StructuredMode::Full);
+        assert_eq!(error_mode(StructuredMode::Slim, true, false), StructuredMode::Slim);
+        assert_eq!(error_mode(StructuredMode::Off, true, true), StructuredMode::Off);
         let tools = listed_tools(&ToolProfile::All);
         let wire = serde_json::to_string(&tools).unwrap();
         assert!(!wire.contains("\"default\":null"), "null defaults survived");
@@ -6609,6 +6646,7 @@ mod tests {
         assert!(text.matches("\"$ref\":\"#/$defs/after_ms\"").count() >= 10, "{text}");
         let tap = tools.iter().find(|t| t.name == "phone_tap").unwrap();
         assert_eq!(tap.input_schema["properties"]["instance"]["description"], "daemon instance name");
+        assert_eq!(tap.input_schema["properties"]["detail"]["type"], "boolean");
         assert_eq!(tap.input_schema["properties"]["observe"]["type"], "boolean");
         let elements = tools.iter().find(|t| t.name == "phone_elements").unwrap();
         // `Option<ElementSelector>` keeps its `$ref` and description, not the null arm.
@@ -7812,7 +7850,10 @@ mod tests {
         });
         assert_eq!(result.is_error, Some(true));
         assert!(text_of(&result).contains("hosted_owner_unproven"));
-        assert_eq!(result.structured_content, Some(body));
+        let mut actual = result.structured_content.unwrap();
+        let fallback = actual.as_object_mut().unwrap().remove("fallback").unwrap();
+        assert!(fallback.as_str().unwrap().contains("phone_ocr"));
+        assert_eq!(actual, body);
     }
 
     #[test]

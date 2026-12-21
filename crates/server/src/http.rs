@@ -12294,15 +12294,20 @@ fn runner_rejected_response(detail: Option<&serde_json::Value>) -> Response {
     )
 }
 
+// NotSent itself marks the read path unhealthy. That flag cannot prove
+// a prior read failure caused this request to fail.
+const PRE_DISPATCH_HINT: &str = "Step not sent. Check phone_status. Under read_failing the runner answers but screen reads failed. Wait for drivable=true and verify the screen. Do not replay earlier steps.";
+
 fn runner_failed_before_dispatch_response() -> Response {
     with_security_headers(
-        Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                r#"{"ok":false,"error":"runner_pre_dispatch_failed","outcome":"not_sent","retry_safe":true}"#,
-            ))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({
+                "ok": false, "error": "runner_pre_dispatch_failed",
+                "outcome": "not_sent", "retry_safe": true, "hint": PRE_DISPATCH_HINT,
+            })),
+        )
+            .into_response(),
     )
 }
 
@@ -15335,6 +15340,9 @@ fn agent_actions_failure_body(
         "retry_safe": retry_safe,
         "steps": steps
     });
+    if error == "runner_pre_dispatch_failed" {
+        body["hint"] = serde_json::json!(PRE_DISPATCH_HINT);
+    }
     if let (Some(object), Some(observation)) = (body.as_object_mut(), observation) {
         object.insert("observation".to_string(), observation);
     }
@@ -34106,6 +34114,17 @@ mod tests {
             assert_eq!(value["system_capture"]["saved_verified"], false);
             runner.shutdown();
         });
+    }
+
+    #[test]
+    fn pre_dispatch_hint_does_not_make_a_partial_batch_retryable() {
+        let body = agent_actions_failure_body(
+            1, 1, 1, "runner_pre_dispatch_failed", "not_sent", false, &[], None,
+        );
+        assert_eq!(body["hint"], PRE_DISPATCH_HINT);
+        assert_eq!(body["retry_safe"], false);
+        assert_eq!(body["applied_actions"], 1);
+        assert_eq!(body["batch_outcome"], "partially_applied");
     }
 
     #[test]

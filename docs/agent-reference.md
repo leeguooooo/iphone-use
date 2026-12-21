@@ -1398,6 +1398,10 @@ update / publish / report`, and the device tools `phone_logs`, `phone_crashes`,
   `summary`. `IPHONE_USE_MCP_STRUCTURED=full` sends the whole JSON; `off`
   sends none. Claude Code shows the model only `structuredContent` on success;
   Codex shows only non-null `structuredContent` when present.
+- On `phone_tap`, `phone_type`, `phone_tap_text` and `phone_run_steps`, set
+  `detail:true` to keep the full structured error for that call when available.
+  Successful responses stay slim. Explicit `off` still suppresses structured data.
+  Never repeat an uncertain action just to collect diagnostics.
 - Codex clients receive screenshots because `structuredContent` is left out
   when a result carries an image; its verdict fields (`ok`, `error`,
   `outcome`, `retry_safe`, `hint`) are appended as one text line instead.
