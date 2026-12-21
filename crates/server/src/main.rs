@@ -510,7 +510,7 @@ fn take_instance(instance: Option<String>, args: Vec<String>) -> (Option<String>
 /// a stale cache costs at most a 2 s lookup. Silent on any failure.
 fn update_notice() {
     use server::update;
-    let token = std::env::var("GITHUB_TOKEN").ok();
+    let token = server::update::github_token(&server::update::process_env);
     let mut fetch = || {
         update::fetch_latest_tag_blocking(
             &update::Endpoints::github(),
@@ -578,7 +578,7 @@ fn run_installer() -> std::result::Result<(), String> {
 fn upgrade(check_only: bool, json: bool) -> i32 {
     use server::update;
     let current = env!("CARGO_PKG_VERSION");
-    let token = std::env::var("GITHUB_TOKEN").ok();
+    let token = server::update::github_token(&server::update::process_env);
     let fetched = update::fetch_latest_tag_blocking(
         &update::Endpoints::github(),
         update::CHECK_TIMEOUT,
@@ -1349,7 +1349,7 @@ fn spawn_flow_registry_refresh() {
 /// and stash it in `AppState.latest_release` for `/agent/status` to report.
 ///
 /// Same lookup as `iphone-use upgrade` (`server::update`): the GitHub API
-/// (honouring `GITHUB_TOKEN`), falling back to the `releases/latest` redirect,
+/// (honouring `GH_TOKEN` / `GITHUB_TOKEN`), falling back to the `releases/latest` redirect,
 /// which has no anonymous rate limit. Each result also refreshes the CLI's
 /// notice cache. Disabled by `IPHONE_USE_NO_UPDATE_CHECK`,
 /// `USE_NO_UPDATE_CHECK` or `CI`.
@@ -1359,7 +1359,7 @@ fn spawn_update_check(state: Arc<AppState>) {
         tracing::info!("update check disabled (opt-out environment variable set)");
         return;
     }
-    let token = std::env::var("GITHUB_TOKEN").ok();
+    let token = server::update::github_token(&server::update::process_env);
     tokio::spawn(async move {
         let endpoints = update::Endpoints::github();
         loop {
