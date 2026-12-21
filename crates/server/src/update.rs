@@ -132,6 +132,16 @@ pub fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+/// The token for GitHub API release lookups: the first non-empty of
+/// `GH_TOKEN`, `GITHUB_TOKEN` (the family convention). Never printed.
+pub fn github_token(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    ["GH_TOKEN", "GITHUB_TOKEN"]
+        .iter()
+        .filter_map(|name| env(name))
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
+}
+
 // ---------------------------------------------------------------------------
 // fetching the latest release
 // ---------------------------------------------------------------------------
@@ -176,8 +186,9 @@ pub fn tag_from_location(location: &str) -> Option<String> {
     valid_tag(tag)
 }
 
-/// Resolve the latest release tag (`vX.Y.Z`): the API first (with
-/// `GITHUB_TOKEN` when given), then the redirect when the API refuses.
+/// Resolve the latest release tag (`vX.Y.Z`): the API first (with the
+/// [`github_token`] when given, retried anonymously when GitHub rejects it),
+/// then the redirect when the API refuses.
 pub async fn fetch_latest_tag(
     endpoints: &Endpoints,
     timeout: Duration,
@@ -189,13 +200,25 @@ pub async fn fetch_latest_tag(
         .user_agent(concat!("iphone-use/", env!("CARGO_PKG_VERSION")))
         .build()?;
 
-    let mut request = client
-        .get(&endpoints.api)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json");
-    if let Some(token) = github_token.map(str::trim).filter(|t| !t.is_empty()) {
-        request = request.bearer_auth(token);
+    let api_request = |token: Option<&str>| {
+        let request = client
+            .get(&endpoints.api)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+        match token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
+    };
+    let token = github_token.map(str::trim).filter(|t| !t.is_empty());
+    let mut sent = api_request(token).send().await;
+    // A stale or revoked token must not break the check: GitHub answers it
+    // 401/403, while the release is public, so ask once more anonymously.
+    if token.is_some()
+        && matches!(&sent, Ok(response) if matches!(response.status().as_u16(), 401 | 403))
+    {
+        sent = api_request(None).send().await;
     }
-    let api_error = match request.send().await {
+    let api_error = match sent {
         Ok(response) if response.status().is_success() => match response.bytes().await {
             Ok(body) => match tag_from_api_body(&body) {
                 Some(tag) => return Ok(tag),
@@ -1104,6 +1127,8 @@ mod tests {
         api_body: &'static str,
         web_location: Option<&'static str>,
         delay: Duration,
+        /// Answer 401 to any request that carries a token (a stale token).
+        reject_token: bool,
     }
 
     async fn serve_mock(mock: Mock) -> (Endpoints, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
@@ -1116,11 +1141,17 @@ mod tests {
         }
         async fn api(State(s): State<S>, headers: HeaderMap) -> impl IntoResponse {
             tokio::time::sleep(s.mock.delay).await;
-            if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+            let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+            if let Some(auth) = auth {
                 s.seen.lock().unwrap().push(auth.to_string());
             }
+            let status = if s.mock.reject_token && auth.is_some() {
+                401
+            } else {
+                s.mock.api_status
+            };
             (
-                axum::http::StatusCode::from_u16(s.mock.api_status).unwrap(),
+                axum::http::StatusCode::from_u16(status).unwrap(),
                 s.mock.api_body,
             )
         }
@@ -1173,6 +1204,7 @@ mod tests {
                 api_body: r#"{"tag_name":"v0.7.1","draft":false,"prerelease":false}"#,
                 web_location: None,
                 delay: Duration::ZERO,
+                reject_token: false,
             })
             .await;
             let tag = fetch_latest_tag(
@@ -1191,6 +1223,43 @@ mod tests {
     }
 
     #[test]
+    fn rejected_token_is_retried_anonymously() {
+        block(async {
+            let (endpoints, seen) = serve_mock(Mock {
+                api_status: 200,
+                api_body: r#"{"tag_name":"v0.7.3","draft":false,"prerelease":false}"#,
+                web_location: None,
+                delay: Duration::ZERO,
+                reject_token: true,
+            })
+            .await;
+            // No redirect: the tag can only come from the anonymous API retry.
+            let tag = fetch_latest_tag(&endpoints, Duration::from_secs(5), Some("stale-token"))
+                .await
+                .unwrap();
+            assert_eq!(tag, "v0.7.3");
+            assert_eq!(seen.lock().unwrap().as_slice(), ["Bearer stale-token"]);
+        });
+    }
+
+    #[test]
+    fn token_comes_from_gh_token_then_github_token() {
+        assert_eq!(github_token(&env_of(&[])), None);
+        assert_eq!(
+            github_token(&env_of(&[("GITHUB_TOKEN", "b")])).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            github_token(&env_of(&[("GH_TOKEN", "a"), ("GITHUB_TOKEN", "b")])).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            github_token(&env_of(&[("GH_TOKEN", " "), ("GITHUB_TOKEN", "b")])).as_deref(),
+            Some("b")
+        );
+    }
+
+    #[test]
     fn rate_limited_api_falls_back_to_the_redirect() {
         block(async {
             let (endpoints, seen) = serve_mock(Mock {
@@ -1198,6 +1267,7 @@ mod tests {
                 api_body: r#"{"message":"API rate limit exceeded"}"#,
                 web_location: Some("https://github.com/leeguooooo/iphone-use/releases/tag/v0.7.2"),
                 delay: Duration::ZERO,
+                reject_token: false,
             })
             .await;
             let tag = fetch_latest_tag(&endpoints, Duration::from_secs(5), None)
@@ -1216,6 +1286,7 @@ mod tests {
                 api_body: "",
                 web_location: None,
                 delay: Duration::ZERO,
+                reject_token: false,
             })
             .await;
             let error = fetch_latest_tag(&endpoints, Duration::from_secs(5), None)
@@ -1238,6 +1309,7 @@ mod tests {
             api_body: r#"{"tag_name":"v9.9.9"}"#,
             web_location: None,
             delay: Duration::from_secs(10),
+            reject_token: false,
         }));
         let started = std::time::Instant::now();
         let result = fetch_latest_tag_blocking(&endpoints, Duration::from_millis(300), None);
