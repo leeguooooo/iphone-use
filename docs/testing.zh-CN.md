@@ -155,6 +155,9 @@ daemon 维护一份定时任务列表，每项是一行 cron 加上要运行的 
 # 工作日 9:00（本地时间）
 iphone-use-mcp schedule add --cron "0 9 * * 1-5" --test ~/suites/smoke.yaml --name "早间冒烟"
 iphone-use-mcp schedule add --cron "@daily" --flow health/export-all-zh-cn
+# 8:00 再随机往后 0-30 分钟，每天时间不一样
+iphone-use-mcp schedule add --cron "0 8 * * *" --flow myapp/check-in --jitter-mins 30
+iphone-use-mcp schedule update ID --jitter-mins 15
 iphone-use-mcp schedule list
 iphone-use-mcp schedule runs [ID]
 iphone-use-mcp schedule run ID              # 立即排队运行一次
@@ -166,6 +169,8 @@ iphone-use-mcp schedule rm ID
 
 **cron** 有五个字段：分、时、日、月、周，按本地时间。支持 `*`、`a-b`、列表、`*/n`，以及 `@hourly`、`@daily`、`@weekly`、`@monthly`。周日写 0 或 7 都可以。
 
+**随机开始时间。** `--jitter-mins N`（`jitter_mins`，0–60，默认 0）让每次运行在 cron 时间之后再随机延后 0 到 N 分钟，精确到秒。延后多少在排下一次时就抽好并存盘，所以 `schedule list` 和 `GET /agent/schedules` 里的 `next_run_at` 就是实际开始时间，daemon 重启也不会重抽；`next_cron_at` 是它对应的 cron 时间。下面说的时间窗口、推迟、等待解锁和错过，都从这个实际开始时间算。N 必须小于这行 cron 两次触发之间的间隔（`0 * * * *` 最多 59），保证这一次一定在下一次的 cron 时间之前开始。用 `schedule update` 改它时，已排好的那一次按同一个 cron 时间重新抽。
+
 ### 到点时会发生什么
 
 开始前，调度器会像一个谨慎的 agent 一样先读 `/agent/status`：
@@ -176,7 +181,7 @@ iphone-use-mcp schedule rm ID
 | 被别的会话占用，或有人在看实时画面 | **推迟**，每 3 分钟再试一次 |
 | 锁屏 | **等待解锁**，解锁后开始 |
 | 空闲释放了 | 先重连；iOS 可能会要求输一次锁屏密码 |
-| 到时间窗口结束仍不可用（默认 60 分钟，`--window-mins`） | 记为**错过** |
+| 到时间窗口结束仍不可用（从实际开始时间起默认 60 分钟，`--window-mins`） | 记为**错过** |
 
 上一次还没跑完，就不会再叠一次；这一次记为**跳过**。到点时 daemon 没在运行，只要在时间窗口内恢复，任务照样会跑；错过多少分钟都只补跑一次。
 
@@ -198,8 +203,8 @@ iphone-use-mcp schedule rm ID
 | 调用 | |
 |---|---|
 | `GET /agent/schedules` | 任务列表，每项带 `next_run_at` 和 `last_run` |
-| `POST /agent/schedules` | `{cron, kind: "flow"\|"test", target, inputs?, confirm_side_effects?, name?, webhook?, window_mins?, enabled?}` → `201`；出错返回 `400`，如 `invalid_cron`、`invalid_target`、`confirm_required` 等 |
-| `PATCH /agent/schedules/:id` | `{enabled: bool}` |
+| `POST /agent/schedules` | `{cron, kind: "flow"\|"test", target, inputs?, confirm_side_effects?, name?, webhook?, window_mins?, jitter_mins?, enabled?}` → `201`；出错返回 `400`，如 `invalid_cron`、`invalid_target`、`invalid_jitter`、`confirm_required` 等 |
+| `PATCH /agent/schedules/:id` | `{enabled?: bool, jitter_mins?: 0-60}` |
 | `DELETE /agent/schedules/:id` | 删除任务和它的运行记录 |
 | `POST /agent/schedules/:id/run` | 立即排队运行 → `202`；已有一次在排队或运行时返回 `409 run_open` |
 | `GET /agent/schedules/:id/runs`、`GET /agent/schedules/runs` | 运行记录，最新的在前 |

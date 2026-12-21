@@ -206,12 +206,67 @@ pub struct Schedule {
     pub webhook: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// How long after its scheduled minute a run may still start.
+    /// How long after its planned start (the cron minute plus the jitter
+    /// offset) a run may still start.
     #[serde(default = "default_window_mins")]
     pub window_mins: u32,
+    /// Random start delay, 0..=60 minutes: each occurrence starts at its cron
+    /// minute plus a uniformly random offset in `[0, jitter_mins)` minutes
+    /// (second resolution). The offset is drawn once, when the occurrence is
+    /// planned, and kept in `next_run_at`; 0 starts on the cron minute.
+    #[serde(default)]
+    pub jitter_mins: u32,
     pub created_at: u64,
+    /// When the next run starts: the cron minute plus its jitter offset.
+    /// Persisted, so a restart keeps an occurrence's planned time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<u64>,
+    /// The cron minute `next_run_at` was planned from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cron_at: Option<u64>,
+}
+
+/// A uniformly random offset in `[0, span)` seconds from the OS CSPRNG
+/// (getrandom: macOS and iOS alike). `span` is at most an hour, so the
+/// modulo bias of a 64-bit draw is negligible.
+pub fn random_offset(span: u64) -> u64 {
+    if span == 0 {
+        return 0;
+    }
+    let raw = getrandom::u64().unwrap_or_else(|_| {
+        // No CSPRNG: the clock's nanoseconds, spread by a Weyl constant.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    });
+    raw % span
+}
+
+/// The planned start of the occurrence at `cron_at`: plus an offset drawn
+/// from `roll` (given the span in seconds) when the schedule has jitter.
+fn jittered(cron_at: u64, jitter_mins: u32, roll: &mut dyn FnMut(u64) -> u64) -> u64 {
+    let span = u64::from(jitter_mins.min(MAX_JITTER_MINS)) * 60;
+    if span == 0 {
+        return cron_at;
+    }
+    cron_at + roll(span).min(span - 1)
+}
+
+impl Schedule {
+    /// Plan the first occurrence strictly after `after`.
+    fn plan_next(
+        &mut self,
+        cron: &Cron,
+        after: u64,
+        local: &dyn Fn(u64) -> LocalTime,
+        roll: &mut dyn FnMut(u64) -> u64,
+    ) {
+        let base = cron.next_after(after, local);
+        self.next_cron_at = base;
+        self.next_run_at = base.map(|at| jittered(at, self.jitter_mins, roll));
+    }
 }
 
 fn default_true() -> bool {
@@ -288,6 +343,7 @@ pub const MAX_SCHEDULES: usize = 50;
 /// Finished runs kept per schedule.
 pub const RUNS_KEPT: usize = 20;
 pub const DEFAULT_WINDOW_MINS: u32 = 60;
+pub const MAX_JITTER_MINS: u32 = 60;
 const POSTPONE_SECS: u64 = 180;
 const UNLOCK_RECHECK_SECS: u64 = 60;
 const RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -329,6 +385,18 @@ impl Store {
     /// window closed, and return the runs that just ended as `missed` or
     /// `skipped` so the caller can notify.
     pub fn plan(&mut self, now: u64, local: &dyn Fn(u64) -> LocalTime) -> Vec<Run> {
+        self.plan_with(now, local, &mut random_offset)
+    }
+
+    /// [`Store::plan`] with the jitter offsets drawn from `roll` (tests).
+    /// A run is queued at its planned (jittered) time, and its window, the
+    /// postponing and the missed verdict all count from that time.
+    pub fn plan_with(
+        &mut self,
+        now: u64,
+        local: &dyn Fn(u64) -> LocalTime,
+        roll: &mut dyn FnMut(u64) -> u64,
+    ) -> Vec<Run> {
         let mut ended = Vec::new();
         for run in self
             .runs
@@ -355,7 +423,7 @@ impl Store {
                 continue;
             }
             let Some(due) = schedule.next_run_at else {
-                self.schedules[index].next_run_at = cron.next_after(now, local);
+                self.schedules[index].plan_next(&cron, now, local, roll);
                 continue;
             };
             if now < due {
@@ -367,7 +435,7 @@ impl Store {
                 .iter()
                 .any(|r| r.schedule_id == schedule.id && r.state.is_open());
             queued.push((index, due, window, busy));
-            self.schedules[index].next_run_at = cron.next_after(now, local);
+            self.schedules[index].plan_next(&cron, now, local, roll);
         }
         for (index, due, window, busy) in queued {
             let schedule_id = self.schedules[index].id.clone();
@@ -517,7 +585,59 @@ pub struct CreateSchedule {
     #[serde(default)]
     pub window_mins: Option<u32>,
     #[serde(default)]
+    pub jitter_mins: Option<u32>,
+    #[serde(default)]
     pub enabled: Option<bool>,
+}
+
+/// `PATCH /agent/schedules/<id>`: what to change.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSchedule {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub jitter_mins: Option<u32>,
+}
+
+impl Cron {
+    /// The shortest time between two fire minutes, in minutes, from the
+    /// minute and hour fields alone. The day fields only remove fire times,
+    /// so this is a lower bound on the real gap.
+    pub fn min_gap_mins(&self) -> u32 {
+        let fires: Vec<u32> = (0..24 * 60)
+            .filter(|m| self.hours[(m / 60) as usize] && self.minutes[(m % 60) as usize])
+            .collect();
+        let (Some(first), Some(last)) = (fires.first(), fires.last()) else {
+            return 24 * 60;
+        };
+        let wrap = first + 24 * 60 - last;
+        fires
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .fold(wrap, u32::min)
+    }
+}
+
+/// `jitter_mins` is 0..=60 and shorter than the gap between two fire times,
+/// so a jittered run always starts before the next occurrence's cron minute.
+pub fn check_jitter(cron: &Cron, jitter_mins: u32) -> Result<(), (&'static str, String)> {
+    if jitter_mins > MAX_JITTER_MINS {
+        return Err((
+            "invalid_jitter",
+            format!("jitter_mins must be 0..{MAX_JITTER_MINS}"),
+        ));
+    }
+    let gap = cron.min_gap_mins();
+    if jitter_mins > 0 && jitter_mins >= gap {
+        return Err((
+            "invalid_jitter",
+            format!(
+                "jitter_mins must be shorter than the {gap} minutes between two runs of this cron line"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn valid_input_name(name: &str) -> bool {
@@ -575,6 +695,9 @@ pub fn check_request(request: &CreateSchedule) -> Result<Cron, (&'static str, St
         .is_some_and(|w| !(1..=24 * 60).contains(&w))
     {
         return Err(("invalid_window", "window_mins must be 1..1440".into()));
+    }
+    if let Some(jitter) = request.jitter_mins {
+        check_jitter(&cron, jitter)?;
     }
     Ok(cron)
 }
@@ -849,7 +972,7 @@ impl Scheduler {
         let now = self.now();
         let mut store = self.lock();
         let id = store.next_id("s", now);
-        let schedule = Schedule {
+        let mut schedule = Schedule {
             id,
             name: request
                 .name
@@ -863,9 +986,14 @@ impl Scheduler {
             webhook: request.webhook,
             enabled: request.enabled.unwrap_or(true),
             window_mins: request.window_mins.unwrap_or(DEFAULT_WINDOW_MINS),
+            jitter_mins: request.jitter_mins.unwrap_or(0),
             created_at: now,
-            next_run_at: cron.next_after(now, &self.local),
+            next_run_at: None,
+            next_cron_at: None,
         };
+        if schedule.enabled {
+            schedule.plan_next(&cron, now, &self.local, &mut random_offset);
+        }
         let value = serde_json::to_value(&schedule).unwrap_or_default();
         store.schedules.push(schedule);
         self.save(&store);
@@ -885,20 +1013,74 @@ impl Scheduler {
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Option<serde_json::Value> {
+        self.update(
+            id,
+            UpdateSchedule {
+                enabled: Some(enabled),
+                jitter_mins: None,
+            },
+        )
+        .map(|result| {
+            result.unwrap_or_else(|(code, message)| {
+            serde_json::json!({ "ok": false, "error": code, "message": message })
+        })
+        })
+    }
+
+    /// Pause, resume or change the jitter of a schedule. An occurrence that
+    /// is already planned keeps its time on a resume of a running schedule;
+    /// a jitter change re-draws only the offset from the same cron minute.
+    pub fn update(
+        &self,
+        id: &str,
+        change: UpdateSchedule,
+    ) -> Option<Result<serde_json::Value, (&'static str, String)>> {
         let now = self.now();
         let mut store = self.lock();
         let schedule = store.schedules.iter_mut().find(|s| s.id == id)?;
-        schedule.enabled = enabled;
-        schedule.next_run_at = if enabled {
-            Cron::parse(&schedule.cron)
-                .ok()
-                .and_then(|c| c.next_after(now, &self.local))
-        } else {
-            None
-        };
+        let cron = Cron::parse(&schedule.cron).ok();
+        if let Some(jitter) = change.jitter_mins {
+            let checked = match &cron {
+                Some(cron) => check_jitter(cron, jitter),
+                None if jitter > MAX_JITTER_MINS => Err((
+                    "invalid_jitter",
+                    format!("jitter_mins must be 0..{MAX_JITTER_MINS}"),
+                )),
+                None => Ok(()),
+            };
+            if let Err(error) = checked {
+                return Some(Err(error));
+            }
+        }
+        let was_enabled = schedule.enabled;
+        if let Some(enabled) = change.enabled {
+            schedule.enabled = enabled;
+        }
+        let jitter_changed = change
+            .jitter_mins
+            .is_some_and(|jitter| jitter != schedule.jitter_mins);
+        if let Some(jitter) = change.jitter_mins {
+            schedule.jitter_mins = jitter;
+        }
+        if !schedule.enabled {
+            schedule.next_run_at = None;
+            schedule.next_cron_at = None;
+        } else if let Some(cron) = &cron {
+            if !was_enabled || schedule.next_run_at.is_none() {
+                schedule.plan_next(cron, now, &self.local, &mut random_offset);
+            } else if jitter_changed {
+                // A plan from before jitter existed is its own cron minute.
+                let base = schedule.next_cron_at.or(schedule.next_run_at);
+                if let Some(base) = base {
+                    schedule.next_cron_at = Some(base);
+                    schedule.next_run_at =
+                        Some(jittered(base, schedule.jitter_mins, &mut random_offset));
+                }
+            }
+        }
         let value = serde_json::to_value(&*schedule).unwrap_or_default();
         self.save(&store);
-        Some(serde_json::json!({ "ok": true, "schedule": value }))
+        Some(Ok(serde_json::json!({ "ok": true, "schedule": value })))
     }
 
     /// Queue a run of `id` now (the web page's and CLI's "run now").
@@ -1647,7 +1829,7 @@ pub async fn remove(
     }
 }
 
-/// `PATCH /agent/schedules/:id {"enabled": bool}`.
+/// `PATCH /agent/schedules/:id {"enabled"?: bool, "jitter_mins"?: 0..=60}`.
 pub async fn update(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1661,12 +1843,7 @@ pub async fn update(
         Ok(scheduler) => scheduler,
         Err(response) => return response,
     };
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Update {
-        enabled: bool,
-    }
-    let update: Update = match serde_json::from_str(&body) {
+    let update: UpdateSchedule = match serde_json::from_str(&body) {
         Ok(update) => update,
         Err(error) => {
             return error_response(
@@ -1676,11 +1853,19 @@ pub async fn update(
             )
         }
     };
+    if update.enabled.is_none() && update.jitter_mins.is_none() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "give enabled and/or jitter_mins",
+        );
+    }
     match valid_id(&id)
-        .then(|| scheduler.set_enabled(&id, update.enabled))
+        .then(|| scheduler.update(&id, update))
         .flatten()
     {
-        Some(value) => json_response(StatusCode::OK, value),
+        Some(Ok(value)) => json_response(StatusCode::OK, value),
+        Some(Err((code, message))) => error_response(StatusCode::BAD_REQUEST, code, &message),
         None => error_response(
             StatusCode::NOT_FOUND,
             "no_such_schedule",
@@ -1834,8 +2019,10 @@ mod tests {
             webhook: None,
             enabled: true,
             window_mins: 60,
+            jitter_mins: 0,
             created_at: WED,
             next_run_at: next,
+            next_cron_at: None,
         }
     }
 
@@ -2036,6 +2223,7 @@ mod tests {
             webhook: None,
             name: None,
             window_mins: None,
+            jitter_mins: None,
             enabled: None,
         }
     }
@@ -2102,5 +2290,115 @@ mod tests {
             .as_deref(),
             Some("flow failed: expectation_timeout at step 3")
         );
+    }
+    #[test]
+    fn jitter_offsets_stay_inside_the_window() {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..2000 {
+            let offset = random_offset(30 * 60);
+            assert!(offset < 30 * 60, "{offset}");
+            seen.insert(offset);
+        }
+        assert!(seen.len() > 100, "offsets are spread: {}", seen.len());
+        assert_eq!(random_offset(0), 0);
+        let mut job = schedule("s1", "0 9 * * *", None);
+        job.jitter_mins = 30;
+        let cron = Cron::parse(&job.cron).unwrap();
+        for _ in 0..200 {
+            job.plan_next(&cron, WED, &utc, &mut random_offset);
+            let base = job.next_cron_at.unwrap();
+            let at = job.next_run_at.unwrap();
+            assert_eq!(base, WED + 9 * 3600);
+            assert!(at >= base && at < base + 30 * 60, "{at}");
+        }
+        // A roll past the span is clamped to its last second.
+        assert_eq!(jittered(100, 1, &mut |_| 999), 159);
+    }
+
+    #[test]
+    fn a_jittered_run_starts_at_its_planned_time_and_its_window_counts_from_there() {
+        let mut job = schedule("s1", "0 9 * * *", None);
+        job.jitter_mins = 30;
+        let mut store = Store {
+            schedules: vec![job],
+            ..Default::default()
+        };
+        let offset = 17 * 60 + 5;
+        let mut roll = |span: u64| {
+            assert_eq!(span, 30 * 60);
+            offset
+        };
+        store.plan_with(WED + 8 * 3600, &utc, &mut roll);
+        let planned = WED + 9 * 3600 + offset;
+        assert_eq!(store.schedules[0].next_cron_at, Some(WED + 9 * 3600));
+        assert_eq!(store.schedules[0].next_run_at, Some(planned));
+        // The cron minute itself is not the start.
+        store.plan_with(WED + 9 * 3600, &utc, &mut roll);
+        assert!(store.runs.is_empty(), "not before the jittered time");
+        store.plan_with(planned, &utc, &mut roll);
+        assert_eq!(store.runs.len(), 1);
+        assert_eq!(store.runs[0].scheduled_for, planned);
+        assert_eq!(store.runs[0].deadline, planned + 3600);
+        assert_eq!(
+            store.schedules[0].next_run_at,
+            Some(WED + 86_400 + 9 * 3600 + offset)
+        );
+        // Postponed past cron + window: still inside the jittered window.
+        store.runs[0].state = RunState::Postponed;
+        assert!(store
+            .plan_with(WED + 10 * 3600 + 1, &utc, &mut roll)
+            .is_empty());
+        assert_eq!(store.runs[0].state, RunState::Postponed);
+        let ended = store.plan_with(planned + 3600 + 1, &utc, &mut roll);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(store.runs[0].state, RunState::Missed);
+    }
+
+    #[test]
+    fn no_jitter_starts_on_the_cron_minute_without_drawing() {
+        let mut store = Store {
+            schedules: vec![schedule("s1", "0 9 * * *", None)],
+            ..Default::default()
+        };
+        let mut roll = |_: u64| -> u64 { panic!("jitter 0 never draws") };
+        store.plan_with(WED, &utc, &mut roll);
+        assert_eq!(store.schedules[0].next_run_at, Some(WED + 9 * 3600));
+        store.plan_with(WED + 9 * 3600, &utc, &mut roll);
+        assert_eq!(store.runs[0].scheduled_for, WED + 9 * 3600);
+        assert_eq!(store.runs[0].deadline, WED + 10 * 3600);
+        // The stored field defaults to 0 for a schedule saved before jitter.
+        let old: Schedule = serde_json::from_value(serde_json::json!({
+            "id": "s1", "cron": "0 9 * * *", "kind": "flow", "target": "x",
+            "created_at": 1, "next_run_at": 5
+        }))
+        .unwrap();
+        assert_eq!(old.jitter_mins, 0);
+        assert_eq!(old.next_run_at, Some(5));
+    }
+
+    #[test]
+    fn jitter_is_checked_against_the_gap_between_runs() {
+        let gap = |c: &str| Cron::parse(c).unwrap().min_gap_mins();
+        assert_eq!(gap("0 9 * * *"), 1440);
+        assert_eq!(gap("0 * * * *"), 60);
+        assert_eq!(gap("*/15 * * * *"), 15);
+        assert_eq!(gap("50 23 * * *"), 1440);
+        assert_eq!(gap("0,50 9 * * *"), 50);
+        assert_eq!(gap("55 23,0 * * *"), 60, "wraps over midnight");
+        let mut r = request("0 9 * * *", JobKind::Flow, "system/x");
+        r.jitter_mins = Some(60);
+        assert!(check_request(&r).is_ok());
+        r.jitter_mins = Some(61);
+        assert_eq!(check_request(&r).unwrap_err().0, "invalid_jitter");
+        r.cron = "0 * * * *".into();
+        r.jitter_mins = Some(60);
+        assert_eq!(check_request(&r).unwrap_err().0, "invalid_jitter");
+        r.jitter_mins = Some(59);
+        assert!(check_request(&r).is_ok());
+        r.cron = "*/15 * * * *".into();
+        r.jitter_mins = Some(15);
+        assert_eq!(check_request(&r).unwrap_err().0, "invalid_jitter");
+        r.jitter_mins = Some(0);
+        assert!(check_request(&r).is_ok());
     }
 }
