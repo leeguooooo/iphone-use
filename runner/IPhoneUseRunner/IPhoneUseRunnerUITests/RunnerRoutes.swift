@@ -129,6 +129,7 @@ extension RunnerTests {
         return try launchApp(request)
       }
       if match(parts, "wda/apps/terminate") != nil { return try terminateApp(request) }
+      if match(parts, "wda/paste") != nil { return try pasteOnce(request) }
       if match(parts, "wda/keys") != nil { return try runnerKeys(request) }
       if match(parts, "wda/keyboard/dismiss") != nil { return try dismissKeyboard(request) }
       if match(parts, "url") != nil { return try openURL(request) }
@@ -1400,6 +1401,41 @@ extension RunnerTests {
       "name": "",
       "processArguments": ["args": [], "env": [:]],
     ])
+  }
+
+  /// One explicit clipboard replacement and one targeted key. Never press
+  /// Return, retry a key, change focus or read back a different field.
+  private func pasteOnce(_ request: HTTPRequest) throws -> HTTPResponse {
+    let body = try request.jsonObject()
+    guard let token = body["inputTarget"] as? String, let text = body["text"] as? String,
+          (1...1000).contains(text.unicodeScalars.count),
+          !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+    else { throw RunnerError.invalidArgument("invalid paste request; nothing was sent") }
+    let node = try checkedInputTarget(token)
+    guard let before = Self.completeText(try? fullElementValue(token, limit: 32768)),
+          before.utf16.count + text.utf16.count <= 32768
+    else { throw RunnerError.invalidArgument("paste requires a readable field; nothing was sent") }
+    let current = try checkedInputTarget(token)
+    guard current.pid == node.pid else {
+      throw RunnerError.invalidArgument("paste target changed; nothing was sent")
+    }
+    let board = UIPasteboard.general
+    let previous = board.changeCount
+    board.setItems([["public.utf8-plain-text": text]],
+                   options: [.localOnly: true, .expirationDate: Date(timeIntervalSinceNow: 30)])
+    let generation = board.changeCount
+    guard generation != previous, board.string == text, board.changeCount == generation,
+          IPURBridge.paste(intoProcess: current.pid)
+    else { throw RunnerError.failed("clipboard or paste event unconfirmed; do not retry") }
+    for sample in 0..<5 {
+      if sample > 0 { Thread.sleep(forTimeInterval: 0.1) }
+      guard let after = try? checkedInputTarget(token, requireFocus: false), after.pid == current.pid
+      else { break }
+      if Self.completeText(try? fullElementValue(token, limit: 32768)) == before + text {
+        return .value(["verified": true], headers: ["X-IPU-Gesture": "targeted-paste"])
+      }
+    }
+    throw RunnerError.failed("paste outcome unknown; inspect the original field and do not retry")
   }
 
   private func runnerKeys(_ request: HTTPRequest) throws -> HTTPResponse {

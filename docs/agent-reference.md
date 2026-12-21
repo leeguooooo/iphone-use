@@ -582,6 +582,17 @@ suffix. Do not send text, clear or a new budget with a continuation.
 {"type":"text","continue_token":"<the returned token>"}
 ```
 
+For a field that redraws after each character, `phone_type` accepts
+`{"paste":true,"text":"山东路"}` as a single action (HTTP `POST /agent/input`
+with `{"type":"paste","text":"山东路"}`). Use only with permission to replace
+the device clipboard. The new clipboard item is local to the phone and expires
+after 30 seconds. Previous contents are lost. Never use for secrets.
+Requires a focused, readable, non-secure field and a rebuilt Runner.
+Use 1–1000 characters without controls, at the end of the field.
+No clear, continuation, batch or fallback typing. Verification checks the
+original field for the old value plus the pasted text. If uncertain, inspect
+the screen for a paste prompt or changed field before doing anything else.
+
 MCP uses `phone_type {"continue_token":"…"}` or the `type_continue` step in
 `phone_run_steps`. A token can be used once and expires within 60 seconds;
 another action, ownership/privacy change, Runner restart, session replacement

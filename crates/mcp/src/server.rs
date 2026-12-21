@@ -125,6 +125,10 @@ pub struct ScrollParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TypeParams {
+    /// Explicitly overwrite the device clipboard with non-sensitive text and paste once
+    /// into a proven focused field. Local only, expires after 30s. No clear or continuation.
+    #[serde(default)]
+    pub paste: bool,
     /// Unicode text to start typing, up to 20000 scalars. Omit when continuing.
     #[schemars(length(max = 20000))]
     pub text: Option<String>,
@@ -143,6 +147,15 @@ pub struct TypeParams {
 
 impl TypeParams {
     fn action(&self) -> Result<serde_json::Value, &'static str> {
+        if self.paste {
+            if let Some(text) = self.text.as_deref().filter(|s| !s.is_empty()
+                && s.chars().count() <= 1000 && !s.chars().any(char::is_control)
+                && self.continue_token.is_none() && self.budget_ms.is_none() && self.clear.is_none())
+            {
+                return Ok(serde_json::json!({"type":"paste","text":text}));
+            }
+            return Err("Paste requires 1..1000 non-control characters without clear, budget or continuation.");
+        }
         match (&self.text, &self.continue_token) {
             (Some(text), None) if text.chars().count() <= MAX_TEXT_CHARS
                 && self.budget_ms.is_none_or(|ms| (6000..=15000).contains(&ms)) => {
@@ -4662,14 +4675,14 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
             }
             PhoneStep::Type { text, clear, budget_ms, after_ms } => {
                 validate_after(after_ms)?;
-                let action = TypeParams {text:Some(text), clear:Some(clear), budget_ms,
+                let action = TypeParams {paste:false, text:Some(text), clear:Some(clear), budget_ms,
                     continue_token:None, observe:None}.action()
                     .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
                 action_step(action, after_ms)
             }
             PhoneStep::TypeContinue { continue_token, after_ms } => {
                 validate_after(after_ms)?;
-                let action = TypeParams {text:None, clear:None, budget_ms:None,
+                let action = TypeParams {paste:false, text:None, clear:None, budget_ms:None,
                     continue_token:Some(continue_token), observe:None}.action()
                     .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
                 action_step(action, after_ms)
@@ -6106,13 +6119,22 @@ mod tests {
     }
 
     #[test]
+    fn paste_is_a_distinct_opt_in_without_typing_fallback() {
+        let action = |value| serde_json::from_value::<TypeParams>(value).unwrap().action();
+        assert_eq!(action(serde_json::json!({"text":"山东路","paste":true})).unwrap()["type"], "paste");
+        assert_eq!(action(serde_json::json!({"text":"山东路"})).unwrap()["type"], "text");
+        assert!(action(serde_json::json!({"text":"a","paste":true,"clear":true})).is_err());
+        assert!(action(serde_json::json!({"text":"a\n","paste":true})).is_err());
+    }
+
+    #[test]
     fn a_partially_typed_text_reaches_the_model_with_its_counts() {
         let (url, task) = scripted_daemon("502 Bad Gateway", partial_text_body(serde_json::json!({})));
         let handler = handler_for(&url);
         // The request stays small (the scripted daemon reads one 8 KiB
         // buffer); the answer is what is under test.
         let result = block(handler.phone_type(Parameters(TypeParams {
-            text: Some("x".repeat(600)),
+            paste: false, text: Some("x".repeat(600)),
             continue_token: None, budget_ms: None, clear: None,
             observe: Some(false),
         })));

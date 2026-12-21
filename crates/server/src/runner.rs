@@ -2324,6 +2324,22 @@ impl RunnerClient {
         Ok(())
     }
 
+    // A dedicated route prevents older Runners silently typing one character at a time.
+    pub(crate) async fn paste_to_target(&mut self, text: &str, token: &str) -> Result<()> {
+        let sid = self.ensure_session().await?.to_string();
+        let response = self
+            .post_req(format!("{}/session/{}/wda/paste", self.base, sid))
+            .json(&serde_json::json!({"text":text,"inputTarget":token}))
+            .send_signed(&self.auth)
+            .await
+            .context("POST guarded /wda/paste")?;
+        let body = ensure_runner_success(response, "POST guarded /wda/paste").await?;
+        if body.get("verified").and_then(serde_json::Value::as_bool) != Some(true) {
+            anyhow::bail!("paste outcome unknown: missing field verification");
+        }
+        Ok(())
+    }
+
     /// Each chunk is checked on the phone immediately before dispatch. A rejection must not
     /// trigger target reselection, refocusing or fallback to ordinary keys.
     pub async fn keys_to_target(

@@ -290,7 +290,7 @@ shortKeys = nil;selectionCalls = 0
   check(selectionCalls <= 1,"selection is never retried")
  }
  shortKeys = "delete";canSelect = true;selectionConfirmed = true;selectionWrong = false
-for path in ["/session/s/wda/keys","/session/s/element/id/clear"] {
+for path in ["/session/s/wda/keys","/session/s/wda/paste","/session/s/element/id/clear"] {
   check(InputTargetCheck.preservesBinding(path:path,binding:"id",body:["inputTarget":"id"]),"bound route preserves token")
 }
 for path in ["/tap","/home","/session/s/wda/keys","/session/s/element/other/clear"] {

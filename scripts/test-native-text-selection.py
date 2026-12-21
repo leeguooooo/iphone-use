@@ -13,7 +13,7 @@ program = r'''
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <objc/message.h>
-static NSString *text;
+static NSString *text, *lastLetter;
 static id range;
 static BOOL synthFailure, noEffect;
 static int synthCount, targetPID;
@@ -44,7 +44,7 @@ typedef void (*IPURMsgSendSetLongLong)(id,SEL,long long);
 @end
 @implementation FixturePath
 - (instancetype)initForTextInput{return [super init];}
-- (void)typeKey:(id)key modifiers:(unsigned long long)modifiers atOffset:(double)offset{}
+- (void)typeKey:(id)key modifiers:(unsigned long long)modifiers atOffset:(double)offset{if(modifiers==XCUIKeyModifierCommand)lastLetter=key;}
 @end
 static Class fixtureClass(NSString *name){return [name isEqualToString:@"XCSynthesizedEventRecord"]?FixtureRecord.class:FixturePath.class;}
 #define NSClassFromString fixtureClass
@@ -76,6 +76,10 @@ int main(void){@autoreleasepool{
  range=@"{0,500}junk";check([IPURBridge textSelectionForAXElement:@1 error:&error]==nil,"trailing range data cannot pass");
  range=@"{500,0}";int before=synthCount;check([IPURBridge selectAllTextForAXElement:@1 pid:99 retryState:nil error:&error]==nil&&synthCount==before,"wrong PID dispatches nothing");
  synthFailure=YES;check([IPURBridge selectAllTextForAXElement:@1 pid:42 retryState:nil error:&error]==nil&&synthCount==before+1,"uncertain selection is not replayed");
+ synthFailure=NO;before=synthCount;
+ check(![IPURBridge pasteIntoProcess:0]&&synthCount==before,"unbound paste refused");
+ check([IPURBridge pasteIntoProcess:52]&&synthCount==before+1&&targetPID==52&&[lastLetter isEqual:@"v"],"one Command-V targets only the bound process");
+ synthFailure=YES;check(![IPURBridge pasteIntoProcess:52]&&synthCount==before+2,"uncertain paste never retries");
  printf("Native text selection: %d production ObjC checks passed; synthetic AX/events only\n",checks);
 }return 0;}
 '''

@@ -6669,6 +6669,7 @@ const CAPABILITY_SINGLE_STEP_ACTIONS: &[&str] = &[
     "longpress",
     "multi_longpress",
     "open_url",
+    "paste",
     "perform",
     "picker",
     "pinch",
@@ -13057,6 +13058,31 @@ async fn direct_agent_action(
     }
     if !is_input_continuation(value) { w.discard_input_continuation(); }
     let custom_result: Option<anyhow::Result<()>> = match typ {
+        "paste" => {
+            let Some(text) = value.get("text").and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 1000 && !s.chars().any(char::is_control))
+                .filter(|_| value.as_object().is_some_and(|v| v.len() == 2))
+            else {
+                return RunnerControlOutcome::InvalidValue("paste needs only 1..1000 non-control characters");
+            };
+            let target = match w.input_target_for_text(text).await {
+                Ok(Some(token)) => token,
+                Ok(None) => return RunnerControlOutcome::Unsupported,
+                Err(error) => return input_target_refusal(&error).unwrap_or_else(||
+                    runner_failure_outcome(w, actionable, &error, typ, detail)),
+            };
+            if tokio::time::Instant::now() >= deadline || dispatch_allowed.is_some_and(|allowed| !allowed()) {
+                return RunnerControlOutcome::NotSent;
+            }
+            let result = w.paste_to_target(text, &target).await;
+            if result.is_ok() {
+                *detail = Some(serde_json::json!({"verification":{
+                    "status":"verified", "verified":true, "scope":"element_value",
+                    "reason":"pasted_value", "application_commit":"not_verified"
+                }}));
+            }
+            Some(result)
+        }
         "launch_app" => {
             let bundle = value
                 .get("bundle")

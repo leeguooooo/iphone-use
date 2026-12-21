@@ -136,6 +136,9 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
   NS_SWIFT_NAME(readValue(for:maxUTF16:placeholder:error:));
 
 
+/// Send one Command-V event to the verified foreground process.
++ (BOOL)pasteIntoProcess:(int)pid NS_SWIFT_NAME(paste(intoProcess:));
+
 /// Read the live value length and selected UTF-16 range, without changing selection.
 + (nullable NSDictionary<NSString *, NSNumber *> *)textSelectionForAXElement:(id)element
                                                                     error:(NSString *_Nullable *_Nullable)error
