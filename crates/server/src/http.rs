@@ -12296,7 +12296,7 @@ fn runner_rejected_response(detail: Option<&serde_json::Value>) -> Response {
 
 // NotSent itself marks the read path unhealthy. That flag cannot prove
 // a prior read failure caused this request to fail.
-const PRE_DISPATCH_HINT: &str = "This step was not sent. Check phone_status. If it reports read_failing, the runner answers but screen reads failed. Wait for drivable=true and verify the screen before trying a new action. Do not replay earlier steps.";
+const PRE_DISPATCH_HINT: &str = "Step not sent. Check phone_status. Under read_failing the runner answers but screen reads failed. Wait for drivable=true and verify the screen. Do not replay earlier steps.";
 
 fn runner_failed_before_dispatch_response() -> Response {
     with_security_headers(

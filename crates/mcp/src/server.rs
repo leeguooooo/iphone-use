@@ -4210,7 +4210,9 @@ impl ServerHandler for PhoneHandler {
             None => None,
         };
         let handler = selected.as_ref().unwrap_or(self);
-        let show_instance = instance.as_deref().filter(|_| !handler.daemon.same_target(&self.daemon));
+        // Display the endpoint change, not a credential change on the same
+        // daemon. Routing and handler reuse still require same_target.
+        let show_instance = instance.as_deref().filter(|_| handler.daemon.base_url() != self.daemon.base_url());
         let detail = if supports_error_detail(&name) {
             match request.arguments.as_mut().and_then(|args| args.remove("detail")) {
                 Some(serde_json::Value::Bool(value)) => value,
@@ -7848,7 +7850,10 @@ mod tests {
         });
         assert_eq!(result.is_error, Some(true));
         assert!(text_of(&result).contains("hosted_owner_unproven"));
-        assert_eq!(result.structured_content, Some(body));
+        let mut actual = result.structured_content.unwrap();
+        let fallback = actual.as_object_mut().unwrap().remove("fallback").unwrap();
+        assert!(fallback.as_str().unwrap().contains("phone_ocr"));
+        assert_eq!(actual, body);
     }
 
     #[test]
