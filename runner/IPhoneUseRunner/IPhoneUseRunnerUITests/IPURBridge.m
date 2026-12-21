@@ -491,6 +491,42 @@ static BOOL IPURUseRequestCache(void)
       }
     }
   }
+  // A landscape screen can still have a portrait AX hit-test space. Only
+  // retry when every clipped column missed and the in-bounds hits agree.
+  // Require a fresh majority for the same active app, without pooling grids.
+  if (chosen == nil && center.x > center.y && hits.count == 9 && votes.count == 1) {
+    NSNumber *candidate = votes.allKeys.firstObject;
+    BOOL clipped = YES;
+    for (NSUInteger i = 0; i < 9 && clipped; i++) {
+      BOOL outside = center.x * factors[i][0] >= center.y * 2;
+      clipped = outside == (hits[i] == NSNull.null);
+    }
+    if (!clipped) {
+      [diagnostic appendString:@" portrait_retry:skipped(pattern)"];
+    } else if (candidates[candidate] == nil) {
+      // A hosted PID must still be attributed by the hosted-owner path below.
+      [diagnostic appendString:@" portrait_retry:skipped(hosted)"];
+    } else {
+      NSUInteger matching = 0, tested = 0;
+      while (matching < 5 && matching + (9 - tested) >= 5) {
+        NSUInteger i = tested++;
+        CGPoint point = CGPointMake(center.y * factors[i][0], center.x * factors[i][1]);
+        NSError *error = nil;
+        id hit = nil;
+        @try {
+          hit = ((IPURMsgSendHitTestSnapshot)objc_msgSend)(axClient, hitTest, nil, point, &error);
+        } @catch (__unused NSException *exception) { hit = nil; }
+        if (!error && [self pidForAXElement:hit] == candidate.intValue) matching++;
+      }
+      if (matching >= 5 && CGPointEqualToPoint(probe(), center)) {
+        chosen = candidates[candidate];
+        chosenPID = candidate.intValue;
+      } else {
+        [diagnostic appendFormat:@" portrait_retry:%lu/%lu(%@)", (unsigned long)matching,
+          (unsigned long)tested, matching >= 5 ? @"geometry_changed" : @"no_majority"];
+      }
+    }
+  }
   if (chosen == nil && hits.count == 9) {
     BOOL hasHostedHit = NO;
     for (id hit in hits) if (hit != NSNull.null && candidates[@([self pidForAXElement:hit])] == nil) hasHostedHit = YES;
