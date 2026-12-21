@@ -34,6 +34,15 @@ program = r'''
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/message.h>
 #import <math.h>
+typedef long long (*IPURMsgSendLongLong)(id, SEL);
+static id currentDisplay;
+@interface XCUIScreen : NSObject
++ (id)mainScreen;
+@property long long displayID;
+@end
+@implementation XCUIScreen
++ (id)mainScreen { return currentDisplay; }
+@end
 typedef id (*IPURMsgSendHitTestSnapshot)(id, SEL, id, CGPoint, NSError **);
 @interface IPURBridge : NSObject
 + (NSArray *)activeApplicationElements;
@@ -97,6 +106,7 @@ program += r'''
 - (id)hitTestElement:(id)unused withPoint:(id)point error:(NSError **)error { abort(); }
 @end
 '''
+program += block(source, "static unsigned long long IPURMainDisplayID(void)\n{") + "\n"
 program += cache + "\n"
 program += block(source, "static id IPURKVC(id snapshot, NSString *key)\n{") + "\n"
 program += block(source, "static NSDictionary *IPURHostedHitOwners(") + "\n"
@@ -145,6 +155,15 @@ static void expect(int wanted, NSInteger bound) {
   check(calls <= bound, @"hit calls bounded");
 }
 int main(void) { @autoreleasepool {
+  XCUIScreen *screen = [XCUIScreen new];
+  screen.displayID = 41; currentDisplay = screen;
+  check(IPURMainDisplayID() == 41, @"initial display");
+  screen.displayID = 52;
+  check(IPURMainDisplayID() == 52, @"display changes without process restart");
+  currentDisplay = [NSObject new];
+  check(IPURMainDisplayID() == 0, @"missing selector never reuses a stale display");
+  reset(@[root(42)],@[@42,@42,@0,@0,@0,@42,@0,@0,@42]);expect(0,9);
+  check([[IPURBridge lastForegroundDiagnostic] containsString:@"grid:390x844:AA./AA./..."],@"four clipped hits remain unproven");
   // Only the x=0.4 column is within the portrait width at 874 x 402.
   NSArray *clipped = @[@0,@42,@0,@0,@42,@0,@0,@0,@42];
   reset(@[root(42)],clipped);landscape=YES;expect(42,14);

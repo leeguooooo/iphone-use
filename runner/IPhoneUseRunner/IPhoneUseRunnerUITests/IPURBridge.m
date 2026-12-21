@@ -611,9 +611,22 @@ static BOOL IPURUseRequestCache(void)
     }
     NSString *ownersText = hostedOwners.count
       ? [@" hosted_owners:" stringByAppendingString:[hostedOwners.array componentsJoinedByString:@","]] : @"";
-    IPURForegroundDiagnosticText = [NSString stringWithFormat:@"votes %@ of %lu probes, %lu missed, %lu hosted;%@%@",
+    // Report the spatial pattern without taking another snapshot. Rows are
+    // top to bottom, columns left to right. Keep hosted_owners last.
+    NSMutableString *grid = [NSMutableString string];
+    if (hits.count == 9) {
+      const NSUInteger order[] = {1, 5, 3, 8, 0, 6, 4, 7, 2};
+      [grid appendFormat:@" grid:%.0fx%.0f:", center.x * 2, center.y * 2];
+      for (NSUInteger i = 0; i < 9; i++) {
+        if (i == 3 || i == 6) [grid appendString:@"/"];
+        id hit = hits[order[i]];
+        [grid appendString:hit == NSNull.null ? @"." :
+          (candidates[@([self pidForAXElement:hit])] ? @"A" : @"H")];
+      }
+    }
+    IPURForegroundDiagnosticText = [NSString stringWithFormat:@"votes %@ of %lu probes, %lu missed, %lu hosted;%@%@%@",
       [tally componentsJoinedByString:@" "], (unsigned long)hits.count, (unsigned long)missed, (unsigned long)hosted,
-      diagnostic.length ? diagnostic : @" no hosted proof attempted", ownersText];
+      diagnostic.length ? diagnostic : @" no hosted proof attempted", grid, ownersText];
   }
   if (chosen != nil) {
     if (pid != NULL) *pid = chosenPID;
@@ -1624,16 +1637,11 @@ static BOOL IPURSynthesizeRecord(id record, NSError **error)
 
 static unsigned long long IPURMainDisplayID(void)
 {
-  static unsigned long long displayID;
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    id screen = XCUIScreen.mainScreen;
-    SEL selector = NSSelectorFromString(@"displayID");
-    if ([screen respondsToSelector:selector]) {
-      displayID = (unsigned long long)((IPURMsgSendLongLong)objc_msgSend)(screen, selector);
-    }
-  });
-  return displayID;
+  // Folding can change the target display without restarting XCTest.
+  id screen = XCUIScreen.mainScreen;
+  SEL selector = NSSelectorFromString(@"displayID");
+  if (![screen respondsToSelector:selector]) return 0;
+  return (unsigned long long)((IPURMsgSendLongLong)objc_msgSend)(screen, selector);
 }
 
 /// The interface orientation the touch paths being built are turned from (main thread; set per record).

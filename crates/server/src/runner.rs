@@ -3134,6 +3134,7 @@ impl RunnerClient {
         self.invalidate_session();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let mut last_probe_error: Option<String> = None;
+        let mut saw_unlocked = false;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -3142,8 +3143,15 @@ impl RunnerClient {
             let probe_budget = remaining.min(Duration::from_millis(500));
             match tokio::time::timeout(probe_budget, self.locked_unattached()).await {
                 Ok(Ok(true)) => return Ok(()),
-                Ok(Ok(false)) => last_probe_error = None,
+                Ok(Ok(false)) => {
+                    saw_unlocked = true;
+                    last_probe_error = None;
+                }
                 Ok(Err(error)) => last_probe_error = Some(format!("{error:#}")),
+                // A final probe may have only a few milliseconds left. A
+                // deadline cut-off must not replace a real response or a
+                // full-budget failure. Still accept a late positive above.
+                Err(_) if saw_unlocked && probe_budget < Duration::from_millis(500) => break,
                 Err(_) => last_probe_error = Some("GET /wda/locked timed out".to_string()),
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
