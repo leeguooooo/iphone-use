@@ -394,3 +394,101 @@ fn on_the_phone_a_due_flow_runs_in_process_as_its_own_owner() {
     );
     assert!(run["artifacts"].is_string(), "{run}");
 }
+
+#[test]
+fn a_jittered_occurrence_keeps_its_planned_time_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = fake_daemon();
+    let (mcp, log) = fake_mcp(dir.path());
+    let planned = NINE + 17 * 60 + 5;
+    let path = dir.path().join("schedules.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "schedules": [{
+                "id": "s1", "cron": "0 9 * * *", "kind": "flow", "target": "system/x",
+                "confirm_side_effects": false, "enabled": true, "window_mins": 60,
+                "jitter_mins": 30, "created_at": NINE - 86_400,
+                "next_run_at": planned, "next_cron_at": NINE
+            }],
+            "runs": [], "seq": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let clock = Arc::new(AtomicU64::new(NINE + 30));
+    let s = scheduler(dir.path(), &daemon, mcp.clone(), clock.clone());
+    // The cron minute has passed but the planned time has not: nothing runs.
+    block(s.tick());
+    assert!(s.runs(None).unwrap()["runs"].as_array().unwrap().is_empty());
+    let listed = &s.list()["schedules"][0];
+    assert_eq!(listed["next_run_at"], planned);
+    assert_eq!(listed["jitter_mins"], 30);
+    drop(s);
+
+    // A restarted daemon does not re-roll the occurrence.
+    let s = scheduler(dir.path(), &daemon, mcp.clone(), clock.clone());
+    block(s.tick());
+    assert_eq!(s.list()["schedules"][0]["next_run_at"], planned);
+    assert!(!log.exists() || !std::fs::read_to_string(&log).unwrap().contains("flow run"));
+
+    // Busy at the planned time: the window counts from it, not from 9:00.
+    *daemon.status.lock().unwrap() = r#"{"drivable":true,"owner":"claude-42"}"#.into();
+    clock.store(planned, Ordering::SeqCst);
+    block(s.tick());
+    let run = last_run(&s);
+    assert_eq!(run["state"], "postponed", "{run}");
+    assert_eq!(run["scheduled_for"], planned);
+    assert_eq!(run["deadline"], planned + 3600);
+    let next = s.list()["schedules"][0]["next_run_at"].as_u64().unwrap();
+    let base = s.list()["schedules"][0]["next_cron_at"].as_u64().unwrap();
+    assert!(
+        base > NINE && next >= base && next < base + 30 * 60,
+        "{base} {next}"
+    );
+
+    // Past 10:00 (cron + window) the run is still alive and starts.
+    *daemon.status.lock().unwrap() = r#"{"drivable":true,"owner":null}"#.into();
+    clock.store(NINE + 3600 + 600, Ordering::SeqCst);
+    block(s.tick());
+    assert_eq!(last_run(&s)["state"], "passed", "{}", last_run(&s));
+}
+
+#[test]
+fn patching_the_jitter_redraws_the_offset_from_the_same_cron_minute() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = fake_daemon();
+    let (mcp, _log) = fake_mcp(dir.path());
+    store_with(dir.path(), "system/x");
+    let clock = Arc::new(AtomicU64::new(NINE - 3600));
+    let s = scheduler(dir.path(), &daemon, mcp, clock);
+    let change = |enabled: Option<bool>, jitter: Option<u32>| schedules::UpdateSchedule {
+        enabled,
+        jitter_mins: jitter,
+    };
+    let err = s.update("s1", change(None, Some(61))).unwrap().unwrap_err();
+    assert_eq!(err.0, "invalid_jitter");
+    let value = s.update("s1", change(None, Some(45))).unwrap().unwrap();
+    let schedule = &value["schedule"];
+    assert_eq!(schedule["jitter_mins"], 45);
+    assert_eq!(schedule["next_cron_at"], NINE);
+    let at = schedule["next_run_at"].as_u64().unwrap();
+    assert!((NINE..NINE + 45 * 60).contains(&at), "{at}");
+    // Resuming a running schedule keeps the planned occurrence.
+    let value = s.update("s1", change(Some(true), None)).unwrap().unwrap();
+    assert_eq!(value["schedule"]["next_run_at"], at);
+    // Persisted.
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("schedules.json")).unwrap()).unwrap();
+    assert_eq!(saved["schedules"][0]["next_run_at"], at);
+    assert_eq!(saved["schedules"][0]["jitter_mins"], 45);
+    // Pause drops the plan; jitter 0 then plans on the cron minute again.
+    s.update("s1", change(Some(false), Some(0)))
+        .unwrap()
+        .unwrap();
+    let value = s.update("s1", change(Some(true), None)).unwrap().unwrap();
+    assert_eq!(
+        value["schedule"]["next_run_at"],
+        value["schedule"]["next_cron_at"]
+    );
+}

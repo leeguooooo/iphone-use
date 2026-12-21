@@ -153,8 +153,9 @@ container) next to the registry's; tasks and schedules on that daemon find both.
   current trail's draft (what the last task did). → `{"ok": true, "saved": {"id", "source": "local", …}}`;
   `422 invalid_flow` with the reason.
 - Schedules: `GET/POST /agent/schedules` (`{"cron": "0 7 * * *", "kind": "flow", "target":
-  "myapp/daily-check", "inputs": {}, "confirm_side_effects": false, "name": "…"}`),
-  `DELETE/PATCH /agent/schedules/<id>`, `POST /agent/schedules/<id>/run` (run now),
+  "myapp/daily-check", "inputs": {}, "confirm_side_effects": false, "name": "…", "jitter_mins"?: 20}`;
+  `jitter_mins` 0–60 starts each run at a random time that many minutes after the cron minute),
+  `DELETE/PATCH /agent/schedules/<id>` (`{"enabled"?: bool, "jitter_mins"?: n}`), `POST /agent/schedules/<id>/run` (run now),
   `GET /agent/schedules/<id>/runs`, `GET /agent/schedules/runs`. On the phone the daemon runs them
   in process; a flow that sends, pays or deletes needs `confirm_side_effects: true`.
 - `POST /agent/flow/run {"id": "app/flow", "inputs"?: {…}, "confirm"?: bool}` runs a flow now, in process, as the caller's owner, and answers `{"ok", "result"}`.

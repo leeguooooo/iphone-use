@@ -121,6 +121,7 @@
       </label>
       <label>名称（可选）<input name="name" maxlength="100"></label>
       <label>时间窗口（分钟）<input name="window_mins" type="number" min="1" max="1440" value="60"></label>
+      <label>随机延后（分钟）<input name="jitter_mins" type="number" min="0" max="60" value="0"></label>
       <label class="check wide"><input type="checkbox" name="confirm_side_effects"> 这个任务会发送、发布、付款或删除，我确认允许它定时执行</label>
       <div class="err" id="createErr"></div>
       <div><button class="primary" type="submit">创建</button></div>
@@ -149,6 +150,7 @@ const I18N_EN = {
   'flow 填 registry id 或绝对路径；测试套件填绝对路径': 'For a flow, a registry id or absolute path; for a test suite, an absolute path',
   '名称（可选）': 'Name (optional)',
   '时间窗口（分钟）': 'Time window (minutes)',
+  '随机延后（分钟）': 'Random delay (minutes)',
   '这个任务会发送、发布、付款或删除，我确认允许它定时执行': 'This schedule sends, posts, pays or deletes things, and I allow it to run on a schedule',
   '创建': 'Create',
   // run states
@@ -302,6 +304,8 @@ document.getElementById('create').addEventListener('submit', async (event) => {
     confirm_side_effects: f.confirm_side_effects.checked,
     window_mins: Number(f.window_mins.value) || 60,
   };
+  const jitter = Number(f.jitter_mins.value) || 0;
+  if (jitter > 0) body.jitter_mins = jitter;
   if (f.name.value.trim()) body.name = f.name.value.trim();
   const err = document.getElementById('createErr');
   err.textContent = '';

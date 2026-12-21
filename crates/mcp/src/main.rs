@@ -127,9 +127,20 @@ enum ScheduleCommand {
         /// POST a JSON event here when a run fails or is missed.
         #[arg(long)]
         webhook: Option<String>,
-        /// Minutes after the scheduled time a run may still start (default 60).
+        /// Minutes after the planned start a run may still start (default 60).
         #[arg(long)]
         window_mins: Option<u32>,
+        /// Start each run at a random time up to this many minutes after the
+        /// cron minute (0-60, shorter than the gap between runs; default 0).
+        #[arg(long)]
+        jitter_mins: Option<u32>,
+    },
+    /// Change a schedule: its random start delay (--jitter-mins).
+    Update {
+        id: String,
+        /// Random start delay in minutes, 0-60 (0 starts on the cron minute).
+        #[arg(long)]
+        jitter_mins: u32,
     },
     /// List schedules with their next and last run.
     List {
@@ -360,13 +371,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     if let Some(Command::Schedule { command }) = cli.command {
         let daemon = client::DaemonClient::from_env();
         return match command {
-            ScheduleCommand::Add { cron, flow, test, inputs, confirm, name, webhook, window_mins } => {
+            ScheduleCommand::Add { cron, flow, test, inputs, confirm, name, webhook, window_mins, jitter_mins } => {
                 schedule::add(
                     &daemon,
-                    schedule::AddOptions { cron, flow, test, inputs, confirm, name, webhook, window_mins },
+                    schedule::AddOptions { cron, flow, test, inputs, confirm, name, webhook, window_mins, jitter_mins },
                 )
                 .await
             }
+            ScheduleCommand::Update { id, jitter_mins } => schedule::set_jitter(&daemon, &id, jitter_mins).await,
             ScheduleCommand::List { json } => schedule::list(&daemon, json).await,
             ScheduleCommand::Runs { id, json } => schedule::runs(&daemon, id.as_deref(), json).await,
             ScheduleCommand::Run { id } => schedule::run_now(&daemon, &id).await,

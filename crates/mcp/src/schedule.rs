@@ -40,6 +40,15 @@ fn when(unix: Option<u64>) -> String {
     )
 }
 
+/// `next 2026-12-21 09:17`, with the jitter when the schedule has one.
+fn jitter_note(schedule: &serde_json::Value) -> String {
+    let next = when(schedule["next_run_at"].as_u64());
+    match schedule["jitter_mins"].as_u64() {
+        Some(jitter) if jitter > 0 => format!("{next} (cron + random 0-{jitter} min)"),
+        _ => next,
+    }
+}
+
 pub struct AddOptions {
     pub cron: String,
     pub flow: Option<String>,
@@ -49,6 +58,7 @@ pub struct AddOptions {
     pub name: Option<String>,
     pub webhook: Option<String>,
     pub window_mins: Option<u32>,
+    pub jitter_mins: Option<u32>,
 }
 
 pub async fn add(daemon: &DaemonClient, options: AddOptions) -> Result<()> {
@@ -90,6 +100,10 @@ pub async fn add(daemon: &DaemonClient, options: AddOptions) -> Result<()> {
     }
     if let Some(window) = options.window_mins {
         body["window_mins"] = serde_json::json!(window);
+    }
+    // Sent only when given: an older daemon rejects unknown fields.
+    if let Some(jitter) = options.jitter_mins {
+        body["jitter_mins"] = serde_json::json!(jitter);
     }
     let json = answer(
         daemon
@@ -137,7 +151,7 @@ pub async fn list(daemon: &DaemonClient, json_out: bool) -> Result<()> {
             } else {
                 ""
             },
-            when(s["next_run_at"].as_u64()),
+            jitter_note(&s),
             last["state"].as_str().unwrap_or("—"),
             last["summary"]
                 .as_str()
@@ -222,5 +236,23 @@ pub async fn set_enabled(daemon: &DaemonClient, id: &str, enabled: bool) -> Resu
             .await?,
     )?;
     println!("{id} {}", if enabled { "resumed" } else { "paused" });
+    Ok(())
+}
+
+pub async fn set_jitter(daemon: &DaemonClient, id: &str, jitter_mins: u32) -> Result<()> {
+    let body = serde_json::json!({ "jitter_mins": jitter_mins });
+    let json = answer(
+        daemon
+            .request_json(
+                Method::PATCH,
+                &format!("/agent/schedules/{id}"),
+                Some(&body),
+            )
+            .await?,
+    )?;
+    println!(
+        "{id} jitter {jitter_mins} min, next run {}",
+        when(json["schedule"]["next_run_at"].as_u64())
+    );
     Ok(())
 }
