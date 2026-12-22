@@ -501,6 +501,7 @@ final class RunnerHTTPServer {
   init(
     port: UInt16,
     auth: RunnerAuth,
+    loopbackOnly: Bool = false,
     inlineHandler: @escaping (HTTPRequest) -> HTTPResponse?,
     captureHandler: @escaping (HTTPRequest) -> HTTPResponse? = { _ in nil },
     mainHandler: @escaping (HTTPRequest) -> HTTPResponse
@@ -509,6 +510,7 @@ final class RunnerHTTPServer {
       throw RunnerError.invalidArgument("invalid port \(port)")
     }
     let parameters = NWParameters.tcp
+    if loopbackOnly { parameters.requiredInterfaceType = .loopback }
     parameters.allowLocalEndpointReuse = true
     listener = try NWListener(using: parameters, on: endpointPort)
     self.auth = auth

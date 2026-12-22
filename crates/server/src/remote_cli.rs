@@ -12,8 +12,15 @@ use server::remote::{self, RemoteConfig};
 
 use crate::onboarding::{terminal_qr, Target};
 
+mod connect_back;
+
 #[derive(Subcommand, Debug)]
 pub enum RemoteAction {
+    /// Receive a paired Runner's outbound connection on this Mac.
+    ConnectBack {
+        #[command(subcommand)]
+        action: connect_back::Action,
+    },
     /// Show what is on and the addresses to connect from elsewhere.
     Status {
         /// Print the status as JSON.
@@ -97,6 +104,7 @@ pub fn run(target: &Target, action: Option<RemoteAction>) -> Result<i32> {
         RemoteAction::Tailscale { action } => tailscale(target, &state_dir, action),
         RemoteAction::Cloudflare { action } => cloudflare(target, &state_dir, action),
         RemoteAction::Pair => pair(target),
+        RemoteAction::ConnectBack { action } => connect_back::run(target, action),
     }
 }
 

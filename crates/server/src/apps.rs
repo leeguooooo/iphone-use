@@ -239,3 +239,34 @@ mod tests {
         assert_eq!(rfc3339(1_788_606_120), "2026-09-05T11:02:00Z");
     }
 }
+
+// Never return the enclosing enrollment or arbitrary fields from it.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn paired_inventory(bytes: &[u8], target: &str) -> Option<Value> {
+    if target.is_empty() || bytes.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut profile: Value = serde_json::from_slice(bytes).ok()?;
+    let inventory = profile.get_mut("inventory")?.take();
+    (profile["id"] == target
+        && inventory["udid"] == target
+        && inventory["ok"] == true
+        && inventory["source"] == "paired_snapshot"
+        && !inventory["apps"].as_array()?.is_empty())
+    .then_some(inventory)
+}
+
+#[test]
+fn pairing_inventory_is_scoped_and_excludes_credentials() {
+    let mut profile = json!({"id":"abc","key":"private","inventory":{
+        "ok":true,"udid":"abc","source":"paired_snapshot","apps":[{"bundle":"test.clock"}]}});
+    let read = |v: &Value, id| paired_inventory(v.to_string().as_bytes(), id);
+    assert_eq!(read(&profile, "abc").unwrap(), profile["inventory"]);
+    assert!(read(&profile, "other").is_none());
+    profile["inventory"]["udid"] = json!("other");
+    assert!(read(&profile, "abc").is_none());
+    profile["inventory"]["udid"] = json!("abc");
+    profile["inventory"]["apps"] = json!([]);
+    assert!(read(&profile, "abc").is_none());
+    assert!(read(&json!({}), "abc").is_none());
+}
