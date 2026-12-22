@@ -1177,6 +1177,7 @@ fn reconnect_on_use_stopped(tool: &str, wait: &ReconnectWait) -> CallToolResult 
         "starting the device runner may need the passcode on the iPhone to allow automation. If the phone shows that prompt, ask the person to enter it there (never ask for the passcode itself), then call this tool again; if no prompt is showing, check phone_status (hint, setup_message) and the phone's connection instead."
     } else {
         match wait.outcome {
+            "refused" => "the status probe was refused; check access and rate limits before continuing.",
             "retrying" => "the daemon is retrying on its own; call this tool again after wait.status.setup_retry.next_in_secs before asking a person to act.",
             "blocked" => "a person has to clear wait.status.setup_blocked_on (see wait.status.hint) before the phone can be used; tell them, then call this tool again.",
             "stopped" => "the phone was handed to a person or the session was ended on the phone; ask before taking it back.",
@@ -1650,6 +1651,14 @@ impl PhoneHandler {
                     if let Some(done) = done {
                         break done;
                     }
+                }
+                Err(e) if e.downcast_ref::<crate::client::DaemonHttpError>()
+                    .is_some_and(|err| matches!(err.status.as_u16(), 401 | 403 | 429)) => {
+                    // Credentials can change during startup. Do not poll a
+                    // refusal into a lockout or publish a stale ready verdict.
+                    last_status = None;
+                    last_error = Some("status refused; check access or rate limit before a new request".into());
+                    break "refused";
                 }
                 Err(e) => last_error = Some(format!("{e:#}")),
             }

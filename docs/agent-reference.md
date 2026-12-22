@@ -590,7 +590,13 @@ after 30 seconds. Previous contents are lost. Never use for secrets.
 Requires a focused, empty, readable, non-secure field and a rebuilt Runner.
 Use 1–1000 characters without controls. The Runner briefly comes to the
 foreground to write the clipboard, returns to the original application,
-rechecks the field and opens the native Paste menu. A change of focus or
+rechecks the field and opens the native Paste menu. In a hosted editor,
+a temporary native layer may disappear over the web field. The Runner can
+restore focus once only when the original web element was identified before
+the switch and matches by live AX handle, geometry and placeholder with
+no competing focus. No coordinates guessed from screenshots are used.
+The Runner then verifies the unique native Paste item and clipboard generation.
+A change of focus or
 an unavailable menu can stop the action after the clipboard changed.
 No clear, continuation, batch or fallback typing. Verification checks the
 original field for an exact match. When a web view replaces its input node,
@@ -2267,7 +2273,8 @@ publishes every tool. Clients that send an MCP progress token receive stage
 notifications during a reconnect. To watch an existing startup without
 requesting one, use `phone_status(wait_secs=60, fields=["drivable","setup_phase"])`.
 It returns the selected fields and a separate `wait` summary. The wait never
-triggers prewarming, even when prewarming is enabled. `wait.observed_phases[].at_ms` is the first
+triggers prewarming, even when prewarming is enabled. A 401, 403 or 429 stops
+the wait with outcome `refused` instead of polling a rejected request. `wait.observed_phases[].at_ms` is the first
 poll that observed each stage, measured from the start of the transition.
 Short stages can fall between samples. `elapsed_ms` includes the mode request.
 

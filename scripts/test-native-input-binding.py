@@ -33,7 +33,7 @@ def statement(source, marker):
 
 routes = (SOURCE / 'RunnerRoutes.swift').read_text()
 methods = '\n'.join(block(routes, '  private func ' + name + '(').replace('private func', 'func', 1)
-                    for name in ['inputTarget', 'checkInputTarget', 'checkedInputTarget',
+                    for name in ['pastePair', 'inputTarget', 'checkInputTarget', 'checkedInputTarget',
                                  'boundKeys', 'boundClearState', 'clearBoundInput',
                                  'selectedInputTarget', 'checkedReplacementTarget', 'focusReplacementTarget'])
 # boundKeys waits for the keyboard and reads the field around typing with these production members.
@@ -52,6 +52,8 @@ final class UINode {
   var parent: UINode?
   var children: [UINode] = []
   var rect = CGRect(x: 0, y: 0, width: 100, height: 40)
+  var placeholder: String?
+  var value: String?
   var label: String?
   var identifier: String?
   var visible = true
@@ -95,6 +97,7 @@ var focusEffect: (() -> Void)?
 var focusError: String?
 enum IPURBridge {
   static func invalidateRequestCache() {}
+  static func sameAXElement(_ a:AnyObject, _ b:AnyObject) -> Bool { a === b }
   static func pid(forAXElement element:AnyObject) -> Int32 { 42 }
   static func synthesizeFocusTap(forAXElement element:AnyObject,at point:CGPoint,pid:Int32,
       allowDispatch:() -> Bool) -> String? {
@@ -179,6 +182,29 @@ func refused(_ run:() throws -> Void, status:Int,_ message:String) {
   do {try run();check(false,message)}
   catch let e as RunnerError {check(e.status == status,message)}
   catch {check(false,"unexpected error: \(error)")}
+}
+do {
+  let pair = RunnerTests()
+  let base = UINode()
+  pair.node.placeholder = "area"; base.placeholder = "area"
+  base.value = "area"; base.isFocused = false
+  pair.root.nodes.append(base)
+  check(pair.pastePair(pair.node)?.0 === base, "native editor linked to one web anchor")
+  pair.root.nodes = [base]
+  check(pair.pastePair(pair.node, anchor: base)?.0 === base, "original anchor survives editor loss")
+  let impostor = UINode()
+  impostor.placeholder = base.placeholder; impostor.value = base.value; impostor.isFocused = false
+  pair.root.nodes = [impostor]
+  check(pair.pastePair(pair.node, anchor: base) == nil, "identical geometry cannot substitute a different AX handle")
+  pair.root.nodes = [base, impostor]
+  check(pair.pastePair(pair.node, anchor: base) == nil, "ambiguous anchor refused")
+  pair.root.nodes = [base]
+  base.rect.origin.x += 5
+  check(pair.pastePair(pair.node, anchor: base) == nil, "moved field refused")
+  base.rect.origin.x -= 5
+  let secure = UINode(); secure.type = "XCUIElementTypeSecureTextField"
+  pair.root.nodes = [base,secure]
+  check(pair.pastePair(pair.node, anchor: base) == nil, "different focus refused")
 }
 let r = RunnerTests();let t = try token(r)
 _ = try r.boundKeys("once",token:t,frequency:60)

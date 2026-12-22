@@ -18,6 +18,7 @@ seen = []
 seen_lock = threading.Lock()
 servers = []
 progress = []
+refuse_status = False
 ax_failure = None
 blocked = False
 inventory_gate = threading.Barrier(2, timeout=1.5)
@@ -82,6 +83,8 @@ class Daemon(http.server.BaseHTTPRequestHandler):
                      'target_configured': self.server.name != 'B',
                      'recovery_owner': 'unconfigured' if self.server.name == 'B' else 'daemon',
                      'recovery': {'cause': 'target_unconfigured', 'actor': 'agent'} if self.server.name == 'B' else None}
+        if self.path == '/agent/status' and refuse_status:
+            code, value = 401, {'error': 'unauthorized'}
         if self.path == '/agent/status' and blocked:
             value['human_handoff'] = True
         encoded = json.dumps(value).encode()
@@ -199,6 +202,13 @@ try:
             assert data['drivable'] and data['wait']['outcome'] == 'drivable'
             assert list(sorted(data)) == ['drivable', 'wait']
             assert [r[1] for r in seen[start:]] == ['GET']
+            refuse_status = True
+            start = len(seen)
+            watch = call('phone_status', fields=['drivable'], wait_secs=4)['result']
+            data = json.loads(watch['content'][0]['text'])
+            assert data['wait']['outcome'] == 'refused' and not data['drivable']
+            assert len(seen) == start + 1, 'do not poll an authorization refusal'
+            refuse_status = False
             # No explicit instance keeps startup configuration and ambient credentials.
             assert 'result' in call('phone_status')
             assert seen[-1][0] == 'A' and seen[-1][3] == 'Bearer ambient-token'
