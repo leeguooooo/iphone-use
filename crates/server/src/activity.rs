@@ -464,6 +464,7 @@ fn describe_words(action: &Value, rows: Option<&[ElementRow]>) -> Line {
     match typ {
         "tap" | "tap_locator" => on("Tapped", "点按"),
         "longpress" => on("Long-pressed", "长按"),
+        "paste" => line("Pasted text", "粘贴文本"),
         "set_value" => on("Filled in", "填写"),
         "text" => {
             let n = action
