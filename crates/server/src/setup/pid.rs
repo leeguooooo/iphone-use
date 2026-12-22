@@ -220,6 +220,10 @@ pub fn runner_signature_valid(signature: &str) -> bool {
     if let ["-destination", dest, "test-without-building", "-xctestrun", run, "-only-testing:IPhoneUseRunnerUITests/RunnerTests/testServe", tail @ ..] =
         tokens.as_slice()
     {
+        let tail = match tail {
+            ["-destination-timeout", "140", rest @ ..] => rest,
+            _ => tail,
+        };
         // `-collect-test-diagnostics never` since #402; earlier releases
         // launched without it, and their runners must still be recognised.
         let tail = match tail {
@@ -745,6 +749,10 @@ mod tests {
         );
         // #402: diagnostics collection turned off, with and without ASC.
         let quiet = format!("{RUNNER} -collect-test-diagnostics never");
+        assert!(runner_signature_valid(&format!("{RUNNER} -destination-timeout 140")));
+        assert!(runner_signature_valid(&format!("{RUNNER} -destination-timeout 140 -collect-test-diagnostics never")));
+        assert!(!runner_signature_valid(&format!("{RUNNER} -destination-timeout 10")));
+        assert!(!runner_signature_valid(&format!("{RUNNER} -destination-timeout 140 -destination-timeout 140")));
         assert!(runner_signature_valid(&quiet));
         assert!(runner_signature_valid(&format!(
             "{quiet} -allowProvisioningUpdates -authenticationKeyPath /k.p8 -authenticationKeyID ABC123 -authenticationKeyIssuerID 1a2b-3c -allowProvisioningDeviceRegistration"

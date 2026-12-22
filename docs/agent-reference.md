@@ -262,6 +262,22 @@ instead of calling reconnect. `POST /agent/prewarm {"reason":"status"}` asks
 for it explicitly; the answer is `started` or `skipped` with a reason
 (`no_recent_activity`, `locked`, `rate_limited`, …) and never takes the lease.
 
+### Wi-Fi cold starts
+
+On a paired CoreDevice Wi-Fi connection the managed supervisor can reuse a
+previously verified Runner installation. The first launch after a product
+change still installs it. Subsequent launches require the same device,
+build key, signed executables and provisioning profile, and target the
+specific installation directory. A missing directory permits one normal
+install attempt. An uncertain launch, lock or trust prompt does not trigger
+that fallback. Set `IPU_RUNNER_WIFI_REUSE=0` in the supervisor environment
+to use normal installation on every launch.
+
+Check `runner-agent.log` for connection, device preparation, local product,
+launch-to-listener and relay timing. `setup_total` ends at supervisor
+verification. Check `phone_status.drivable` separately before sending input.
+An elapsed timer is not evidence of a passcode prompt.
+
 ## Setup blockers
 
 `setup_blocked_on` is one of `warp | proxy | not_connected | usb | trust | ddi | account |

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use super::checks::{self, Signing};
 use super::ctx::{valid_port, Ctx, RUNNER_APP_NAME, XCODE_APP_STORE_URL};
 use super::icon;
+use super::installed;
 use super::launchd;
 use super::legacy_ios;
 use super::owner;
@@ -555,8 +556,10 @@ impl Setup {
         if let Some(message) = self.ctx.missing_daemon_recovery() {
             return die(message);
         }
+        let begin = Instant::now();
         self.prerequisites()?;
         self.resolve_device()?;
+        let resolved = Instant::now();
         let source_hash = self.runner_source()?;
         self.embed = self.embed_library()?;
         let (deployment_override, sdk) = self.xcconfig()?;
@@ -641,7 +644,14 @@ impl Setup {
             sdk.as_deref(),
             &deployment_override,
         );
+        let prepared = Instant::now();
         let (products, xctestrun, from_cache) = self.product(&xcodebuild, &key)?;
+        if self.over_tunnel {
+            info(&format!(
+                "Wi-Fi startup ms: prerequisites_and_connection={} device_preparation={} local_product={} cache_hit={from_cache}",
+                (resolved - begin).as_millis(), (prepared - resolved).as_millis(), prepared.elapsed().as_millis()
+            ));
+        }
         if !self.ctx.keepalive {
             // The foreground prepares the exact product; only launchd starts
             // it on the phone. A successful setup must not need a second
@@ -665,11 +675,20 @@ impl Setup {
             self.summary(&address, &target_url, &daemon, &source_hash);
             return Ok(());
         }
+        let reuse_wifi = self.over_tunnel && self.legacy_ios.is_none()
+            && std::env::var("IPU_RUNNER_WIFI_REUSE").as_deref() != Ok("0");
+        let app = products.join(RUNNER_APP_NAME);
+        let installed_plan = if reuse_wifi && from_cache {
+            installed::take_plan(self.ctx.state_dir(), &app, &key, &xctestrun)
+        } else {
+            None
+        };
         let url = if self.legacy_ios.is_some() {
             self.legacy_launch(&products, &key)?
         } else {
-            self.launch_when_port_free(&xcodebuild, &xctestrun, from_cache)?
+            self.launch_when_port_free(&xcodebuild, &xctestrun, from_cache, installed_plan.as_deref())?
         };
+        let serving = Instant::now();
         self.phone_url = url.clone();
         let mut target_url = self.relays(&url)?;
         if self.legacy_ios.is_some() {
@@ -678,6 +697,13 @@ impl Setup {
         let daemon = self.configure_daemon(&target_url)?;
         self.verify_supervision(&target_url)?;
         self.verify_product(&daemon)?;
+        if self.over_tunnel {
+            info(&format!("Wi-Fi startup ms: relay_and_supervision={} setup_total={}",
+                serving.elapsed().as_millis(), begin.elapsed().as_millis()));
+        }
+        if reuse_wifi && installed::remember(self.ctx.state_dir(), &app, &key, &self.ctx.run_log).is_some() {
+            info("Recorded the verified Runner installation for the next Wi-Fi launch");
+        }
         if let Err(error) = retry::reset(&self.ctx.retry_state) {
             warn(&error);
             warn("could not clear KeepAlive retry state after a verified recovery");
@@ -2018,6 +2044,7 @@ impl Setup {
         xcodebuild: &Path,
         xctestrun: &Path,
         from_cache: bool,
+        mut installed_plan: Option<&Path>,
     ) -> Step<String> {
         let started = Instant::now();
         loop {
@@ -2026,9 +2053,28 @@ impl Setup {
             if self.failure_kind == Kind::PortInUse {
                 self.failure_kind = Kind::Generic;
             }
-            let launched = self.launch(xcodebuild, xctestrun, from_cache);
-            if launched.is_ok() || !self.runner_port_in_use {
-                return launched;
+            let plan = installed_plan.take().unwrap_or(xctestrun);
+            match self.launch(xcodebuild, plan, from_cache) {
+                Ok(Some(url)) => return Ok(url),
+                Err(error) if !self.runner_port_in_use => return Err(error),
+                Err(_) => {} // Existing port-in-use handling below.
+                Ok(None) if plan == xctestrun => return die("the local Runner launch failed"),
+                Ok(None) => {
+                    // Only Xcode's explicit missing-installation verdict can
+                    // take this branch. No second attempt on lock or timeout.
+                    proc::check()?;
+                    if let Some(lease) =
+                        owner::foreign(owner::current(&self.ctx), owner::caller().as_deref())
+                    {
+                        self.failure_kind = Kind::Owned;
+                        return die(owner::refusal(&lease, &self.ctx));
+                    }
+                    if !pid::stop(&self.ctx, &self.ctx.runner_pid_file, &self.legacy.runner, Role::Runner) {
+                        return die("cannot verify the previous launch ended; not reinstalling");
+                    }
+                    warn("Recorded Wi-Fi installation missing; installing the verified local product once");
+                    continue;
+                }
             }
             if !owner::overridden(&self.ctx) {
                 if let Some(lease) =
@@ -2081,7 +2127,7 @@ impl Setup {
     /// Launch the runner from its product and wait until it serves. Returns
     /// the URL it serves on (its LAN address, or 127.0.0.1:8100 when the
     /// answer came straight over USB).
-    fn launch(&mut self, xcodebuild: &Path, xctestrun: &Path, from_cache: bool) -> Step<String> {
+    fn launch(&mut self, xcodebuild: &Path, xctestrun: &Path, from_cache: bool) -> Step<Option<String>> {
         let probe = checks::on_usb(&self.ctx.udid, &checks::usb_udids());
         let previous_session = if probe { self.runner_session() } else { None };
         let no_diagnostics = !runner::test_diagnostics_wanted() && runner::xcodebuild_has_no_diagnostics(xcodebuild);
@@ -2099,7 +2145,7 @@ impl Setup {
                 Err(error) => warn(&format!("device runner may screen-record on the phone: {error}")),
             }
         }
-        let Ok(argv) = runner::runner_argv(&self.ctx, &self.ctx.udid, xctestrun, no_diagnostics) else {
+        let Ok(argv) = runner::runner_argv(&self.ctx, &self.ctx.udid, xctestrun, no_diagnostics, self.over_tunnel) else {
             return die("could not prepare the device runner launch arguments");
         };
         let command = format!("{} {}", xcodebuild.display(), argv.join(" "));
@@ -2146,7 +2192,8 @@ impl Setup {
             "PID-verified runner {runner_pid} (log: {})",
             self.ctx.run_log.display()
         ));
-        let launch = if from_cache { "cached product" } else { "new product" };
+        let launch = if installed::is_plan(xctestrun) { "installed product, skipping install" }
+            else if from_cache { "cached product" } else { "new product" };
         let transport = if self.over_tunnel { "Wi-Fi tunnel" } else { "device" };
         let message = format!("launching runner ({launch}, {transport}): waiting for XCTest to report readiness");
         info(&message);
@@ -2154,6 +2201,7 @@ impl Setup {
         let started = Instant::now();
         let mut tick: u64 = 0;
         let mut tries = 0;
+        let mut stage = "";
         let mut from_probe_session = None;
         let url = loop {
             proc::check()?;
@@ -2263,6 +2311,9 @@ impl Setup {
                     self.failure_kind = Kind::PortInUse;
                     return Err(Exit(1));
                 }
+                if installed::is_plan(xctestrun) && installed::missing(&self.ctx.run_log) {
+                    return Ok(None);
+                }
                 // A full phone rejects any product: keep this one.
                 if runner::log_shows_storage_full(&self.ctx.run_log) {
                     return self.report_storage_full();
@@ -2307,13 +2358,18 @@ impl Setup {
                     return self.locked_retry();
                 }
                 self.interactive_lock_wait_tick()?;
-            } else if tries % 10 == 0 {
-                let progress = format!("{message} ({}s elapsed). Check the phone for a system prompt if one is visible.", started.elapsed().as_secs());
-                info(&progress);
-                self.phase("building", &self.build_blocker.clone(), &progress);
+            } else if tries % 5 == 1 {
+                let current = installed::launch_stage(&self.ctx.run_log);
+                if current != stage || tries % 10 == 1 {
+                    stage = current;
+                    let progress = format!("{message} ({}s elapsed). {stage}", started.elapsed().as_secs());
+                    info(&progress);
+                    self.phase("building", &self.build_blocker.clone(), &progress);
+                }
             }
             proc::sleep(Duration::from_millis(200))?;
         };
+        info(&format!("Runner launch to listener: {} ms ({launch}, {transport})", started.elapsed().as_millis()));
         if !url.starts_with("http://") {
             return die(format!(
                 "the device runner reported an unexpected server URL '{url}' (plain http:// expected)"
@@ -2334,7 +2390,7 @@ impl Setup {
         }
         self.phase("serving", "", "device runner serving — starting relay");
         self.from_probe = from_probe_session.is_some();
-        Ok(url)
+        Ok(Some(url))
     }
 }
 

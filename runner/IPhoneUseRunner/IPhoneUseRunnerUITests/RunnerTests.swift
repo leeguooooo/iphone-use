@@ -179,6 +179,17 @@ final class RunnerTests: XCTestCase {
   var axTimeoutConfiguration: [String: Any] = ["supported": false]
 
   func testServe() throws {
+    // Installation UUID only. A reinstall gets a different container even
+    // when the app's bundle identifier and marketing version stay the same.
+    #if !targetEnvironment(simulator)
+    let host = Bundle.main.bundleURL
+    let folder = host.deletingLastPathComponent()
+    if host.lastPathComponent == "iPhoneUse-Runner.app",
+       folder.deletingLastPathComponent().lastPathComponent == "Application",
+       let installation = UUID(uuidString: folder.lastPathComponent) {
+      NSLog("ipu-runner: installation-id=%@", installation.uuidString)
+    }
+    #endif
     let patched = IPURBridge.installQuiescenceBypass()
     NSLog("ipu-runner: quiescence bypass installed on %@", patched.joined(separator: ", "))
     NSLog("ipu-runner: private AX client %@, event synthesis %@",
