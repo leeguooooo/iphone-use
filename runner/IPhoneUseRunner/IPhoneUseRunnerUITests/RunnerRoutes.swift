@@ -1497,6 +1497,12 @@ extension RunnerTests {
           let confirmed = menuItem(), let menuAX = confirmed.axElement,
           IPURBridge.sameAXElement(originalItem, menuAX), confirmed.rect == item.rect
     else { throw RunnerError.failed("no stable Paste menu for the original field; inspect screen") }
+    // iOS denies reading the string in the background. Check the recorded
+    // generation without reading anyone else's data. The field readback
+    // remains necessary because UIKit consumes the item asynchronously.
+    guard board.changeCount == generation else {
+      throw RunnerError.failed("clipboard changed or became unavailable; paste withheld")
+    }
     guard IPURBridge.synthesizeTap(at: confirmed.center, pid: field.pid) == nil else {
       throw RunnerError.failed("paste event unconfirmed; do not retry")
     }

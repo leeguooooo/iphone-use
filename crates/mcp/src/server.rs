@@ -2115,6 +2115,18 @@ impl PhoneHandler {
         self.progress_reset();
         let observe = params.observe.unwrap_or(true);
         match self.daemon.input_value_observed(&action, observe).await {
+            Ok(response) if params.paste && response.confirms_action() => {
+                let mut result = daemon_action_result(&response, observe, "ok");
+                if let Some(receipt) = response.json.as_ref().and_then(|v| v.get("verification")) {
+                    if receipt["verified"] == true && receipt["reason"] == "pasted_value" {
+                        let summary = format!("paste verified on {} field; application commit unverified",
+                            if receipt["redrawn"] == true { "redrawn" } else { "original" });
+                        if !observe { result.content.clear(); }
+                        result.content.push(ContentBlock::text(summary));
+                    }
+                }
+                result
+            }
             Ok(response) => daemon_action_result(&response, observe, "ok"),
             Err(error) => unknown_action_result("transport_error", format!("the call failed: {error:#}.")),
         }
@@ -6253,6 +6265,25 @@ mod tests {
         assert_eq!(action(serde_json::json!({"text":"山东路"})).unwrap()["type"], "text");
         assert!(action(serde_json::json!({"text":"a","paste":true,"clear":true})).is_err());
         assert!(action(serde_json::json!({"text":"a\n","paste":true})).is_err());
+    }
+
+    #[test]
+    fn paste_verification_survives_text_only_clients_without_field_contents() {
+        let body = serde_json::json!({"ok": true, "verification": {
+            "scope": "element_value", "verified": true, "reason": "pasted_value",
+            "redrawn": true, "application_commit": "not_verified"
+        }});
+        let (url, task) = scripted_daemon("200 OK", body.to_string().into_bytes());
+        let params = serde_json::from_value(serde_json::json!({
+            "text":"private fixture", "paste":true, "observe":false
+        })).unwrap();
+        let result = block(handler_for(&url).phone_type(Parameters(params)));
+        task.join().unwrap();
+        let slim = finish_result("phone_type", result.clone(), StructuredMode::Slim);
+        assert_eq!(slim.structured_content.unwrap()["verification"]["redrawn"], true);
+        let plain = text_of(&finish_result("phone_type", result, StructuredMode::Off));
+        assert!(plain.contains("redrawn") && plain.contains("unverified"));
+        assert!(!plain.contains("private fixture"));
     }
 
     #[test]
