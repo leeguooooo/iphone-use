@@ -582,6 +582,30 @@ suffix. Do not send text, clear or a new budget with a continuation.
 {"type":"text","continue_token":"<the returned token>"}
 ```
 
+For a field that redraws after each character, `phone_type` accepts
+`{"paste":true,"text":"山东路"}` as a single action (HTTP `POST /agent/input`
+with `{"type":"paste","text":"山东路"}`). Use only with permission to replace
+the device clipboard. The new clipboard item is local to the phone and expires
+after 30 seconds. Previous contents are lost. Never use for secrets.
+Requires a focused, empty, readable, non-secure field and a rebuilt Runner.
+Use 1–1000 characters without controls. The Runner briefly comes to the
+foreground to write the clipboard, returns to the original application,
+rechecks the field and opens the native Paste menu. In a hosted editor,
+a temporary native layer may disappear over the web field. The Runner can
+restore focus once only when the original web element was identified before
+the switch and matches by live AX handle, geometry and placeholder with
+no competing focus. No coordinates guessed from screenshots are used.
+The Runner then verifies the unique native Paste item and clipboard generation.
+A change of focus or
+an unavailable menu can stop the action after the clipboard changed.
+No clear, continuation, batch or fallback typing. Verification checks the
+original field for an exact match. When a web view replaces its input node,
+`verification.redrawn=true` indicates a complete fresh tree with one matching
+visible field in the same app and AX process, same identity attributes and
+frame, and identical text on a second read. This does not verify submission.
+If uncertain, inspect
+the screen for a paste prompt or changed field before doing anything else.
+
 MCP uses `phone_type {"continue_token":"…"}` or the `type_continue` step in
 `phone_run_steps`. A token can be used once and expires within 60 seconds;
 another action, ownership/privacy change, Runner restart, session replacement
@@ -2240,3 +2264,165 @@ Start a separate MCP process with `IPHONE_USE_OBSERVER=1` for status, screen, el
 From a regular session, call `phone_request_control(action="request")` when another session owns the phone. The current owner can read `phone_status.control_request` and call the same tool with `action="yield"` or `"decline"` and the exact `request_id`. The requester can cancel with that ID. Requests expire after 60 seconds. Confirm ownership and read a fresh snapshot before driving.
 
 For slow screens try `phone_elements(read_mode="bounded")`. The `phone_reconnect(wait_secs=...)` budget includes the transition request. On an unconfirmed transition poll `phone_status` and wait for `drivable=true` before input. Do not repeat the transition blindly.
+
+
+## Examples for interactive sessions
+
+Set `IPHONE_USE_MCP_TOOLS=drive` for 20 interactive tools. The default still
+publishes every tool. Clients that send an MCP progress token receive stage
+notifications during a reconnect. To watch an existing startup without
+requesting one, use `phone_status(wait_secs=60, fields=["drivable","setup_phase"])`.
+It returns the selected fields and a separate `wait` summary. The wait never
+triggers prewarming, even when prewarming is enabled. A 401, 403 or 429 stops
+the wait with outcome `refused` instead of polling a rejected request. `wait.observed_phases[].at_ms` is the first
+poll that observed each stage, measured from the start of the transition.
+Short stages can fall between samples. `elapsed_ms` includes the mode request.
+
+A full unfiltered `phone_elements(ocr="auto")` or `ocr="force"` may use one
+independent Vision read after an AX timeout, source failure or unproven
+hit majority. A fallback reports `source="vision"`, `ax_error`, `complete=false`,
+an empty `elements` list and `ocr.rows`. It grants no AX targeting privileges.
+If capture is unavailable, retain the original error. Filtered reads,
+authentication prompts, privacy holds and handoff do not opt into fallback.
+
+Manual upgrades of a parked, previously configured runner queue a cache
+check using the existing prebuild command. Set `AUTO_UPDATE_PREBUILD=0` or use
+`--no-setup` to skip this manual check. No device is launched. Busy hosts and
+active setup sessions defer building to the next connect.
+
+## Core actions
+
+| What | HTTP `/agent/input` `type` | MCP | Flow / batch step `kind` |
+|---|---|---|---|
+| Find an app's bundle id | `GET /agent/apps?query=微信` | `phone_apps` | — |
+| Open an app | `launch_app` `bundle` (or `name` for built-ins, or `app`: any app's exact name, or a loose name matching exactly one installed app — `resolved` says which; refused with candidates if ambiguous) | `phone_run_steps` step | `launch_app` (`bundle` or `app`) |
+| Read home pages, Dock and folders | `GET /agent/home-layout?page=0` (omit page for all) | `phone_home_layout` (`page?`) | — |
+| Read this client's task timing | `GET /agent/metrics?owner=<current-owner>` | `phone_metrics` (`limit?`) | — |
+| Read the screen | `GET /agent/elements` | `phone_elements` | `wait_for` (`application`, `present`, `absent`; on canvas/game screens `ocr_present` / `ocr_absent`, up to 60 s) |
+| Tap an element | `tap` + `element` + `snapshot` | `phone_tap_element` | `tap_locator` (durable) |
+| Tap a unique label | `tap` + `label` | `phone_tap_label` | `tap_label` |
+| Tap by locator | `tap_locator` + `locator` | `phone_run_steps` step | `tap_locator` |
+| Tap a point | `tap` + `x`,`y` | `phone_tap` | `tap` |
+| Type | `text` (up to 20000 scalars; optional `budget_ms` 6000..15000 requires `inputContinuation`; use a returned `continue_token` alone, once; uncertain delivery requires inspecting the original field, never replaying the whole text) | `phone_type` | `type` (`input` names a runtime value) |
+| Key | `key` `return`… | `phone_key` | `key` |
+| Home / Spotlight / Lock / Photos capture / physical volume | `shortcut` (`home`, `spotlight`, `lock`, `save_screenshot`, `volume_up`, `volume_down`) | `phone_shortcut` | `shortcut` |
+| Scroll | `scroll` `dy` (80 ≈ 15% of a screen, 400 ≈ 75%) | `phone_scroll` (`x`, `y`, `dx`, `dy` required) | `scroll` (`x`, `y`, `dx`, `dy` required in MCP batches) |
+| System alert | `alert` `button` / `action` | `phone_run_steps` step | `alert` |
+| App asks you to log in | `POST /agent/login` (`iphone-use auth login --bwu`) | `phone_login` | — |
+| Switch / slider | `perform` `toggle` / `adjust` | `phone_run_steps` `perform` step (element + snapshot) | — |
+
+`save_screenshot` requests a new image in Photos; its acknowledgement is not independent save verification. Complete an existing system preview without taking another capture.
+
+Volume shortcuts require a physical device and an explicitly capable Runner. Acknowledgement confirms a button request, not the audible volume level. Never repeat an uncertain volume action.
+
+For a drag that needs an edge hover, a `drag` step can use
+`points: [{x, y, dwell_ms}, …]` instead of `x1/y1/x2/y2`. Use 2–16 points from
+the current screen. The same finger stays down through each dwell;
+`duration_ms` is travel time per segment and total hold/travel/dwell <= 10s.
+Flow drafts retain the full path. Verify the end screen before the next action.
+
+All actions, including swipe, drag, picker, set_value and the scroll variants,
+are listed in the reference: *Actions catalogue*.
+
+HTTP `/agent/input` supplies defaults for omitted scroll anchors and `dx`.
+MCP `phone_scroll` and `phone_run_steps` scroll steps require all four fields.
+Choose normalized `x`/`y` inside the intended scroll area on the current screen.
+For a center anchor verified from that screen, the MCP batch shape is:
+
+```json
+{"steps":[{"kind":"scroll","x":0.5,"y":0.5,"dx":0.0,"dy":80.0}]}
+```
+
+```bash
+curl -s -H "$AUTH" -H "$MUTATION" -H "$OWNER" -X POST "$HOST/agent/input" \
+  -d '{"type":"launch_app","bundle":"com.apple.Health"}'        # response may carry `registry`
+curl -s -m 40 -H "$AUTH" "$HOST/agent/elements"                  # give it ≥40s
+curl -s -H "$AUTH" -H "$MUTATION" -H "$OWNER" -X POST "$HOST/agent/input?return=delta" \
+  -d '{"type":"tap","element":3,"snapshot":"<from that read>"}'
+curl -s -H "$AUTH" -H "$MUTATION" -H "$OWNER" -X POST "$HOST/agent/actions" -d '{"steps":[
+  {"kind":"action","action":{"type":"tap_locator","locator":{"label":"资料","kind":"Button"}}},
+  {"kind":"wait_for","expect":{"present":[{"label":"导出所有健康数据"}]},"timeout_ms":8000}]}'
+```
+
+### Don't → do instead
+
+| Don't | Do instead |
+|---|---|
+| Tap coordinates guessed from a screenshot | Read `phone_elements`, tap by element + snapshot or by label |
+| Take a screenshot after every step | `observe:true` / `?return=delta` returns the change |
+| One tap per call when the next steps are visible | One `phone_run_steps` / `/agent/actions` batch with `wait_for` |
+| `sleep` a fixed number of seconds | `wait_for` with `present` / `absent` / `application` (`ocr_present` when the screen is a canvas) |
+| Type a password with `phone_type` | It is refused (`secure_field_use_set_value`). MCP: use `phone_login` for an existing account; for signup/change-password, use `phone_hold(secs=120, private=true)` and let the user enter it. Wait for explicit user confirmation, then clear the hold with `phone_hold(secs=0)` before resuming screen reads. Timer expiry is not confirmation; renew the private hold without reading if entry is still in progress. The `phone_run_steps` `set_value` step refuses password fields (`secure_field_use_phone_login`). Do not tap passwords out on the keyboard |
+| Search in the system file picker (Files / document picker) | Its search field takes focus in another process, so typing is refused (`no_focused_field`); open folders with element taps instead |
+| Several phone tools in parallel in one turn | One action at a time per phone: parallel calls run in no fixed order and their `observe` results overlap; put several actions in one batch |
+| A `wait_for` longer than 30 s or a `pause` longer than 3 s | Both are refused before anything is sent. `wait_for` `timeout_ms` is at most 30000 (60000 for `ocr_*`); `pause` / `after_ms` at most 3000; all waits in one batch add up to at most 60000. Split a longer wait into several batches |
+| Tap a system alert's button | The `alert` action (`button` or `action`) |
+| Tap a switch or slider | `perform` `toggle` / `adjust` |
+| Resend after `outcome_unknown` or `retry_safe:false` | Read the screen first; the phone may already have acted |
+| Repeat an action that came back `no_progress` | Re-read the screen, then a different control or a `wait_for` |
+| Reconnect to check health | `phone_status`; reconnect only when the task needs the phone |
+| Type without checking focus | Confirm the foreground app and focused field, then type |
+| Repeat a label that was not found | Use the `did you mean` label the error offers, or re-read |
+
+Task metrics: `iphone-use metrics` / `GET /agent/metrics` count HTTP calls, not
+model turns. To count one task exactly, wrap it in `phone_run_start` /
+`phone_run_end` (HTTP: `POST /agent/run`). `GET /agent/elements?scope=app`
+(or `interactive`, `focused`, `changed&since=…`) returns a smaller view of the
+same read; `?image=auto` adds a screenshot only when the tree is unusable.
+MCP screen text includes at most 200 rows and 32 KiB of row text. When it
+reports omitted rows, narrow `phone_elements` with `query`/`limit`; an omitted
+target is not proven absent and a truncated list is not proven complete.
+Use the displayed `#N` with its snapshot: it is the original full-tree index.
+To inspect off-screen/not-drawn rows beyond the five-label summary, call
+`phone_elements` with `include_hidden: true` (combine with `query`/`limit`
+to stay within the text budget). These rows are marked `hidden`; scroll them
+into view and read again before acting.
+→ reference: *Task metrics, runs and advice*
+
+Home-screen organization: use `phone_home_layout` before opening folders or
+swiping through pages. It reads persisted pages, Dock, folder contents and widget
+stacks without moving any icon. Page/row/col indexes are zero-based. Pages include hidden/Focus-filtered pages,
+so page indexes are not the visible page-control numbers. Positions
+are derived from icon order and grid metrics; unknown sizes make positions null
+and `positions_complete:false`. They are not pixel coordinates or permission to
+restore a layout. Re-read after a drop, then use live elements for gestures.
+
+## A flow is just these steps saved
+
+```json
+{
+  "version": 1,
+  "name": "New note",
+  "app": "com.apple.mobilenotes",
+  "risk": "navigation",
+  "locale": "zh-CN",
+  "inputs": { "body": { "type": "string", "description": "note text" } },
+  "steps": [
+    { "kind": "launch_app", "bundle": "com.apple.mobilenotes" },
+    { "kind": "wait_for", "expect": { "application": "备忘录" }, "timeout_ms": 15000 },
+    { "kind": "tap_locator", "locator": { "label": "新建备忘录", "kind": "Button" } },
+    { "kind": "type", "input": "body" }
+  ]
+}
+```
+
+The full field list, compat values, and publish and report steps are in
+reference: *Flows*.
+
+### Multi-finger hold and recoverable observations
+
+For a simultaneous hold use `phone_run_steps` with
+`{"kind":"multi_longpress","points":[{"x":0.3,"y":0.5},{"x":0.5,"y":0.5},{"x":0.7,"y":0.5}],"duration_ms":1500}`.
+The 2–5 distinct normalized points determine the finger count. Duration is
+1–10000 ms (default 1000). HTTP action bodies use `type:"multi_longpress"`;
+saved flows use `kind`. Never send `fingers:3` with ordinary `longpress`.
+App-specific gesture recognition requires real-device verification.
+
+To zoom a photo cropper or map, pinch: `{"kind":"pinch","x":0.5,"y":0.5,"scale":0.7}`
+(scale <1 zooms out, >1 zooms in; 0.2–5; optional `angle`, `spread`, `duration_ms`
+100–2000). Repeat the step for more zoom. HTTP uses `type:"pinch"`.
+
+Jev retries only one observation on HTTP 504 `runner_source_timeout`, after
+the server's 1–60 second `retry_after_secs`. It never replays the preceding
+action. If post-action observation recovery fails, inspect `status:"blocked"`,
+`history`, and `last_successful_action`, then read before acting again.

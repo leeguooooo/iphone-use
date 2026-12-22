@@ -538,6 +538,10 @@ impl RunnerClient {
     /// recoverable by unlocking) from a genuinely wedged one.
     pub async fn locked(&mut self) -> Result<bool> {
         let sid = self.ensure_session().await?.to_string();
+        self.locked_in_session(&sid).await
+    }
+
+    async fn locked_in_session(&self, sid: &str) -> Result<bool> {
         let body = self
             .http
             .get(format!("{}/session/{}/wda/locked", self.base, sid))
@@ -728,18 +732,19 @@ impl RunnerClient {
                 }
             }
         };
-        let locked = self.locked().await.ok();
-        let active_apps_actionable = match self
-            .http
-            .get(format!("{}/session/{}/wda/apps/list", self.base, sid))
-            .send_signed(&self.auth)
-            .await
-        {
-            Ok(response) => ensure_runner_success(response, "GET /wda/apps/list")
-                .await
-                .is_ok(),
-            Err(_) => false,
+        // After the unattached lock gate and session creation, both GETs
+        // are independent. Overlap their network round trips while keeping
+        // the exclusive RunnerClient borrow and requiring both verdicts.
+        let apps = async {
+            let reply = self.http
+                .get(format!("{}/session/{}/wda/apps/list", self.base, sid))
+                .send_signed(&self.auth)
+                .await?;
+            ensure_runner_success(reply, "GET /wda/apps/list").await
         };
+        let (lock, apps) = tokio::join!(self.locked_in_session(&sid), apps);
+        let locked = lock.ok();
+        let active_apps_actionable = apps.is_ok();
         // A live testmanagerd connection is necessary but not sufficient:
         // runner can still answer apps/list while the iPhone is locked. Treat an
         // unreadable or positive lock state as non-actionable so callers never
@@ -2322,6 +2327,22 @@ impl RunnerClient {
             .context("POST guarded element/clear")?;
         ensure_runner_success(response, "POST guarded element/clear").await?;
         Ok(())
+    }
+
+    // A dedicated route prevents older Runners silently typing one character at a time.
+    pub(crate) async fn paste_to_target(&mut self, text: &str, token: &str) -> Result<bool> {
+        let sid = self.ensure_session().await?.to_string();
+        let response = self
+            .post_req(format!("{}/session/{}/wda/paste", self.base, sid))
+            .json(&serde_json::json!({"text":text,"inputTarget":token}))
+            .send_signed(&self.auth)
+            .await
+            .context("POST guarded /wda/paste")?;
+        let body = ensure_runner_success(response, "POST guarded /wda/paste").await?;
+        if body.get("verified").and_then(serde_json::Value::as_bool) != Some(true) {
+            anyhow::bail!("paste outcome unknown: missing field verification");
+        }
+        Ok(body["redrawn"] == true)
     }
 
     /// Each chunk is checked on the phone immediately before dispatch. A rejection must not

@@ -96,6 +96,13 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
   allowDispatch:(BOOL (NS_NOESCAPE ^)(void))allowDispatch
   NS_SWIFT_NAME(synthesizeFocusTap(forAXElement:at:pid:allowDispatch:));
 
+/// Web fields can be hosted by a different process. The registered AX
+/// owner must still own the exact hit, while the app receives the touch.
++ (nullable NSString *)synthesizePasteFocusTap:(id)element atPoint:(CGPoint)point
+    appPID:(int)pid ownerPID:(int)owner
+    allowDispatch:(BOOL (NS_NOESCAPE ^)(void))allowDispatch
+    NS_SWIFT_NAME(synthesizePasteFocusTap(_:at:appPID:ownerPID:allowDispatch:));
+
 + (int)pidForAXElement:(id)element;
 
 /// Bundle id of a running process, via XCUIDevice.applicationMonitor

@@ -457,7 +457,7 @@ enum InputTargetCheck {
 
   static func preservesBinding(path: String, binding: String?, body: [String: Any]) -> Bool {
     guard let binding, body["inputTarget"] as? String == binding else { return false }
-    return path.hasSuffix("/wda/keys") || path.hasSuffix("/element/\(binding)/clear")
+    return path.hasSuffix("/wda/keys") || path.hasSuffix("/wda/paste") || path.hasSuffix("/element/\(binding)/clear")
   }
 
   static func refusal(type: String, focused: Bool, enabled: Bool?, pid: Int32,

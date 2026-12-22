@@ -157,4 +157,29 @@ ok_t "supported legacy spellings become canonical keys without overriding canoni
 grep -q '^    IPHONE_USE_BASE_PATH \\$' "$ROOT/install.sh" || bad "IPHONE_USE_BASE_PATH is not on the default instance's list"
 ok_t "the default instance keeps IPHONE_USE_BASE_PATH"
 
+# Manual upgrade should only warm an existing, idle product once.
+eval "$(sed -n '/^prebuild_after_upgrade() {$/,/^}$/p' "$ROOT/install.sh")"
+info() { :; }
+state="$TMP/prebuild"
+mkdir -p "$state"
+cat >"$state/setup-runner.sh" <<'STUB'
+#!/bin/bash
+echo "$IPHONE_USE_INSTANCE $1" >>"$(dirname "$0")/actions"
+STUB
+chmod +x "$state/setup-runner.sh"
+(
+    unset IPHONE_USE_AUTO_UPDATE_JOB IPHONE_USE_NO_SETUP AUTO_UPDATE_PREBUILD
+    prebuild_after_upgrade "$state" qa
+    touch "$state/runner-product.json"
+    IPHONE_USE_NO_SETUP=1 prebuild_after_upgrade "$state" qa
+    IPHONE_USE_AUTO_UPDATE_JOB=1 prebuild_after_upgrade "$state" qa
+    AUTO_UPDATE_PREBUILD=0 prebuild_after_upgrade "$state" qa
+    wait
+    [ ! -f "$state/actions" ] || bad "disabled or first installation started prebuild"
+    prebuild_after_upgrade "$state" qa
+    wait
+    [ "$(cat "$state/actions")" = "qa prebuild" ] || bad "wrong runner prebuild command"
+)
+ok_t "manual upgrades warm only the selected runner and respect opt-outs"
+
 printf '1..%d\n' "$pass"

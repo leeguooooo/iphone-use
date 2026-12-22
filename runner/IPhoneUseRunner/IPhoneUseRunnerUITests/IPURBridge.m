@@ -1729,13 +1729,20 @@ static NSString *IPURSynthesize(id record, id path)
 + (nullable NSString *)synthesizeFocusTapForAXElement:(id)element atPoint:(CGPoint)point pid:(int)pid
                                     allowDispatch:(BOOL (NS_NOESCAPE ^)(void))allowDispatch
 {
+  return [self synthesizePasteFocusTap:element atPoint:point appPID:pid ownerPID:pid allowDispatch:allowDispatch];
+}
+
++ (nullable NSString *)synthesizePasteFocusTap:(id)element atPoint:(CGPoint)point
+    appPID:(int)pid ownerPID:(int)owner
+    allowDispatch:(BOOL (NS_NOESCAPE ^)(void))allowDispatch
+{
   @try {
     if (![self focusRecoveryAvailable]) return @"original focus hit-test or targeting unavailable; nothing was tapped";
     id record = nil;
     NSString *failure = IPURCreateGestureRecord(@"ipu-original-field-focus", pid, &record);
     if (failure != nil) return failure;
     id path = IPURNewTouchPath(point, 0.0);
-    if (path == nil || pid <= 0 || [self pidForAXElement:element] != pid) {
+    if (path == nil || pid <= 0 || owner <= 0 || [self pidForAXElement:element] != owner) {
       return @"original focus target unavailable; nothing was tapped";
     }
     IPURLift(path, 0.05);
@@ -1762,7 +1769,7 @@ static NSString *IPURSynthesize(id record, id path)
     }
     NSError *error = nil;
     id hit = ((IPURMsgSendHitTestSnapshot)objc_msgSend)(client, selector, applicationSnapshot, point, &error);
-    if (error != nil || hit == nil || [self pidForAXElement:hit] != pid || ![hit isEqual:element]) {
+    if (error != nil || hit == nil || [self pidForAXElement:hit] != owner || ![hit isEqual:element]) {
       return @"original focus target occluded or changed; nothing was tapped";
     }
     if (!allowDispatch()) return @"original focus binding or scene changed; nothing was tapped";
