@@ -2146,7 +2146,11 @@ impl Setup {
             "PID-verified runner {runner_pid} (log: {})",
             self.ctx.run_log.display()
         ));
-        info("Waiting for ServerURLHere (or a trust error) ...");
+        let launch = if from_cache { "cached product" } else { "new product" };
+        let transport = if self.over_tunnel { "Wi-Fi tunnel" } else { "device" };
+        let message = format!("launching runner ({launch}, {transport}): waiting for XCTest to report readiness");
+        info(&message);
+        self.phase("building", &self.build_blocker.clone(), &message);
         let started = Instant::now();
         let mut tick: u64 = 0;
         let mut tries = 0;
@@ -2303,19 +2307,13 @@ impl Setup {
                     return self.locked_retry();
                 }
                 self.interactive_lock_wait_tick()?;
-            } else if tries % 30 == 0 {
-                self.phase(
-                    "building",
-                    &self.build_blocker.clone(),
-                    &format!(
-                        "launching the device runner ({}s elapsed)",
-                        started.elapsed().as_secs()
-                    ),
-                );
+            } else if tries % 10 == 0 {
+                let progress = format!("{message} ({}s elapsed). Check the phone for a system prompt if one is visible.", started.elapsed().as_secs());
+                info(&progress);
+                self.phase("building", &self.build_blocker.clone(), &progress);
             }
             proc::sleep(Duration::from_millis(200))?;
         };
-        let _ = from_cache;
         if !url.starts_with("http://") {
             return die(format!(
                 "the device runner reported an unexpected server URL '{url}' (plain http:// expected)"
@@ -4594,6 +4592,9 @@ impl Setup {
         }
         if legacy_record_for(&self.ctx).is_some() {
             return skip("an iOS 15/16 phone's runner is built on its own path at connect");
+        }
+        if owner::current(&self.ctx).is_some() {
+            return skip("the device is in use");
         }
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let limit = runner::prebuild_load_limit(

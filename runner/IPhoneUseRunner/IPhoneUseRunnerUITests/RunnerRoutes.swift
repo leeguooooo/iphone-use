@@ -1403,8 +1403,8 @@ extension RunnerTests {
     ])
   }
 
-  /// One explicit clipboard replacement and one targeted key. Never press
-  /// Return, retry a key, change focus or read back a different field.
+  /// One explicit clipboard replacement and one verified edit-menu action.
+  /// Never retry a paste, press Return or accept an iOS permission dialog.
   private func pasteOnce(_ request: HTTPRequest) throws -> HTTPResponse {
     let body = try request.jsonObject()
     guard let token = body["inputTarget"] as? String, let text = body["text"] as? String,
@@ -1412,27 +1412,116 @@ extension RunnerTests {
           !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
     else { throw RunnerError.invalidArgument("invalid paste request; nothing was sent") }
     let node = try checkedInputTarget(token)
-    guard let before = Self.completeText(try? fullElementValue(token, limit: 32768)),
-          before.utf16.count + text.utf16.count <= 32768
-    else { throw RunnerError.invalidArgument("paste requires a readable field; nothing was sent") }
+    guard let before = Self.completeText(try? fullElementValue(token, limit: 32768)), before.isEmpty
+    else { throw RunnerError.invalidArgument("paste requires a readable empty field; nothing was sent") }
     let current = try checkedInputTarget(token)
     guard current.pid == node.pid else {
       throw RunnerError.invalidArgument("paste target changed; nothing was sent")
     }
+    // iOS rejects writes from a background test host (PBErrorDomain 10/11).
+    // Switch only after proving the original, non-secure target. Refuse a changed field rather than selecting a different target.
+    let front = foreground()
+    guard front.pid == current.pid, let bundle = front.bundleID,
+          let hostID = Bundle.main.bundleIdentifier, hostID.hasSuffix(".xctrunner"),
+          hostID != bundle, bundle != Self.springBoardBundleID else {
+      throw RunnerError.invalidArgument("paste needs a verified application; nothing was sent")
+    }
+    let host = XCUIApplication(bundleIdentifier: hostID)
+    let original = front.application
+    func activate(_ app: XCUIApplication) -> Bool {
+      var ok = false
+      let failure = IPURBridge.catchException {
+        IPURBridge.performWithoutQuiescence(app) { app.activate() }
+        ok = app.state == .runningForeground
+      }
+      IPURBridge.invalidateRequestCache()
+      return failure == nil && ok
+    }
+    guard activate(host) else { throw RunnerError.failed("paste host unavailable; check foreground") }
     let board = UIPasteboard.general
     let previous = board.changeCount
     board.setItems([["public.utf8-plain-text": text]],
                    options: [.localOnly: true, .expirationDate: Date(timeIntervalSinceNow: 30)])
     let generation = board.changeCount
-    guard generation != previous, board.string == text, board.changeCount == generation,
-          IPURBridge.paste(intoProcess: current.pid)
-    else { throw RunnerError.failed("clipboard or paste event unconfirmed; do not retry") }
+    let written = generation != previous && board.string == text && board.changeCount == generation
+    guard activate(original) else { throw RunnerError.failed("could not restore paste target; inspect screen") }
+    guard written else { throw RunnerError.failed("clipboard write not confirmed; no paste key issued") }
+    var restored = false
+    for attempt in 0..<5 {
+      if attempt > 0 { Thread.sleep(forTimeInterval: 0.1) }
+      if let same = try? checkedInputTarget(token), same.pid == current.pid,
+         Self.completeText(try? fullElementValue(token, limit: 32768)) == before {
+        restored = true
+        break
+      }
+    }
+    guard restored else { throw RunnerError.failed("focus or value changed; no paste key issued") }
+    // A synthesized Command-V can be acknowledged without inserting
+    // anything. Use only UIKit's Paste menu item, never an app button.
+    guard let field = try? checkedInputTarget(token), let ax = field.axElement,
+          field.pid == current.pid, field.isVisible(screen: windowSizePoints()) else {
+      throw RunnerError.failed("original field unavailable after writing clipboard")
+    }
+    let point = field.center
+    guard let owner = elements.owner(token), owner == IPURBridge.pid(forAXElement: ax) else {
+      throw RunnerError.failed("paste field owner changed")
+    }
+    let tapError = IPURBridge.synthesizePasteFocusTap(ax, at: point, appPID: field.pid, ownerPID: owner,
+      allowDispatch: {
+        // The bridge just verified the point by hit-testing the exact AX
+        // element. Recheck the binding and caret, not an unrelated scene.
+        guard let live = try? self.checkedReplacementTarget(token, original: field, requireFocus: true),
+              live.rect == field.rect, let liveAX = live.axElement,
+              IPURBridge.sameAXElement(liveAX, ax) else { return false }
+        return Self.completeText(try? self.fullElementValue(token, limit: 32768)) == before
+      })
+    if let tapError { throw RunnerError.failed("original edit menu unavailable after clipboard change: \(tapError)") }
+    let labels = ["Paste", "粘贴", "貼上", "ペースト", "붙여넣기"]
+    func menuItem() -> UINode? {
+      IPURBridge.invalidateRequestCache()
+      guard let root = try? foregroundTree(), root.pid == field.pid, root.treeComplete else { return nil }
+      let items = root.descendants().filter {
+        $0.type == "XCUIElementTypeMenuItem" && labels.contains($0.label ?? "")
+          && $0.isEnabled == true && $0.isVisible(screen: windowSizePoints())
+      }
+      return items.count == 1 ? items.first : nil
+    }
+    var item: UINode?
+    for _ in 0..<4 {
+      RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.14))
+      if let visible = menuItem() { item = visible; break }
+    }
+    guard let item, let originalItem = item.axElement,
+          let same = try? checkedInputTarget(token), same.pid == field.pid,
+          Self.completeText(try? fullElementValue(token, limit: 32768)) == before,
+          let confirmed = menuItem(), let menuAX = confirmed.axElement,
+          IPURBridge.sameAXElement(originalItem, menuAX), confirmed.rect == item.rect
+    else { throw RunnerError.failed("no stable Paste menu for the original field; inspect screen") }
+    guard IPURBridge.synthesizeTap(at: confirmed.center, pid: field.pid) == nil else {
+      throw RunnerError.failed("paste event unconfirmed; do not retry")
+    }
     for sample in 0..<5 {
       if sample > 0 { Thread.sleep(forTimeInterval: 0.1) }
       guard let after = try? checkedInputTarget(token, requireFocus: false), after.pid == current.pid
       else { break }
       if Self.completeText(try? fullElementValue(token, limit: 32768)) == before + text {
         return .value(["verified": true], headers: ["X-IPU-Gesture": "targeted-paste"])
+      }
+    }
+    // A reactive web page may replace its DOM node on the input event.
+    // Only read a uniquely identified equivalent field. Never send more input.
+    IPURBridge.invalidateRequestCache()
+    if let root = try? foregroundTree(), root.pid == field.pid, root.treeComplete,
+       field.identifier != nil || field.label != nil {
+      let matches = root.descendants().filter {
+        $0.type == field.type && $0.label == field.label && $0.identifier == field.identifier
+          && $0.placeholder == field.placeholder && $0.isVisible(screen: windowSizePoints())
+      }
+      if matches.count == 1, let replacement = matches.first, let handle = replacement.axElement,
+         IPURBridge.pid(forAXElement: handle) == owner, replacement.rect == field.rect,
+         replacement.value == text,
+         Self.completeText(try? fullElementValue(elements.register(replacement), limit: 32768)) == text {
+        return .value(["verified": true, "redrawn": true], headers: ["X-IPU-Gesture": "targeted-paste"])
       }
     }
     throw RunnerError.failed("paste outcome unknown; inspect the original field and do not retry")

@@ -1032,45 +1032,6 @@ static BOOL IPURTextSelectionSynthesisAvailable(void)
            @"can_select": IPURTextSelectionSynthesisAvailable() ? @YES : @NO};
 }
 
-static BOOL IPURCommandKey(int pid, NSString *letter, NSString *name, NSString **errorMessage)
-{
-  @try {
-    Class pathClass = NSClassFromString(@"XCPointerEventPath");
-    SEL key = NSSelectorFromString(@"typeKey:modifiers:atOffset:");
-    if (!IPURTextSelectionSynthesisAvailable()) {
-      if (errorMessage) *errorMessage = @"targeted selection key unavailable; nothing was sent";
-      return NO;
-    }
-    Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
-    SEL initRecord = NSSelectorFromString(@"initWithName:displayID:");
-    SEL target = NSSelectorFromString(@"setTargetProcessID:");
-    if (![recordClass instancesRespondToSelector:initRecord] || ![recordClass instancesRespondToSelector:target]) {
-      if (errorMessage) *errorMessage = @"targeted selection record unavailable; nothing was sent";
-      return NO;
-    }
-    // Keyboard records use the main display and no touch orientation, matching
-    // XCTest's keyboard-event shape. They retain the original target process.
-    id record = ((id (*)(id, SEL, id, unsigned long long))objc_msgSend)(
-      [recordClass alloc], initRecord, name, IPURMainDisplayID());
-    if (record == nil) { if (errorMessage) *errorMessage = @"selection record unavailable; nothing was sent"; return NO; }
-    ((IPURMsgSendSetLongLong)objc_msgSend)(record, target, (long long)pid);
-    id path = ((id (*)(id, SEL))objc_msgSend)([pathClass alloc], NSSelectorFromString(@"initForTextInput"));
-    if (path == nil) { if (errorMessage) *errorMessage = @"selection key path unavailable; nothing was sent"; return NO; }
-    ((void (*)(id, SEL, id, unsigned long long, double))objc_msgSend)(path, key, letter, (unsigned long long)XCUIKeyModifierCommand, 0.0);
-    NSString *failure = IPURSynthesize(record, path);
-    if (failure != nil) { if (errorMessage) *errorMessage = @"selection key outcome unknown; no delete was sent"; return NO; }
-  } @catch (__unused NSException *exception) {
-    if (errorMessage) *errorMessage = @"selection key raised an exception; no delete was sent";
-    return NO;
-  }
-  return YES;
-}
-
-+ (BOOL)pasteIntoProcess:(int)pid
-{
-  return pid > 0 && IPURCommandKey(pid, @"v", @"ipu-paste", NULL);
-}
-
 + (nullable NSDictionary<NSString *, id> *)selectAllTextForAXElement:(id)element pid:(int)pid retryState:(NSDictionary<NSString *, id> *)retryState error:(NSString **)errorMessage
 {
   id client = [self axClient];
@@ -1092,7 +1053,35 @@ static BOOL IPURCommandKey(int pid, NSString *letter, NSString *name, NSString *
       if (errorMessage) *errorMessage = @"selection changed before retry; no further key was sent";
       return nil;
     }
-    if (!IPURCommandKey(pid, @"a", @"ipu-select-all", errorMessage)) return nil;
+    @try {
+      Class pathClass = NSClassFromString(@"XCPointerEventPath");
+      SEL key = NSSelectorFromString(@"typeKey:modifiers:atOffset:");
+      if (!IPURTextSelectionSynthesisAvailable()) {
+        if (errorMessage) *errorMessage = @"targeted selection key unavailable; nothing was sent";
+        return nil;
+      }
+      Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
+      SEL initRecord = NSSelectorFromString(@"initWithName:displayID:");
+      SEL target = NSSelectorFromString(@"setTargetProcessID:");
+      if (![recordClass instancesRespondToSelector:initRecord] || ![recordClass instancesRespondToSelector:target]) {
+        if (errorMessage) *errorMessage = @"targeted selection record unavailable; nothing was sent";
+        return nil;
+      }
+      // Keyboard records use the main display and no touch orientation, matching
+      // XCTest's keyboard-event shape. They retain the original target process.
+      id record = ((id (*)(id, SEL, id, unsigned long long))objc_msgSend)(
+        [recordClass alloc], initRecord, @"ipu-select-all", IPURMainDisplayID());
+      if (record == nil) { if (errorMessage) *errorMessage = @"selection record unavailable; nothing was sent"; return nil; }
+      ((IPURMsgSendSetLongLong)objc_msgSend)(record, target, (long long)pid);
+      id path = ((id (*)(id, SEL))objc_msgSend)([pathClass alloc], NSSelectorFromString(@"initForTextInput"));
+      if (path == nil) { if (errorMessage) *errorMessage = @"selection key path unavailable; nothing was sent"; return nil; }
+      ((void (*)(id, SEL, id, unsigned long long, double))objc_msgSend)(path, key, @"a", (unsigned long long)XCUIKeyModifierCommand, 0.0);
+      NSString *failure = IPURSynthesize(record, path);
+      if (failure != nil) { if (errorMessage) *errorMessage = @"selection key outcome unknown; no delete was sent"; return nil; }
+    } @catch (__unused NSException *exception) {
+      if (errorMessage) *errorMessage = @"selection key raised an exception; no delete was sent";
+      return nil;
+    }
   }
   NSTimeInterval until = NSProcessInfo.processInfo.systemUptime + 0.75;
   BOOL selectionUnchanged = YES;
@@ -1740,13 +1729,20 @@ static NSString *IPURSynthesize(id record, id path)
 + (nullable NSString *)synthesizeFocusTapForAXElement:(id)element atPoint:(CGPoint)point pid:(int)pid
                                     allowDispatch:(BOOL (NS_NOESCAPE ^)(void))allowDispatch
 {
+  return [self synthesizePasteFocusTap:element atPoint:point appPID:pid ownerPID:pid allowDispatch:allowDispatch];
+}
+
++ (nullable NSString *)synthesizePasteFocusTap:(id)element atPoint:(CGPoint)point
+    appPID:(int)pid ownerPID:(int)owner
+    allowDispatch:(BOOL (NS_NOESCAPE ^)(void))allowDispatch
+{
   @try {
     if (![self focusRecoveryAvailable]) return @"original focus hit-test or targeting unavailable; nothing was tapped";
     id record = nil;
     NSString *failure = IPURCreateGestureRecord(@"ipu-original-field-focus", pid, &record);
     if (failure != nil) return failure;
     id path = IPURNewTouchPath(point, 0.0);
-    if (path == nil || pid <= 0 || [self pidForAXElement:element] != pid) {
+    if (path == nil || pid <= 0 || owner <= 0 || [self pidForAXElement:element] != owner) {
       return @"original focus target unavailable; nothing was tapped";
     }
     IPURLift(path, 0.05);
@@ -1773,7 +1769,7 @@ static NSString *IPURSynthesize(id record, id path)
     }
     NSError *error = nil;
     id hit = ((IPURMsgSendHitTestSnapshot)objc_msgSend)(client, selector, applicationSnapshot, point, &error);
-    if (error != nil || hit == nil || [self pidForAXElement:hit] != pid || ![hit isEqual:element]) {
+    if (error != nil || hit == nil || [self pidForAXElement:hit] != owner || ![hit isEqual:element]) {
       return @"original focus target occluded or changed; nothing was tapped";
     }
     if (!allowDispatch()) return @"original focus binding or scene changed; nothing was tapped";

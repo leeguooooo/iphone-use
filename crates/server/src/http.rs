@@ -13080,13 +13080,13 @@ async fn direct_agent_action(
                 return RunnerControlOutcome::NotSent;
             }
             let result = w.paste_to_target(text, &target).await;
-            if result.is_ok() {
+            if let Ok(redrawn) = &result {
                 *detail = Some(serde_json::json!({"verification":{
                     "status":"verified", "verified":true, "scope":"element_value",
-                    "reason":"pasted_value", "application_commit":"not_verified"
+                    "reason":"pasted_value", "redrawn":redrawn, "application_commit":"not_verified"
                 }}));
             }
-            Some(result)
+            Some(result.map(|_| ()))
         }
         "launch_app" => {
             let bundle = value

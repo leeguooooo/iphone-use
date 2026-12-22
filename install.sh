@@ -835,6 +835,20 @@ except Exception:
 PY
 }
 
+# Manual upgrades skip the daily job that normally warms the product.
+# Use its no-device entry point only for an existing, idle managed instance.
+prebuild_after_upgrade() {
+    local state="$1" name="$2" script="$1/setup-runner.sh"
+    [ "${IPHONE_USE_AUTO_UPDATE_JOB:-0}" != 1 ] || return 0
+    [ "${IPHONE_USE_NO_SETUP:-0}" != 1 ] || return 0
+    [ "${AUTO_UPDATE_PREBUILD:-1}" != 0 ] || return 0
+    [ -f "$state/runner-product.json" ] && [ -x "$script" ] || return 0
+    [ ! -L "$state/runner-prebuild.log" ] || return 0
+    IPHONE_USE_INSTANCE="$name" nohup /bin/bash "$script" prebuild \
+        </dev/null >>"$state/runner-prebuild.log" 2>&1 &
+    info "Queued a device-free runner cache check. See $state/runner-prebuild.log"
+}
+
 # first_run_setup <cli> <wanted-udid-or-empty> [--instance NAME]
 # Sets FIRST_SETUP_DONE=1 when setup and the demo both succeeded.
 FIRST_SETUP_DONE=0
@@ -2803,6 +2817,9 @@ install_named_instance() {
     printf "    ${BOLD}IPHONE_USE_URL=http://127.0.0.1:%s IPHONE_USE_AGENT_TOKEN=<token>${RESET}\n" "$daemon_port"
     printf '  Remove only this instance with:\n'
     printf "    ${BOLD}%s/uninstall.sh --instance %s${RESET}\n" "$state_dir" "$INSTANCE_NAME"
+    if [ "$first_install" = 0 ] && ! launchctl print "gui/$UID_NUM/$runner_label" >/dev/null 2>&1; then
+        prebuild_after_upgrade "$state_dir" "$INSTANCE_NAME"
+    fi
     if [ "$first_install" = 1 ] && first_run_interactive; then
         first_run_setup "$binary" "$udid" --instance "$INSTANCE_NAME"
         echo ""
@@ -3905,6 +3922,12 @@ else
     if [ "$IPU_RUNNER_MANAGED" = "true" ]; then
         info "The device runner is parked or not set up yet."
     fi
+fi
+
+if [ "$PLIST_HAD_EXISTING" = 1 ] && [ "$IPU_RUNNER_MANAGED" = true ] \
+    && [ "$IPU_RUNNER_READY" = 0 ] && [ "$DAEMON_HTTP_READY" = 1 ] \
+    && ! launchctl print "gui/$UID_NUM/$IPU_RUNNER_PLIST_LABEL" >/dev/null 2>&1; then
+    prebuild_after_upgrade "$HOME/.iphone-use" ""
 fi
 
 # ── Step 11 — First run ──────────────────────────────────────────────────────
