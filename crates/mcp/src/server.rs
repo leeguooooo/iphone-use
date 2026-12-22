@@ -1642,30 +1642,38 @@ impl PhoneHandler {
             Ok(names) => names,
             Err(_) => return CallToolResult::error(vec![ContentBlock::text("installed-instance discovery failed")]),
         };
-        let mut rows = Vec::new();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        for name in names {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                rows.push(serde_json::json!({"instance":name,"available":false,"error":"status_not_checked_budget"}));
-                continue;
-            }
-            let handler = match self.for_instance(&name) {
-                Ok(handler) => handler,
-                Err(_) => {
-                    rows.push(serde_json::json!({"instance":name,"available":false,"error":"invalid_or_unavailable_configuration"}));
+        // Keep discovery order even when a slow daemon replies last. Dropping
+        // the JoinSet cancels outstanding GETs if the MCP request goes away.
+        use std::time::Duration;
+        use tokio::time::{timeout_at, Instant};
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut rows: Vec<_> = names.iter().map(|name| serde_json::json!({
+            "instance":name,"available":false,"error":"status_not_checked_budget"
+        })).collect();
+        let mut pending = tokio::task::JoinSet::new();
+        let mut queue = names.into_iter().enumerate();
+        loop {
+            while pending.len() < 4 && Instant::now() < deadline {
+                let Some((index, name)) = queue.next() else { break };
+                let Ok(handler) = self.for_instance(&name) else {
+                    rows[index]["error"] = "invalid_or_unavailable_configuration".into();
                     continue;
-                }
-            };
-            let status = tokio::time::timeout(remaining.min(std::time::Duration::from_secs(2)), handler.daemon.status()).await;
-            rows.push(match status {
-                Ok(Ok(status)) => serde_json::json!({"instance":name,"available":true,
+                };
+                rows[index]["error"] = "status_unavailable".into();
+                pending.spawn(async move {
+                    let until = deadline.min(Instant::now() + Duration::from_secs(2));
+                    let status = timeout_at(until, handler.daemon.status()).await;
+                    (index, name, status)
+                });
+            }
+            let Some(reply) = pending.join_next().await else { break };
+            if let Ok((index, name, Ok(Ok(status)))) = reply {
+                rows[index] = serde_json::json!({"instance":name,"available":true,
                     "drivable":status.drivable,"released":status.released,"owner":status.owner,
                     "target_configured":status.target_configured,"recovery_owner":status.recovery_owner,
                     "recovery":status.extra.get("recovery"),
-                    "device":status.extra.get("device"),"human_handoff":status.extra.get("human_handoff")}),
-                _ => serde_json::json!({"instance":name,"available":false,"error":"status_unavailable"}),
-            });
+                    "device":status.extra.get("device"),"human_handoff":status.extra.get("human_handoff")});
+            }
         }
         let body = serde_json::json!({"instances":rows,"selection":"per_call","implicit_target":"configured_daemon","scope":"installed_daemon_instances",
             "paired_device_discovery_command":"xcrun devicectl list devices"});
@@ -4326,7 +4334,9 @@ impl ServerHandler for PhoneHandler {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Drive a real iPhone. The loop:\n\
+                "Drive a real iPhone. In a JavaScript REPL, use brackets with the exact advertised key, \
+                 e.g. await tools['mcp__iphone-use__phone_instances']({}). Hyphens in dot notation mean subtraction. \
+                 Native MCP clients call the listed tool directly. The loop:\n\
                  1. If the user names a phone or there are multiple installed phones, use phone_instances \
                  and pass the chosen instance (an installed daemon instance name such as i13 or default) on every \
                  phone_* call. Omitted instance describes only the configured daemon, \

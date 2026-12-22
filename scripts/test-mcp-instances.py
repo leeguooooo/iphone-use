@@ -17,6 +17,8 @@ binary = str(Path(sys.argv[1]).resolve())
 seen = []
 seen_lock = threading.Lock()
 servers = []
+inventory_gate = threading.Barrier(2, timeout=1.5)
+inventory_active = threading.Event()
 
 class Daemon(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -32,6 +34,13 @@ class Daemon(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
         with seen_lock:
             seen.append((self.server.name, self.command, self.path, self.headers.get('Authorization'), body, self.headers.get('X-Phone-Control')))
+        if inventory_active.is_set() and self.path == '/agent/status':
+            # Both status requests must start before either one finishes.
+            try:
+                inventory_gate.wait()
+            except threading.BrokenBarrierError:
+                self.send_error(503, 'inventory probes did not overlap')
+                return
         if self.path.startswith('/agent/metrics'):
             owner = parse_qs(urlsplit(self.path).query).get('owner', [''])[0]
             value = {'ok':True, 'open':[{'key':{'kind':'inferred','owner':owner,'incarnation':1},
@@ -128,8 +137,9 @@ try:
         def call(tool_name, **args):
             return rpc('tools/call', {'name': tool_name, 'arguments': args})
         try:
-            assert 'result' in rpc('initialize', {'protocolVersion': '2025-03-26',
+            initial = rpc('initialize', {'protocolVersion': '2025-03-26',
                 'capabilities': {}, 'clientInfo': {'name': 'instance-routing-test', 'version': '1'}})
+            assert "tools['mcp__iphone-use__phone_instances']({})" in initial['result']['instructions']
             process.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
             process.stdin.flush()
             tools = rpc('tools/list')['result']['tools']
@@ -137,11 +147,14 @@ try:
             assert sorted(t['name'] for t in tools) == expected
             assert all('instance' in t['inputSchema'].get('properties', {})
                        for t in tools if t['name'] != 'phone_instances')
+            inventory_active.set()
             inventory = call('phone_instances')['result']['structuredContent']
+            inventory_active.clear()
+            assert not inventory_gate.broken, 'inventory serialized independent daemons'
             assert inventory['scope'] == 'installed_daemon_instances'
             assert inventory['paired_device_discovery_command'] == 'xcrun devicectl list devices'
             catalog = inventory['instances']
-            assert {r['instance'] for r in catalog} == {'default', 'i13'}
+            assert [r['instance'] for r in catalog] == ['default', 'i13']
             assert all(r['available'] for r in catalog)
             unconfigured = next(r for r in catalog if r['instance'] == 'i13')
             assert unconfigured['target_configured'] is False
