@@ -169,7 +169,7 @@ fn usable(path: &Path) -> Result<EmbedLib, String> {
     })
 }
 
-fn file_sha256(path: &Path) -> Option<String> {
+pub(super) fn file_sha256(path: &Path) -> Option<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let mut digest = Sha256::new();

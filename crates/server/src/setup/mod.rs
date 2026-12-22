@@ -24,6 +24,7 @@ pub mod doctor;
 pub mod embed;
 pub mod flow;
 pub mod icon;
+pub mod installed;
 pub mod launchd;
 pub mod legacy_ios;
 pub mod owner;

@@ -555,7 +555,7 @@ expected_role_valid() {
 # contains must still have one of the exact runner/relay shapes that setup writes.
 # The device runner is launched from its built product; the WebDriverAgent form
 # is what releases before it wrote, and stays recognised for their leftovers.
-RUNNER_ARGV_PATTERN='^(/[^ ]*/)?xcodebuild -destination platform=iOS,id=[0-9A-Fa-f-]+ test-without-building -xctestrun /[^ ]+/IPhoneUseRunner_[^ /]+\.xctestrun -only-testing:IPhoneUseRunnerUITests/RunnerTests/testServe( -collect-test-diagnostics never)?( -allowProvisioningUpdates -authenticationKeyPath /[^|[:cntrl:]]+\.p8 -authenticationKeyID [A-Za-z0-9]+ -authenticationKeyIssuerID [A-Za-z0-9-]+ -allowProvisioningDeviceRegistration)?$'
+RUNNER_ARGV_PATTERN='^(/[^ ]*/)?xcodebuild -destination platform=iOS,id=[0-9A-Fa-f-]+ test-without-building -xctestrun /[^ ]+/IPhoneUseRunner_[^ /]+\.xctestrun -only-testing:IPhoneUseRunnerUITests/RunnerTests/testServe( -destination-timeout 140)?( -collect-test-diagnostics never)?( -allowProvisioningUpdates -authenticationKeyPath /[^|[:cntrl:]]+\.p8 -authenticationKeyID [A-Za-z0-9]+ -authenticationKeyIssuerID [A-Za-z0-9-]+ -allowProvisioningDeviceRegistration)?$'
 command_matches_expected() {
     local command="$1"
     local expected="$2"
@@ -1523,7 +1523,7 @@ state_unknown_entries() {
             runner-relay.log|runner-relay.pid|\
             runner-mjpeg-relay.log|runner-mjpeg-relay.pid|\
             runner-agent.log|runner-setup-status.json|runner-setup-status.json.lock|\
-            runner-product.json|runner-product-build.log|\
+            runner-installed-v1|IPhoneUseRunner_wifi.xctestrun|runner-product.json|runner-product-build.log|\
             runner-product-build.repair.log|runner-retry-state.v1|\
             runner-xcode-compat.xcconfig|runner-relay.log.?*|\
             .runner-product.*|runner-retry-state.v1.new.*|\
@@ -1947,6 +1947,8 @@ if [ "$FAILED" = "0" ] \
         fi
     fi
     for state_name in \
+        runner-installed-v1 \
+        IPhoneUseRunner_wifi.xctestrun \
         runner-product.json \
         runner-product-build.log \
         runner-product-build.repair.log \

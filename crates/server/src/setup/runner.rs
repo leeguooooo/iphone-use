@@ -163,7 +163,7 @@ pub fn set_test_recording(xctestrun: &Path, values: &[(&str, &str); 3]) -> Resul
                 }
             }
         } else if let Some(target) = entry.as_dictionary_mut() {
-            if target.contains_key("TestBundlePath") || target.contains_key("TestHostPath") {
+            if target.contains_key("TestBundlePath") || target.contains_key("TestHostPath") || target.contains_key("TestBundleDestinationRelativePath") {
                 apply(target);
             }
         }
@@ -389,6 +389,7 @@ pub fn runner_argv(
     udid: &str,
     xctestrun: &Path,
     no_diagnostics: bool,
+    over_tunnel: bool,
 ) -> Result<Vec<String>, String> {
     let mut args = vec![
         "-destination".into(),
@@ -398,6 +399,11 @@ pub fn runner_argv(
         xctestrun.to_string_lossy().into_owned(),
         format!("-only-testing:{RUNNER_TEST_ID}"),
     ];
+    // A slow CoreDevice assertion can finish after Xcode's 60s default.
+    // Give the current connection a chance rather than starting it over.
+    if over_tunnel {
+        args.extend(["-destination-timeout".to_owned(), "140".to_owned()]);
+    }
     if no_diagnostics {
         args.extend(NO_TEST_DIAGNOSTICS.map(String::from));
     }
