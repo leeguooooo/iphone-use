@@ -5,6 +5,21 @@ description: Use when a task needs a real iPhone — operating iOS apps that hav
 
 # iphone-use — drive a real iPhone
 
+## Calling MCP tools
+
+Use the exact tool name exposed by your client. In Claude Code's JavaScript
+REPL, look up the entire name with brackets. A hyphen in `iphone-use` is
+parsed as subtraction in dot notation, even with optional chaining.
+
+```js
+await tools["mcp__iphone-use__phone_instances"]({})
+```
+
+If your client lists a different prefix, use that exact key. In a native MCP
+tool picker, call the listed tool directly. For
+`ReferenceError: use__phone_instances is not defined`, correct the lookup and repeat only the inventory read. No
+phone reconnect or reinstall is needed for this JavaScript error.
+
 The [iphone-use](https://github.com/leeguooooo/iphone-use) daemon drives a
 physical iPhone through its own XCTest device runner. This runner replaced
 WebDriverAgent in v0.14.0; it does not use iPhone Mirroring. The HTTP interface
