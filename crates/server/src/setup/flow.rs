@@ -87,6 +87,7 @@ pub struct Setup {
     /// The target is off USB and this run reaches it through CoreDevice's
     /// encrypted Wi-Fi tunnel (`IPU_RUNNER_TRANSPORT=auto`).
     over_tunnel: bool,
+    wifi_prep: super::wifi_prep::Preparation,
     interactive_lock: Option<InteractiveLock>,
     /// Set when the phone takes the legacy (iOS 15/16) path.
     legacy_ios: Option<LegacyRun>,
@@ -176,6 +177,7 @@ impl Setup {
             runner_files: false,
             from_probe: false,
             over_tunnel: false,
+            wifi_prep: Default::default(),
             interactive_lock: None,
             legacy_ios: None,
             embed: None,
@@ -558,10 +560,12 @@ impl Setup {
         }
         let begin = Instant::now();
         self.prerequisites()?;
-        self.resolve_device()?;
+        let early_source = self.resolve_device()?;
         let resolved = Instant::now();
-        let source_hash = self.runner_source()?;
-        self.embed = self.embed_library()?;
+        let source_hash = match early_source {
+            Some(hash) => hash,
+            None => self.prepare_runner_inputs()?,
+        };
         let (deployment_override, sdk) = self.xcconfig()?;
         self.destination_fallback()?;
         self.legacy = Legacy::new(&self.ctx, &self.ctx.team_id, &self.ctx.bundle_id);
@@ -865,7 +869,16 @@ impl Setup {
         }
     }
 
-    fn resolve_device(&mut self) -> Step {
+    // KeepAlive only reads an existing embedded library. Interactive builds
+    // still wait until device selection and binding checks have completed.
+    fn prepare_runner_inputs(&mut self) -> Step<String> {
+        let hash = self.runner_source()?;
+        self.embed = self.embed_library()?;
+        Ok(hash)
+    }
+
+    fn resolve_device(&mut self) -> Step<Option<String>> {
+        let mut early_source = None;
         info("Resolving target device");
         let udid_ok = |udid: &str| udid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
         if !self.ctx.udid.is_empty() && !udid_ok(&self.ctx.udid) {
@@ -940,7 +953,24 @@ impl Setup {
                 // Off the cable, CoreDevice's encrypted Wi-Fi tunnel reaches
                 // the phone from this Mac only, so it needs no opt-in; the
                 // plain LAN relay stays behind IPU_RUNNER_ALLOW_LAN=1.
-                if self.ctx.wifi_tunnel_allowed() && checks::wifi_tunnel_or_wake(&self.ctx.udid) {
+                let connected = if !self.ctx.wifi_tunnel_allowed() {
+                    false
+                } else if self.ctx.keepalive {
+                    self.phase("prereq", &self.build_blocker, "preparing Wi-Fi tunnel and checking device lock");
+                    let udid = self.ctx.udid.clone();
+                    let prep = super::wifi_prep::connect(&udid, || {
+                        early_source = Some(self.prepare_runner_inputs());
+                    });
+                    if let Some(prep) = prep {
+                        self.wifi_prep = prep;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    checks::wifi_tunnel_or_wake(&self.ctx.udid)
+                };
+                if connected {
                     ok(&format!(
                         "{} is off USB; setting up through its encrypted CoreDevice Wi-Fi tunnel (USB is used whenever it is plugged in)",
                         self.ctx.udid
@@ -988,8 +1018,9 @@ impl Setup {
                 self.ctx.instance.name
             ));
         }
+        let prepared = early_source.transpose()?;
         self.phase("prereq", &self.build_blocker.clone(), "prerequisites passed");
-        Ok(())
+        Ok(prepared)
     }
 
     fn runner_source(&mut self) -> Step<String> {
@@ -1138,6 +1169,10 @@ impl Setup {
     }
 
     fn announce_device(&self) {
+        if self.over_tunnel && self.ctx.keepalive && self.wifi_prep.ios.is_some() {
+            ok("Selected Wi-Fi device verified by CoreDevice");
+            return;
+        }
         let udid = &self.ctx.udid;
         let info = sys::block_on(async {
             tokio::time::timeout(Duration::from_secs(5), crate::lockdown::device_info(udid))
@@ -1202,7 +1237,8 @@ impl Setup {
     fn ios_supported(&mut self) -> Step {
         // Off the cable usbmuxd may not list an iOS 15/16 phone; its last
         // legacy run recorded the version.
-        let Some(device) = checks::lockdown_ios_version(&self.ctx.udid)
+        let Some(device) = self.wifi_prep.ios.clone()
+            .or_else(|| checks::lockdown_ios_version(&self.ctx.udid))
             .or_else(|| legacy_record_for(&self.ctx).map(|r| r.ios))
         else {
             return Ok(());
@@ -1383,7 +1419,7 @@ impl Setup {
         let mut waiting_since = Instant::now();
         let mut presence_checked = Instant::now();
         let mut reminded: Option<Instant> = None;
-        while !self.ddi_ready() {
+        while !self.wifi_prep.services_ready() && !self.ddi_ready() {
             proc::check()?;
             tries += 1;
             // Developer services never come up for a phone that left: wait
@@ -1463,9 +1499,7 @@ impl Setup {
             5,
             &["device", "info", "lockState", "--device", &self.ctx.udid],
         )?;
-        let value: serde_json::Value = serde_json::from_str(&json).ok()?;
-        let result = value.get("result")?;
-        Some(result.get("passcodeRequired") == Some(&serde_json::Value::Bool(true)))
+        crate::prewarm::parse_lock_state(&json)
     }
 
     /// Launching onto a locked phone fails only after xcodebuild's ~70 s
@@ -1478,7 +1512,7 @@ impl Setup {
         if let Some(complaint) = complaint {
             warn(&complaint);
         }
-        if self.passcode_required() != Some(true) {
+        if self.wifi_prep.take_lock().or_else(|| self.passcode_required()) != Some(true) {
             return Ok(());
         }
         info("Waiting for the iPhone to be unlocked");

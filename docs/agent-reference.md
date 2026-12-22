@@ -264,6 +264,20 @@ for it explicitly; the answer is `started` or `skipped` with a reason
 
 ### Wi-Fi cold starts
 
+When the paired Wi-Fi tunnel is down, the managed supervisor asks for device
+details and lock state concurrently while checking local Runner inputs.
+It checks the device identity and tunnel
+address again before using the results. A lock reading is used at most once,
+within three seconds, for the initial setup check. Missing, mismatched or
+expired evidence falls back to the normal probes. An observed lock still
+requires the normal unlock checks. The final Runner actionability check is
+unchanged.
+
+In `runner-agent.log`, `Wi-Fi parallel checks` reports request completion
+offsets and total wall time in milliseconds. These times overlap. Use the
+separate launch and relay timings to distinguish a slow connection from a
+slow app installation or XCTest process.
+
 On a paired CoreDevice Wi-Fi connection the managed supervisor can reuse a
 previously verified Runner installation. The first launch after a product
 change still installs it. Subsequent launches require the same device,
