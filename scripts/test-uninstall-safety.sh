@@ -476,7 +476,7 @@ runner_state_fixture() {
     mkdir -p "$state/runner/IPhoneUseRunner/IPhoneUseRunner.xcodeproj" \
         "$state/runner-build/Build/Products/Debug-iphoneos/iPhoneUse-Runner.app"
     printf '{}\n' > "$state/runner/IPhoneUseRunner/IPhoneUseRunner.xcodeproj/project.pbxproj"
-    for name in runner-product.json runner-product-build.log \
+    for name in runner-installed-v1 IPhoneUseRunner_wifi.xctestrun runner-product.json runner-product-build.log \
         runner-product-build.repair.log runner-retry-state.v1 \
         runner-xcode-compat.xcconfig runner-setup-status.json runner-setup-status.json.lock; do
         printf 'x\n' > "$state/$name"

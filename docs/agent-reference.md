@@ -271,7 +271,10 @@ build key, signed executables and provisioning profile, and target the
 specific installation directory. A missing directory permits one normal
 install attempt. An uncertain launch, lock or trust prompt does not trigger
 that fallback. Set `IPU_RUNNER_WIFI_REUSE=0` in the supervisor environment
-to use normal installation on every launch.
+to use normal installation on every launch. Interactive setup also forwards
+this setting. Set it to `1` during setup to restore the default. Before
+downgrading, pause the managed Runner with the current version. Older
+supervisors may not recognize the new Wi-Fi launch arguments.
 
 Check `runner-agent.log` for connection, device preparation, local product,
 launch-to-listener and relay timing. `setup_total` ends at supervisor

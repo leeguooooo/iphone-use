@@ -5013,6 +5013,11 @@ impl Setup {
         pairs.push(("MJPEG_PORT", ctx.mjpeg_port.clone()));
         pairs.push(("IPU_RUNNER_ALLOW_LAN", ctx.allow_lan.clone()));
         pairs.push(("IPU_RUNNER_TRANSPORT", ctx.transport.clone()));
+        let reuse = std::env::var("IPU_RUNNER_WIFI_REUSE")
+            .unwrap_or_else(|_| sys::plist_env(&ctx.runner_agent_plist, "IPU_RUNNER_WIFI_REUSE"));
+        if reuse == "0" {
+            pairs.push(("IPU_RUNNER_WIFI_REUSE", reuse));
+        }
         pairs.push(("IPU_RUNNER_EXIT_NOTICE", ctx.exit_notice_value().into()));
         let files = match runner_files::setting(&ctx) {
             Ok(enabled) => enabled,

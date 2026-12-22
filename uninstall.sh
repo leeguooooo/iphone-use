@@ -1523,7 +1523,7 @@ state_unknown_entries() {
             runner-relay.log|runner-relay.pid|\
             runner-mjpeg-relay.log|runner-mjpeg-relay.pid|\
             runner-agent.log|runner-setup-status.json|runner-setup-status.json.lock|\
-            runner-product.json|runner-product-build.log|\
+            runner-installed-v1|IPhoneUseRunner_wifi.xctestrun|runner-product.json|runner-product-build.log|\
             runner-product-build.repair.log|runner-retry-state.v1|\
             runner-xcode-compat.xcconfig|runner-relay.log.?*|\
             .runner-product.*|runner-retry-state.v1.new.*|\
@@ -1947,6 +1947,8 @@ if [ "$FAILED" = "0" ] \
         fi
     fi
     for state_name in \
+        runner-installed-v1 \
+        IPhoneUseRunner_wifi.xctestrun \
         runner-product.json \
         runner-product-build.log \
         runner-product-build.repair.log \
