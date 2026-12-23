@@ -2174,11 +2174,13 @@ impl Setup {
                         installed::restore(self.ctx.state_dir(), receipt);
                     }
                     self.wait_while_locked()?;
-                    if let Some(lease) =
-                        owner::foreign(owner::current(&self.ctx), owner::caller().as_deref())
-                    {
-                        self.failure_kind = Kind::Owned;
-                        return die(owner::refusal(&lease, &self.ctx));
+                    if !owner::overridden(&self.ctx) {
+                        if let Some(lease) =
+                            owner::foreign(owner::current(&self.ctx), owner::caller().as_deref())
+                        {
+                            self.failure_kind = Kind::Owned;
+                            return die(owner::refusal(&lease, &self.ctx));
+                        }
                     }
                     if installed::consume(self.ctx.state_dir()) {
                         installed_plan = planned;
@@ -3897,12 +3899,12 @@ fn waited(wait: Option<u64>) -> String {
         .unwrap_or_default()
 }
 
-/// Why setup stops for a configured phone that is not on USB: with the tunnel
-/// allowed, it has no live CoreDevice Wi-Fi tunnel either.
 fn wifi_reuse_enabled() -> bool {
     std::env::var("IPU_RUNNER_WIFI_REUSE").as_deref() != Ok("0")
 }
 
+/// Why setup stops for a configured phone that is not on USB: with the tunnel
+/// allowed, it has no live CoreDevice Wi-Fi tunnel either.
 pub fn not_reachable_message(udid: &str, tunnel_allowed: bool) -> String {
     if tunnel_allowed {
         format!(
