@@ -19,15 +19,16 @@ Claude Code, Codex or any MCP client reads the screen as text, taps, types and s
 </p>
 
 <p align="center">
-  <strong>English</strong> ·
-  <a href="README.zh-CN.md">简体中文</a>
+  <a href="README.zh-CN.md">简体中文</a> · <a href="#install">Install</a> · <a href="#use-it-from-an-agent">Connect an agent</a> · <a href="#how-it-works">Architecture</a> · <a href="#safety-and-privacy">Safety</a> · <a href="https://iphone-use.leeguoo.com/en/">Website</a>
 </p>
 
-<p align="center"><strong>Website and docs: <a href="https://iphone-use.leeguoo.com/en/">iphone-use.leeguoo.com</a></strong></p>
+**First connection** · Plug an unlocked iPhone (iOS 15+) into a Mac running macOS 15+ with Xcode. Run the installer on the Mac.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/leeguooooo/iphone-use/main/install.sh | sh
 ```
+
+Run `iphone-use status` to check the connection. For a visible test, `iphone-use try` opens Settings, reads the screen and returns to Home.
 
 https://github.com/user-attachments/assets/ee298774-bf3e-4fd0-9a08-481b20904f61
 
@@ -57,11 +58,6 @@ Want to support ongoing maintenance? Email us to discuss a one-time or recurring
 
 Community bug reports and feature requests remain welcome on GitHub. Please keep credentials and private account data out of inquiries.
 
-MCP calls can choose an installed local instance with `instance:"i13"` (including
-`phone_status` and input tools); `phone_instances` lists them without reconnecting.
-Omit it to keep the configured daemon. Missing instances fail without selecting a
-different phone. See [per-call instance routing](crates/mcp/README.md#selecting-an-installed-instance-per-call).
-
 ## Why iphone-use
 
 - **Any app, no API needed.** It works on Health, banking and payment apps (even the ones that black out screen capture), chat apps and your own app under test.
@@ -88,14 +84,7 @@ The agent finds an app by its name (`launch_app {"app": "Health"}`) and types lo
 
 ## How it works
 
-```text
- Claude Code / Codex / any MCP client ──MCP──┐
- scripts and other agents ─────────────HTTP──┤
-                                             ▼
-                          iphone-use daemon on your Mac ──USB or Wi-Fi──▶ XCTest runner on the iPhone
-                                             ▲
- you, in a browser or the iOS app ───────────┘
-```
+![An agent controls an iPhone through the Mac](assets/connection.svg)
 
 One daemon per phone runs on the Mac. It reads the screen as an accessibility tree (text, not pixels), sends taps and typing through a small XCTest runner it installs on the phone, and checks that the screen has settled before it answers. Agents and people go through the same daemon, and one of them holds the phone at a time.
 
@@ -163,6 +152,11 @@ The same daemon that serves agents lets you drive the phone yourself:
 Nothing on the Mac moves while you do it: no window takes focus and the cursor stays put.
 
 ## Use it from an agent
+
+MCP calls can choose an installed local instance with `instance:"i13"` (including
+`phone_status` and input tools); `phone_instances` lists them without reconnecting.
+Omit it to keep the configured daemon. Missing instances fail without selecting a
+different phone. See [per-call instance routing](crates/mcp/README.md#selecting-an-installed-instance-per-call).
 
 To save a screenshot on the phone for use in another app, call
 `phone_shortcut {"name":"save_screenshot"}`. It requests an iOS system capture

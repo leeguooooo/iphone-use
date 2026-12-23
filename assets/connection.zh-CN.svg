@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 222" width="1080" height="222" role="img" aria-label="助手通过 Mac 连接真实 iPhone">
+<title>助手通过 Mac 连接真实 iPhone</title>
+<rect width="1080" height="222" rx="24" fill="#0b1b35"/>
+<g font-family="Arial,Helvetica,PingFang SC,Heiti SC,Microsoft YaHei,sans-serif" text-anchor="middle">
+<path d="M178 110H902" stroke="#63dbed" stroke-width="3" stroke-dasharray="6 6"/>
+<g transform="translate(180 0)">
+<rect x="-143" y="22" width="286" height="178" rx="17" fill="#152e50"/>
+<g transform="translate(0 77)" fill="none" stroke="#63dbed" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><rect x="-33" y="-24" width="66" height="48" rx="7"/><path d="M-32-10H32M-21-17h1m8 0h1M-15 0l8 7-8 7M1 14h15"/></g>
+<text y="143" fill="#f9fbff" font-size="25" font-weight="700">助手或浏览器</text>
+<text y="174" fill="#b6d4eb" font-size="20">MCP · HTTP · Web</text>
+</g>
+<path transform="translate(360 110)" d="M-6-8l8 8-8 8" fill="none" stroke="#63dbed" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<g transform="translate(540 0)">
+<rect x="-143" y="22" width="286" height="178" rx="17" fill="#152e50"/>
+<g transform="translate(0 77)" fill="none" stroke="#63dbed" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><rect x="-32" y="-23" width="64" height="42" rx="4"/><path d="M-42 26H42M-16 3q16-16 32 0M-9 9q9-9 18 0M0 13h.1"/></g>
+<text y="143" fill="#f9fbff" font-size="25" font-weight="700">Mac 守护进程</text>
+<text y="174" fill="#b6d4eb" font-size="20">每台手机独立运行</text>
+</g>
+<path transform="translate(720 110)" d="M-6-8l8 8-8 8" fill="none" stroke="#63dbed" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<g transform="translate(900 0)">
+<rect x="-143" y="22" width="286" height="178" rx="17" fill="#152e50"/>
+<g transform="translate(0 77)" fill="none" stroke="#63dbed" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><rect x="-17" y="-30" width="34" height="60" rx="7"/><path d="M-5-24H5M-4 23H4M-8 0l6 6L9-7"/></g>
+<text y="143" fill="#f9fbff" font-size="25" font-weight="700">真实 iPhone</text>
+<text y="174" fill="#b6d4eb" font-size="20">XCTest · USB / Wi-Fi</text>
+</g>
+</g></svg>

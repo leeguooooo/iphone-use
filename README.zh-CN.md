@@ -19,15 +19,16 @@ Claude Code、Codex 或任何 MCP 客户端都能用它把屏幕读成文字，�
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> ·
-  <strong>简体中文</strong>
+  <a href="README.md">English</a> · <a href="#安装">安装</a> · <a href="#接到-agent-上">接入 Agent</a> · <a href="#工作原理">工作原理</a> · <a href="#安全与隐私">安全与隐私</a> · <a href="https://iphone-use.leeguoo.com/">官网</a>
 </p>
 
-<p align="center"><strong>官网与文档：<a href="https://iphone-use.leeguoo.com/">iphone-use.leeguoo.com</a></strong></p>
+**第一次连接**　准备一台装有 Xcode 的 Mac（macOS 15+）和一台已解锁的 iPhone（iOS 15+）。先用 USB 连接，在 Mac 上运行安装命令。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/leeguooooo/iphone-use/main/install.sh | sh
 ```
+
+安装后运行 `iphone-use status`。想验证一次实际操作，运行 `iphone-use try`，它会打开「设置」、读取屏幕，再回到主屏幕。
 
 https://github.com/user-attachments/assets/6192e8a6-ab2d-4dfc-b2e9-2c971f527d55
 
@@ -57,10 +58,6 @@ https://github.com/user-attachments/assets/6192e8a6-ab2d-4dfc-b2e9-2c971f527d55
 
 普通问题和功能建议仍可在 GitHub 提交。咨询时请勿附上密码、验证码或私人账号数据。
 
-MCP 调用可用 `instance:"i13"` 选择已安装的本机实例，读屏和输入均支持；
-`phone_instances` 只读列出实例，不重连。省略参数仍使用启动时配置的 daemon，
-实例缺失时直接报错，不改选其他手机。见[按调用选择实例](crates/mcp/README.md#selecting-an-installed-instance-per-call)。
-
 ## 为什么用 iphone-use
 
 - **任何 App 都能操作，不需要 API。** 健康、银行、支付（包括禁止截屏的）、微信这类聊天 App，以及你自己在测的 App。
@@ -87,14 +84,7 @@ agent 可以直接按名字打开 App（`launch_app {"app": "健康"}`），一�
 
 ## 工作原理
 
-```text
- Claude Code / Codex / 任何 MCP 客户端 ─MCP──┐
- 脚本和其他 agent ─────────────────────HTTP──┤
-                                             ▼
-                          Mac 上的 iphone-use 守护进程 ──USB 或 Wi-Fi──▶ iPhone 上的 XCTest runner
-                                             ▲
- 你，用浏览器或 iOS App ─────────────────────┘
-```
+![助手通过 Mac 连接真实 iPhone](assets/connection.zh-CN.svg)
 
 每台手机在 Mac 上对应一个守护进程。它把屏幕读成无障碍树（文字，不是像素），通过装在手机上的小型 XCTest runner 发送点击和输入，并在画面稳定后才返回结果。agent 和人走的是同一个守护进程，同一时间只有一方在用手机。
 
@@ -160,6 +150,10 @@ codex plugin marketplace add leeguooooo/iphone-use && codex plugin add iphone-us
 整个过程不动 Mac：不抢窗口焦点，鼠标也不会被移走。
 
 ## 接到 agent 上
+
+MCP 调用可用 `instance:"i13"` 选择已安装的本机实例，读屏和输入均支持；
+`phone_instances` 只读列出实例，不重连。省略参数仍使用启动时配置的 daemon，
+实例缺失时直接报错，不改选其他手机。见[按调用选择实例](crates/mcp/README.md#selecting-an-installed-instance-per-call)。
 
 Mac 上的守护进程负责操作手机，对外提供三种入口：
 
