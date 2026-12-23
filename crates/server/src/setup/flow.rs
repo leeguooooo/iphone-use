@@ -87,7 +87,12 @@ pub struct Setup {
     /// The target is off USB and this run reaches it through CoreDevice's
     /// encrypted Wi-Fi tunnel (`IPU_RUNNER_TRANSPORT=auto`).
     over_tunnel: bool,
-    wifi_prep: super::wifi_prep::Preparation,
+    /// Checks running beside a cold Wi-Fi launch (see `wifi_eager`).
+    eager: Option<super::wifi_eager::Checks>,
+    /// The installation receipt an eager launch consumed.
+    receipt: Option<String>,
+    /// The eager launch was stopped because the phone is locked.
+    locked_before_start: bool,
     interactive_lock: Option<InteractiveLock>,
     /// Set when the phone takes the legacy (iOS 15/16) path.
     legacy_ios: Option<LegacyRun>,
@@ -177,7 +182,9 @@ impl Setup {
             runner_files: false,
             from_probe: false,
             over_tunnel: false,
-            wifi_prep: Default::default(),
+            eager: None,
+            receipt: None,
+            locked_before_start: false,
             interactive_lock: None,
             legacy_ios: None,
             embed: None,
@@ -560,24 +567,16 @@ impl Setup {
         }
         let begin = Instant::now();
         self.prerequisites()?;
-        let early_source = self.resolve_device()?;
+        self.resolve_device()?;
         let resolved = Instant::now();
-        let source_hash = match early_source {
-            Some(hash) => hash,
-            None => self.prepare_runner_inputs()?,
-        };
+        let source_hash = self.runner_source()?;
+        self.embed = self.embed_library()?;
         let (deployment_override, sdk) = self.xcconfig()?;
         self.destination_fallback()?;
         self.legacy = Legacy::new(&self.ctx, &self.ctx.team_id, &self.ctx.bundle_id);
-        self.announce_device();
-        self.ios_supported()?;
-        if self.legacy_ios.is_some() {
-            self.legacy_prepare()?;
-        } else {
-            legacy_ios::clear_record(self.ctx.state_dir());
-            self.wait_for_developer_services()?;
-            self.wait_for_unlock()?;
-            self.remove_pre_rename_runner();
+        // An eager launch runs these checks beside xcodebuild instead.
+        if self.eager.is_none() {
+            self.device_gates()?;
         }
         self.phase(
             "building",
@@ -648,6 +647,9 @@ impl Setup {
             sdk.as_deref(),
             &deployment_override,
         );
+        if self.eager.is_some() && runner::recorded_key(&self.ctx).as_deref() != Some(key.as_str()) {
+            self.settle_eager("this run builds the device runner")?;
+        }
         let prepared = Instant::now();
         let (products, xctestrun, from_cache) = self.product(&xcodebuild, &key)?;
         if self.over_tunnel {
@@ -679,14 +681,20 @@ impl Setup {
             self.summary(&address, &target_url, &daemon, &source_hash);
             return Ok(());
         }
-        let reuse_wifi = self.over_tunnel && self.legacy_ios.is_none()
-            && std::env::var("IPU_RUNNER_WIFI_REUSE").as_deref() != Ok("0");
+        let reuse_wifi = self.over_tunnel && self.legacy_ios.is_none() && wifi_reuse_enabled();
         let app = products.join(RUNNER_APP_NAME);
         let installed_plan = if reuse_wifi && from_cache {
+            if self.eager.is_some() {
+                self.receipt = installed::receipt(self.ctx.state_dir());
+            }
             installed::take_plan(self.ctx.state_dir(), &app, &key, &xctestrun)
         } else {
             None
         };
+        if installed_plan.is_none() {
+            self.receipt = None;
+            self.settle_eager("the device runner has to be installed")?;
+        }
         let url = if self.legacy_ios.is_some() {
             self.legacy_launch(&products, &key)?
         } else {
@@ -869,16 +877,7 @@ impl Setup {
         }
     }
 
-    // KeepAlive only reads an existing embedded library. Interactive builds
-    // still wait until device selection and binding checks have completed.
-    fn prepare_runner_inputs(&mut self) -> Step<String> {
-        let hash = self.runner_source()?;
-        self.embed = self.embed_library()?;
-        Ok(hash)
-    }
-
-    fn resolve_device(&mut self) -> Step<Option<String>> {
-        let mut early_source = None;
+    fn resolve_device(&mut self) -> Step {
         info("Resolving target device");
         let udid_ok = |udid: &str| udid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
         if !self.ctx.udid.is_empty() && !udid_ok(&self.ctx.udid) {
@@ -953,24 +952,18 @@ impl Setup {
                 // Off the cable, CoreDevice's encrypted Wi-Fi tunnel reaches
                 // the phone from this Mac only, so it needs no opt-in; the
                 // plain LAN relay stays behind IPU_RUNNER_ALLOW_LAN=1.
-                let connected = if !self.ctx.wifi_tunnel_allowed() {
-                    false
-                } else if self.ctx.keepalive {
-                    self.phase("prereq", &self.build_blocker, "preparing Wi-Fi tunnel and checking device lock");
-                    let udid = self.ctx.udid.clone();
-                    let prep = super::wifi_prep::connect(&udid, || {
-                        early_source = Some(self.prepare_runner_inputs());
-                    });
-                    if let Some(prep) = prep {
-                        self.wifi_prep = prep;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    checks::wifi_tunnel_or_wake(&self.ctx.udid)
-                };
-                if connected {
+                // A supervisor that can reuse the installed Runner lets
+                // xcodebuild open the tunnel and checks the phone beside it.
+                if self.ctx.keepalive && self.ctx.wifi_tunnel_allowed() && self.may_reuse_install() {
+                    self.eager = super::wifi_eager::start(&self.ctx.udid);
+                }
+                if self.eager.is_some() {
+                    ok(&format!(
+                        "{} is off USB and its Wi-Fi tunnel is down; launching the installed runner first and checking the phone beside it",
+                        self.ctx.udid
+                    ));
+                    self.over_tunnel = true;
+                } else if self.ctx.wifi_tunnel_allowed() && checks::wifi_tunnel_or_wake(&self.ctx.udid) {
                     ok(&format!(
                         "{} is off USB; setting up through its encrypted CoreDevice Wi-Fi tunnel (USB is used whenever it is plugged in)",
                         self.ctx.udid
@@ -1018,9 +1011,8 @@ impl Setup {
                 self.ctx.instance.name
             ));
         }
-        let prepared = early_source.transpose()?;
         self.phase("prereq", &self.build_blocker.clone(), "prerequisites passed");
-        Ok(prepared)
+        Ok(())
     }
 
     fn runner_source(&mut self) -> Step<String> {
@@ -1169,10 +1161,6 @@ impl Setup {
     }
 
     fn announce_device(&self) {
-        if self.over_tunnel && self.ctx.keepalive && self.wifi_prep.ios.is_some() {
-            ok("Selected Wi-Fi device verified by CoreDevice");
-            return;
-        }
         let udid = &self.ctx.udid;
         let info = sys::block_on(async {
             tokio::time::timeout(Duration::from_secs(5), crate::lockdown::device_info(udid))
@@ -1237,8 +1225,7 @@ impl Setup {
     fn ios_supported(&mut self) -> Step {
         // Off the cable usbmuxd may not list an iOS 15/16 phone; its last
         // legacy run recorded the version.
-        let Some(device) = self.wifi_prep.ios.clone()
-            .or_else(|| checks::lockdown_ios_version(&self.ctx.udid))
+        let Some(device) = checks::lockdown_ios_version(&self.ctx.udid)
             .or_else(|| legacy_record_for(&self.ctx).map(|r| r.ios))
         else {
             return Ok(());
@@ -1419,7 +1406,7 @@ impl Setup {
         let mut waiting_since = Instant::now();
         let mut presence_checked = Instant::now();
         let mut reminded: Option<Instant> = None;
-        while !self.wifi_prep.services_ready() && !self.ddi_ready() {
+        while !self.ddi_ready() {
             proc::check()?;
             tries += 1;
             // Developer services never come up for a phone that left: wait
@@ -1493,13 +1480,97 @@ impl Setup {
         Ok(())
     }
 
+    /// What must hold before a launch in the ordinary order.
+    fn device_gates(&mut self) -> Step {
+        self.announce_device();
+        self.ios_supported()?;
+        if self.legacy_ios.is_some() {
+            return self.legacy_prepare();
+        }
+        legacy_ios::clear_record(self.ctx.state_dir());
+        self.wait_for_developer_services()?;
+        self.wait_for_unlock()?;
+        self.remove_pre_rename_runner();
+        Ok(())
+    }
+
+    /// Give up on launching first: wait for the tunnel, then the usual gates.
+    fn settle_eager(&mut self, why: &str) -> Step {
+        let Some(checks) = self.eager.take() else {
+            return Ok(());
+        };
+        info(&format!("Checking the phone before launching: {why}"));
+        if checks.wait() == super::wifi_eager::Verdict::Unreachable && !self.back_on_usb() {
+            return self.report_wifi_unreachable();
+        }
+        self.device_gates()
+    }
+
+    fn may_reuse_install(&self) -> bool {
+        wifi_reuse_enabled() && installed::receipt(self.ctx.state_dir()).is_some()
+    }
+
+    fn back_on_usb(&self) -> bool {
+        checks::on_usb(&self.ctx.udid, &checks::usb_udids())
+    }
+
+    fn report_wifi_unreachable<T>(&self) -> Step<T> {
+        self.phase(
+            "prereq",
+            "usb",
+            "the configured iPhone is neither on USB nor on a CoreDevice Wi-Fi tunnel",
+        );
+        die(not_reachable_message(&self.ctx.udid, true))
+    }
+
+    /// Nothing ran on the phone: the installation it consumed still stands.
+    fn restore_receipt(&mut self) {
+        if let Some(receipt) = self.receipt.take() {
+            if !installed::test_started(&self.ctx.run_log) {
+                installed::restore(self.ctx.state_dir(), &receipt);
+            }
+        }
+    }
+
+    /// Act on the checks beside an eager launch. `true`: the phone is locked
+    /// and the launch was stopped.
+    fn eager_stops_launch(&mut self) -> Step<bool> {
+        use super::wifi_eager::Verdict;
+        let Some((verdict, ms)) = self
+            .eager
+            .as_ref()
+            .and_then(|checks| Some((checks.poll()?, checks.elapsed_ms())))
+        else {
+            return Ok(false);
+        };
+        self.eager = None;
+        info(&format!("Wi-Fi checks beside the launch: {verdict:?} after {ms} ms"));
+        // The test process proves the phone was reachable and unlocked.
+        if installed::test_started(&self.ctx.run_log)
+            || !matches!(verdict, Verdict::Locked | Verdict::Unreachable)
+            || (verdict == Verdict::Unreachable && self.back_on_usb())
+        {
+            return Ok(false);
+        }
+        if !pid::stop(&self.ctx, &self.ctx.runner_pid_file, &self.legacy.runner, Role::Runner) {
+            return die("cannot verify the launch ended; not starting another");
+        }
+        if verdict == Verdict::Unreachable {
+            self.restore_receipt();
+            return self.report_wifi_unreachable();
+        }
+        Ok(true)
+    }
+
     /// `true`, `false`, or `None` when devicectl could not tell.
     fn passcode_required(&self) -> Option<bool> {
         let json = sys::devicectl_json(
             5,
             &["device", "info", "lockState", "--device", &self.ctx.udid],
         )?;
-        crate::prewarm::parse_lock_state(&json)
+        let value: serde_json::Value = serde_json::from_str(&json).ok()?;
+        let result = value.get("result")?;
+        Some(result.get("passcodeRequired") == Some(&serde_json::Value::Bool(true)))
     }
 
     /// Launching onto a locked phone fails only after xcodebuild's ~70 s
@@ -1507,13 +1578,18 @@ impl Setup {
     /// launch the moment it unlocks (two explicit "unlocked" reads in a row;
     /// an unreadable one proves nothing).
     fn wait_for_unlock(&mut self) -> Step {
+        if self.passcode_required() != Some(true) {
+            return Ok(());
+        }
+        self.wait_while_locked()
+    }
+
+    /// The phone was just read as locked.
+    fn wait_while_locked(&mut self) -> Step {
         let (limit, complaint) =
             lock_wait_limit(std::env::var("IPU_RUNNER_LOCK_WAIT_SECS").ok().as_deref());
         if let Some(complaint) = complaint {
             warn(&complaint);
-        }
-        if self.wifi_prep.take_lock().or_else(|| self.passcode_required()) != Some(true) {
-            return Ok(());
         }
         info("Waiting for the iPhone to be unlocked");
         self.phase(
@@ -2087,15 +2163,36 @@ impl Setup {
             if self.failure_kind == Kind::PortInUse {
                 self.failure_kind = Kind::Generic;
             }
-            let plan = installed_plan.take().unwrap_or(xctestrun);
+            let planned = installed_plan.take();
+            let plan = planned.unwrap_or(xctestrun);
             match self.launch(xcodebuild, plan, from_cache) {
                 Ok(Some(url)) => return Ok(url),
+                Ok(None) if std::mem::take(&mut self.locked_before_start) => {
+                    // Keep the receipt on disk while waiting: this process
+                    // may end before the phone is unlocked.
+                    if let Some(receipt) = &self.receipt {
+                        installed::restore(self.ctx.state_dir(), receipt);
+                    }
+                    self.wait_while_locked()?;
+                    if let Some(lease) =
+                        owner::foreign(owner::current(&self.ctx), owner::caller().as_deref())
+                    {
+                        self.failure_kind = Kind::Owned;
+                        return die(owner::refusal(&lease, &self.ctx));
+                    }
+                    if installed::consume(self.ctx.state_dir()) {
+                        installed_plan = planned;
+                    }
+                    let _ = std::fs::write(&self.ctx.run_log, b"");
+                    continue;
+                }
                 Err(error) if !self.runner_port_in_use => return Err(error),
                 Err(_) => {} // Existing port-in-use handling below.
                 Ok(None) if plan == xctestrun => return die("the local Runner launch failed"),
                 Ok(None) => {
                     // Only Xcode's explicit missing-installation verdict can
                     // take this branch. No second attempt on lock or timeout.
+                    self.receipt = None;
                     proc::check()?;
                     if let Some(lease) =
                         owner::foreign(owner::current(&self.ctx), owner::caller().as_deref())
@@ -2242,6 +2339,10 @@ impl Setup {
             if let Some(url) = runner::server_url(&self.ctx.run_log) {
                 break url;
             }
+            if self.eager_stops_launch()? {
+                self.locked_before_start = true;
+                return Ok(None);
+            }
             if probe {
                 if let Some(session) = self.runner_session() {
                     if Some(&session) != previous_session.as_ref() {
@@ -2324,6 +2425,7 @@ impl Setup {
             {
                 let locked = runner::log_shows_lock(&self.ctx.run_log);
                 if self.ctx.keepalive && locked {
+                    self.restore_receipt();
                     return self.locked_retry();
                 }
                 if locked {
@@ -2389,6 +2491,7 @@ impl Setup {
                 && runner::server_url(&self.ctx.run_log).is_none()
             {
                 if self.ctx.keepalive {
+                    self.restore_receipt();
                     return self.locked_retry();
                 }
                 self.interactive_lock_wait_tick()?;
@@ -3796,6 +3899,10 @@ fn waited(wait: Option<u64>) -> String {
 
 /// Why setup stops for a configured phone that is not on USB: with the tunnel
 /// allowed, it has no live CoreDevice Wi-Fi tunnel either.
+fn wifi_reuse_enabled() -> bool {
+    std::env::var("IPU_RUNNER_WIFI_REUSE").as_deref() != Ok("0")
+}
+
 pub fn not_reachable_message(udid: &str, tunnel_allowed: bool) -> String {
     if tunnel_allowed {
         format!(

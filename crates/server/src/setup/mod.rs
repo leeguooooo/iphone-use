@@ -38,7 +38,7 @@ pub mod sys;
 pub mod term;
 pub mod test_attachments;
 pub mod usbdiag;
-mod wifi_prep;
+mod wifi_eager;
 
 /// Commands `setup-native` accepts; the shim asks before handing one over
 /// (`iphone-use setup-native --supports <command>`), so a script newer than
