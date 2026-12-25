@@ -649,7 +649,6 @@ impl std::fmt::Display for ActionFailure {
 }
 impl std::error::Error for ActionFailure {}
 
-/// A lost reply is not proof that nothing happened. WAIT sends no mutation.
 /// The run opened Spotlight and nothing that leaves it succeeded afterwards.
 /// Typing and scrolling stay in the search, and a refused or failed tap opened
 /// no result.
@@ -666,6 +665,7 @@ pub(crate) fn left_in_spotlight(steps: &[Value]) -> bool {
         .unwrap_or(false)
 }
 
+/// A lost reply is not proof that nothing happened. WAIT sends no mutation.
 fn record_action_outcome(entry: &mut Value, operation: &str, result: &Result<()>) {
     let (outcome, applied) = if operation == "WAIT" {
         ("no_action", json!(false))
