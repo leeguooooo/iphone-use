@@ -30,6 +30,8 @@ jobs:
     runs-on: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && fromJSON(format('["self-hosted","{0}"]', vars.SELF_HOSTED_RUNNER)) || 'macos-15' }}
     timeout-minutes: 45
     env:
+      # Runners on the build Mac share the rustup default; another job can change it mid-run.
+      RUSTUP_TOOLCHAIN: stable
       DEVELOPER_DIR: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && '/Applications/Xcode.app/Contents/Developer' || '/Applications/Xcode_16.2.app/Contents/Developer' }}
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0

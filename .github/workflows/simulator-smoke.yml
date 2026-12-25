@@ -110,6 +110,8 @@ jobs:
     runs-on: ${{ (github.repository == 'leeguooooo/iphone-use' && vars.SELF_HOSTED_RUNNER == 'build' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","build"]') || 'macos-15' }}
     timeout-minutes: 60
     env:
+      # Runners on the build Mac share the rustup default; another job can change it mid-run.
+      RUSTUP_TOOLCHAIN: stable
       CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: "2"
       IPU_SMOKE_INSTANCE: ci-${{ github.run_id }}-${{ github.run_attempt }}
@@ -305,6 +307,8 @@ jobs:
             ios: '18.2'
             runtime: com.apple.CoreSimulator.SimRuntime.iOS-18-2
     env:
+      # Runners on the build Mac share the rustup default; another job can change it mid-run.
+      RUSTUP_TOOLCHAIN: stable
       DEVELOPER_DIR: /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
