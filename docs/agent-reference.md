@@ -2294,7 +2294,9 @@ requesting one, use `phone_status(wait_secs=60, fields=["drivable","setup_phase"
 It returns the selected fields and a separate `wait` summary. The wait never
 triggers prewarming, even when prewarming is enabled. A 401, 403 or 429 stops
 the wait with outcome `refused` instead of polling a rejected request. `wait.observed_phases[].at_ms` is the first
-poll that observed each stage, measured from the start of the transition.
+poll that observed each stage, measured from the start of the transition, and
+`ms` is how long it lasted until the next observed stage. A tool that brings a
+released phone back by itself names the same stages in its note.
 Short stages can fall between samples. `elapsed_ms` includes the mode request.
 
 A full unfiltered `phone_elements(ocr="auto")` or `ocr="force"` may use one

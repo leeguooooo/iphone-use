@@ -131,7 +131,7 @@ pub fn launch_stage(log: &Path) -> &'static str {
     } else if text.contains("Using the first of multiple matching destinations") {
         "Xcode selected the device; waiting for the test process."
     } else {
-        "Waiting for Xcode device preparation or test launch."
+        "Waiting for Xcode to prepare the device, install the runner if needed and start the test. If the iPhone is asking for its passcode to allow automation, enter it on the phone."
     }
 }
 
