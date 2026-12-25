@@ -397,6 +397,8 @@ fn redact_result(value: &Value) -> Value {
             Some("unsupported_control") => "unsupported_control",
             Some("invalid_request") => "invalid_request",
             Some("text_partially_typed") => "text_partially_typed",
+            Some("submit_withheld") => "submit_withheld",
+            Some("submit_uncertain") => "submit_uncertain",
             _ => "unknown",
         };
         out.insert("error_code".into(), code.into());

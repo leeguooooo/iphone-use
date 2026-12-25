@@ -811,7 +811,7 @@ pub fn failed_batch(json: &Value) -> Option<String> {
         None => {}
     }
     let mut out = vec![head];
-    if error == "runner_pre_dispatch_failed" {
+    if matches!(error.as_str(), "runner_pre_dispatch_failed" | "submit_withheld" | "submit_uncertain") {
         if let Some(hint) = json.get("hint").and_then(Value::as_str) {
             out.push(hint.chars().take(320).collect());
         }

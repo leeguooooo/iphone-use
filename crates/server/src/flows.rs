@@ -427,7 +427,7 @@ const SINGLE_STREAK_GAP: Duration = Duration::from_secs(60);
 pub enum Converted {
     Step(Value),
     /// Typed text: becomes a named input; the text itself is dropped.
-    Typed { clear: bool },
+    Typed { clear: bool, submit: bool },
     /// Not expressible in a flow; the note goes into the draft's `todo`.
     Unsupported(String),
 }
@@ -469,6 +469,7 @@ pub fn convert_action(action: &Value, rows: Option<&[crate::runner::ElementRow]>
         "tap_locator" => copy("tap_locator", &["locator", "via", "if_present"]),
         "text" => Converted::Typed {
             clear: action.get("clear").and_then(Value::as_bool).unwrap_or(false),
+            submit: action.get("submit").and_then(Value::as_bool).unwrap_or(false),
         },
         "key" => copy("key", &["name"]),
         "shortcut" => copy("shortcut", &["name"]),
@@ -685,11 +686,14 @@ impl FlowTrail {
                 }
                 recording.steps.push(step);
             }
-            Converted::Typed { clear } => {
+            Converted::Typed { clear, submit } => {
                 recording.inputs += 1;
                 let mut step = json!({ "kind": "type", "input": format!("text{}", recording.inputs) });
                 if *clear {
                     step["clear"] = json!(true);
+                }
+                if *submit {
+                    step["submit"] = json!(true);
                 }
                 recording.steps.push(step);
             }
@@ -706,11 +710,14 @@ impl FlowTrail {
         }
         match converted {
             Converted::Step(step) => self.current.steps.push(step),
-            Converted::Typed { clear } => {
+            Converted::Typed { clear, submit } => {
                 self.current.inputs += 1;
                 let mut step = json!({ "kind": "type", "input": format!("text{}", self.current.inputs) });
                 if clear {
                     step["clear"] = json!(true);
+                }
+                if submit {
+                    step["submit"] = json!(true);
                 }
                 self.current.steps.push(step);
             }
@@ -983,13 +990,13 @@ mod tests {
         let later = t0 + TRAIL_IDLE + Duration::from_secs(5);
         trail.launched("com.apple.mobilesafari", later);
         trail.record(Converted::Step(json!({"kind":"launch_app","bundle":"com.apple.mobilesafari"})), later);
-        trail.record(Converted::Typed { clear: true }, later);
+        trail.record(convert_action(&json!({"type":"text","text":"x","clear":true,"submit":true}), None), later);
         trail.record(Converted::Unsupported("a pinch".into()), later);
         assert_eq!(trail.recording_steps(), Some(4));
         let draft = trail.stop_recording().unwrap();
         let steps = draft["flow"]["steps"].as_array().unwrap();
         assert_eq!(draft["flow"]["app"], "com.apple.Preferences", "{draft}");
-        assert!(steps.iter().any(|s| s["kind"] == "type" && s["input"] == "text1" && s["clear"] == true), "{draft}");
+        assert!(steps.iter().any(|s| s["kind"] == "type" && s["input"] == "text1" && s["clear"] == true && s["submit"] == true), "{draft}");
         assert!(
             steps.iter().filter(|s| s["kind"] == "launch_app").all(|s| s["fresh"] == true),
             "a recording replays its apps from their first screen: {draft}"

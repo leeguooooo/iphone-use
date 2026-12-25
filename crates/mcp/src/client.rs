@@ -689,12 +689,32 @@ impl DaemonClient {
             .await
     }
 
+    /// An older daemon ignores `submit`, types the text and answers ok, so the
+    /// caller would believe it was sent. Refuse before anything is typed.
+    async fn submit_refusal(&self, submits: bool) -> Option<DaemonResponse> {
+        if !submits {
+            return None;
+        }
+        let (error, hint) = match self.capabilities().await {
+            Ok(response) if response.json.as_ref()
+                .is_some_and(|json| json["supported"]["text_submit"].as_bool() == Some(true)) => return None,
+            Ok(response) if response.status.is_success() => ("submit_unsupported",
+                "This daemon does not know submit, so nothing was typed. Update iphone-use, or type without submit, check the screen and send key return."),
+            _ => ("capabilities_unavailable",
+                "GET /agent/capabilities did not answer, so nothing was typed. Try again once the daemon answers."),
+        };
+        Some(DaemonResponse::not_sent(error, hint))
+    }
+
     /// Observed action envelope, including a single-use text continuation.
     pub async fn input_value_observed(
         &self,
         action: &serde_json::Value,
         observe: bool,
     ) -> anyhow::Result<DaemonResponse> {
+        if let Some(refusal) = self.submit_refusal(action["submit"] == true).await {
+            return Ok(refusal);
+        }
         let path = if observe {
             self.observed_input_path()
         } else {
@@ -763,6 +783,11 @@ impl DaemonClient {
         body: &serde_json::Value,
         flow_run: bool,
     ) -> anyhow::Result<DaemonResponse> {
+        let submits = body["steps"].as_array()
+            .is_some_and(|steps| steps.iter().any(|step| step["action"]["submit"] == true));
+        if let Some(refusal) = self.submit_refusal(submits).await {
+            return Ok(refusal);
+        }
         let mut req = self
             .auth(self.http().post(self.url("/agent/actions")))
             .timeout(ACTIONS_TIMEOUT + actions_text_allowance(body))
@@ -1148,6 +1173,14 @@ pub struct DaemonResponse {
 }
 
 impl DaemonResponse {
+    /// A request this client refused before anything left it.
+    fn not_sent(error: &str, hint: &str) -> Self {
+        let json = serde_json::json!({
+            "ok": false, "error": error, "outcome": "not_sent", "retry_safe": true, "hint": hint,
+        });
+        Self { status: reqwest::StatusCode::CONFLICT, body: json.to_string(), json: Some(json), too_large: false }
+    }
+
     /// Whether the daemon reports the call as successful.
     ///
     /// A 2xx alone is not enough: the daemon answers `200 {"ok":false,…}` for

@@ -140,6 +140,11 @@ pub struct TypeParams {
     pub budget_ms: Option<u64>,
     /// Clear the bound field first. Never combine with continue_token.
     pub clear: Option<bool>,
+    /// One line only: press Return once after the focused field reads back as this
+    /// text. Unproven: Return is withheld (submit_withheld); check the screen, then
+    /// phone_key return alone. Not with paste or continue_token.
+    #[serde(default)]
+    pub submit: bool,
     /// Default true: reply with the settled screen (delta since your last
     /// look, or the full tree); false = bare action, fastest.
     pub observe: Option<bool>,
@@ -147,6 +152,12 @@ pub struct TypeParams {
 
 impl TypeParams {
     fn action(&self) -> Result<serde_json::Value, &'static str> {
+        if self.submit
+            && (self.paste || self.continue_token.is_some()
+                || self.text.as_deref().is_none_or(|text| text.is_empty() || text.contains(['\n', '\r'])))
+        {
+            return Err("submit needs one line of non-empty text, without paste or continue_token. Nothing was sent.");
+        }
         if self.paste {
             if let Some(text) = self.text.as_deref().filter(|s| !s.is_empty()
                 && s.chars().count() <= 1000 && !s.chars().any(char::is_control)
@@ -162,6 +173,7 @@ impl TypeParams {
                 let mut action = serde_json::json!({"type":"text", "text":text});
                 if let Some(clear) = self.clear { action["clear"] = clear.into(); }
                 if let Some(budget) = self.budget_ms { action["budget_ms"] = budget.into(); }
+                if self.submit { action["submit"] = true.into(); }
                 Ok(action)
             }
             (None, Some(token)) if self.clear.is_none() && self.budget_ms.is_none()
@@ -578,6 +590,10 @@ pub enum PhoneStep {
         /// Typing budget, 6000..15000 ms.
         #[schemars(range(min = 6000, max = 15000))]
         budget_ms: Option<u64>,
+        /// Press Return once, only after the focused field reads back as this
+        /// one-line text; otherwise the batch stops with submit_withheld.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        submit: bool,
         /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
@@ -4860,16 +4876,16 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                 }
                 action_step(action, after_ms)
             }
-            PhoneStep::Type { text, clear, budget_ms, after_ms } => {
+            PhoneStep::Type { text, clear, budget_ms, submit, after_ms } => {
                 validate_after(after_ms)?;
-                let action = TypeParams {paste:false, text:Some(text), clear:Some(clear), budget_ms,
+                let action = TypeParams {paste:false, text:Some(text), clear:Some(clear), budget_ms, submit,
                     continue_token:None, observe:None}.action()
                     .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
                 action_step(action, after_ms)
             }
             PhoneStep::TypeContinue { continue_token, after_ms } => {
                 validate_after(after_ms)?;
-                let action = TypeParams {paste:false, text:None, clear:None, budget_ms:None,
+                let action = TypeParams {paste:false, text:None, clear:None, budget_ms:None, submit:false,
                     continue_token:Some(continue_token), observe:None}.action()
                     .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
                 action_step(action, after_ms)
@@ -5554,6 +5570,42 @@ mod tests {
             serde_json::json!({"kind":"type_continue","continue_token":token,"text":"forbidden"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn submit_is_opt_in_and_takes_one_line_of_new_text() {
+        let encode = |value| serde_json::from_value::<TypeParams>(value).unwrap().action();
+        assert_eq!(encode(serde_json::json!({"text":"hi","submit":true})).unwrap(),
+            serde_json::json!({"type":"text","text":"hi","submit":true}));
+        // Callers that do not ask for it send exactly what they always did.
+        for plain in [serde_json::json!({"text":"hi"}), serde_json::json!({"text":"hi","submit":false})] {
+            assert_eq!(encode(plain).unwrap(), serde_json::json!({"type":"text","text":"hi"}));
+        }
+        for bad in [
+            serde_json::json!({"text":"","submit":true}),
+            serde_json::json!({"text":"a\nb","submit":true}),
+            serde_json::json!({"text":"a","paste":true,"submit":true}),
+            serde_json::json!({"continue_token":"a".repeat(64),"submit":true}),
+        ] {
+            assert!(encode(bad.clone()).is_err(), "{bad}");
+        }
+        let step = |value| phone_steps_request(vec![serde_json::from_value::<PhoneStep>(value).unwrap()]);
+        assert_eq!(step(serde_json::json!({"kind":"type","text":"hi","submit":true})).unwrap()["steps"][0]["action"]["submit"], true);
+        assert!(step(serde_json::json!({"kind":"type","text":"hi"})).unwrap()["steps"][0]["action"].get("submit").is_none());
+    }
+
+    #[test]
+    fn submit_is_not_sent_to_a_daemon_that_would_ignore_it() {
+        // The scripted daemon answers one request: the capabilities read. A
+        // second one (the action) would fail as a transport error instead.
+        let (url, task) = scripted_daemon("200 OK", br#"{"supported":{"batch_actions":["text"]}}"#.to_vec());
+        let params = serde_json::from_value(serde_json::json!({"text":"hi","submit":true,"observe":false})).unwrap();
+        let result = block(handler_for(&url).phone_type(Parameters(params)));
+        task.join().unwrap();
+        let body = result.structured_content.unwrap();
+        assert_eq!(body["error"], "submit_unsupported", "{body}");
+        assert_eq!(body["outcome"], "not_sent");
+        assert_eq!(body["retry_safe"], true);
     }
 
     #[test]
@@ -6294,7 +6346,7 @@ mod tests {
         let (url,task)=scripted_daemon("502 Bad Gateway",body.to_string().into_bytes());
         let handler=handler_for(&url);
         let result=block(handler.phone_run_steps(Parameters(RunStepsParams{
-            steps:vec![PhoneStep::Type{text:"new".into(),clear:false,budget_ms:None,after_ms:0}],
+            steps:vec![PhoneStep::Type{text:"new".into(),clear:false,budget_ms:None,submit:false,after_ms:0}],
             observe:Some(false)})));
         task.join().unwrap();
         let text=text_of(&result);
@@ -6341,7 +6393,7 @@ mod tests {
         // buffer); the answer is what is under test.
         let result = block(handler.phone_type(Parameters(TypeParams {
             paste: false, text: Some("x".repeat(600)),
-            continue_token: None, budget_ms: None, clear: None,
+            continue_token: None, budget_ms: None, clear: None, submit: false,
             observe: Some(false),
         })));
         task.join().unwrap();
@@ -6371,6 +6423,7 @@ mod tests {
                 text: "x".repeat(600),
                 clear: false,
                 budget_ms: None,
+                submit: false,
                 after_ms: 0,
             }],
             observe: Some(false),
@@ -7201,6 +7254,7 @@ mod tests {
             text: "字".repeat(n),
             clear: false,
             budget_ms: None,
+            submit: false,
             after_ms: 0,
         };
         assert!(phone_steps_request(vec![long(MAX_TEXT_CHARS)]).is_ok());
