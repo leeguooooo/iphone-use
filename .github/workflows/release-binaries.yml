@@ -559,6 +559,9 @@ jobs:
             > iphone-use-mcp-macos-universal.tar.gz.sha256
           shasum -a 256 iphone-use-runner.tar.gz > iphone-use-runner.tar.gz.sha256
           shasum -a 256 iphone-use-app.tar.gz > iphone-use-app.tar.gz.sha256
+          cat iPhoneUse.app.zip.sha256 iphone-use-mcp-macos-universal.tar.gz.sha256 iphone-use-runner.tar.gz.sha256 \
+            iphone-use-app.tar.gz.sha256 browser-use-bridge-macos-universal.tar.gz.sha256 > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
           cat iPhoneUse.app.zip.sha256
           cat iphone-use-mcp-macos-universal.tar.gz.sha256
           cat iphone-use-runner.tar.gz.sha256
@@ -581,6 +584,7 @@ jobs:
             iphone-use-app.tar.gz.sha256
             browser-use-bridge-macos-universal.tar.gz
             browser-use-bridge-macos-universal.tar.gz.sha256
+            SHA256SUMS
           generate_release_notes: true
           draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
