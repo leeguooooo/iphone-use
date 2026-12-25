@@ -8609,7 +8609,7 @@ fn snapshot_row_locator(row: &crate::runner::ElementRow) -> Option<AgentElementL
     }
 
     Some(AgentElementLocator {
-        label_contains: None,
+        label_contains: None, value_contains: None, within: None,
         label,
         identifier,
         kind,
@@ -11198,18 +11198,20 @@ async fn reveal_element(w: &mut crate::runner::RunnerClient, id: &str) {
 fn target_state_diagnostics(rows: &[crate::runner::ElementRow], locator: &AgentElementLocator) -> serde_json::Value {
     let mut candidates = Vec::new();
     let mut count = 0usize;
+    // Taps read a complete tree before they get here.
+    let container = ContainerScope::resolve(rows, locator.within.as_ref(), true);
     for (index, row) in rows.iter().enumerate() {
-        let assessment = agent_locator_assessment(row, locator);
+        let assessment = scoped_locator_assessment(row, locator, container);
         if assessment == Some(false) { continue; }
         count += 1;
         if candidates.len() == 12 { continue; }
         let mut unproven = Vec::new();
-        if locator.value.is_some() {
+        if locator.value.is_some() || locator.value_contains.is_some() {
             let reason = if row.kind == "SecureTextField" { Some("secure_value") }
                 else if row.value_unavailable { Some("value_unavailable") }
                 else if row.value_truncated == Some(true) { Some("value_truncated") } else { None };
             if let Some(reason) = reason {
-                unproven.push(serde_json::json!({"field":"value","predicate":"equals_requested","reason":reason}));
+                unproven.push(serde_json::json!({"field":"value","predicate":if locator.value.is_some() {"equals_requested"} else {"contains_requested"},"reason":reason}));
             }
         }
         for (field, actual, expected) in [("focused",row.focused,locator.focused),
@@ -11229,10 +11231,16 @@ fn target_state_diagnostics(rows: &[crate::runner::ElementRow], locator: &AgentE
 }
 
 fn unique_locator_index(rows: &[crate::runner::ElementRow], locator: &AgentElementLocator) -> Result<usize, UniqueLabelTapError> {
+    let container = ContainerScope::resolve(rows, locator.within.as_ref(), true);
+    match container {
+        ContainerScope::Ambiguous => return Err(UniqueLabelTapError::Refused("container_ambiguous", CONTAINER_AMBIGUOUS_HINT)),
+        ContainerScope::Unproven => return Err(UniqueLabelTapError::Refused("target_scope_unproven", TARGET_SCOPE_UNPROVEN_HINT)),
+        ContainerScope::Anywhere | ContainerScope::Inside(_) | ContainerScope::Missing => {}
+    }
     let mut known = Vec::new();
     let mut unproven = false;
     for (index, row) in rows.iter().enumerate() {
-        match agent_locator_assessment(row, locator) {
+        match scoped_locator_assessment(row, locator, container) {
             Some(true) => known.push(index),
             None => unproven = true,
             Some(false) => {}
@@ -11260,6 +11268,44 @@ async fn send_checked_target_tap(
     }
 }
 
+/// The runner's live matches for `locator`, searched below its container when
+/// it has one. `None`: several live elements match the container.
+async fn live_locator_matches(
+    w: &mut crate::runner::RunnerClient,
+    locator: &AgentElementLocator,
+) -> anyhow::Result<Option<crate::runner::ElementMatches>> {
+    let query = |locator: &AgentElementLocator| {
+        locator_runner_query(locator).ok_or_else(|| anyhow::anyhow!("empty element locator"))
+    };
+    let (using, value) = query(locator)?;
+    let Some(within) = &locator.within else {
+        return w.find_element_matches(using, &value).await.map(Some);
+    };
+    let (container_using, container) = query(&container_as_locator(within))?;
+    let mut containers = w.find_element_matches(container_using, &container).await?;
+    match containers.ids.as_slice() {
+        [_, _, ..] => Ok(None),
+        [id] if containers.coverage.is_complete() => {
+            w.find_element_matches_within(id, using, &value).await.map(Some)
+        }
+        // Nothing found, or a scope that does not prove the one match unique.
+        _ => {
+            containers.ids.clear();
+            Ok(Some(containers))
+        }
+    }
+}
+
+/// What the runner re-checks on the element right before the tap. It compares
+/// the element's own exact fields, so a value fragment becomes the full value
+/// this read proved; the container was resolved by the search that found it.
+fn checked_tap_target(locator: &AgentElementLocator, row: &crate::runner::ElementRow) -> AgentElementLocator {
+    let mut target = locator.clone();
+    target.within = None;
+    if target.value_contains.take().is_some() { target.value = row.value.clone(); }
+    target
+}
+
 async fn tap_unique_locator(
     w: &mut crate::runner::RunnerClient,
     locator: &AgentElementLocator,
@@ -11280,8 +11326,14 @@ async fn tap_unique_locator(
             (std::sync::Arc::new(rows), index, None)
         }
     };
-    let (using, value) = locator_runner_query(locator).ok_or(UniqueLabelTapError::InvalidTarget)?;
-    let matches = w.find_element_matches(using, &value).await.map_err(UniqueLabelTapError::BeforeDispatch)?;
+    if !locator_has_condition(locator) { return Err(UniqueLabelTapError::InvalidTarget); }
+    let Some(matches) = live_locator_matches(w, locator).await.map_err(UniqueLabelTapError::BeforeDispatch)? else {
+        if reused_rect.is_some() {
+            w.forget_tree();
+            return Box::pin(tap_unique_locator(w, locator, via_point)).await;
+        }
+        return Err(UniqueLabelTapError::Refused("container_ambiguous", CONTAINER_AMBIGUOUS_HINT));
+    };
     if !matches.coverage.is_complete() {
         return Err(UniqueLabelTapError::Refused("target_scope_unproven", TARGET_SCOPE_UNPROVEN_HINT));
     }
@@ -11313,14 +11365,14 @@ async fn tap_unique_locator(
         proof_rows = std::sync::Arc::new(snapshot.rows);
         // A reveal can replace the AX object. Resolve it again rather than
         // applying a fresh row's geometry proof to an older element handle.
-        let matches = w.find_element_matches(using, &value).await.map_err(UniqueLabelTapError::AfterDispatch)?;
-        if !matches.coverage.is_complete() || matches.ids.len() != 1 {
-            return Err(UniqueLabelTapError::AfterDispatch(anyhow::anyhow!("live target scope unproven after reveal; no tap sent")));
-        }
+        let matches = live_locator_matches(w, locator).await.map_err(UniqueLabelTapError::AfterDispatch)?
+            .filter(|matches| matches.coverage.is_complete() && matches.ids.len() == 1)
+            .ok_or_else(|| UniqueLabelTapError::AfterDispatch(anyhow::anyhow!("live target scope unproven after reveal; no tap sent")))?;
         element_id = matches.ids[0].clone();
         live = w.element_rect(&element_id).await.map_err(UniqueLabelTapError::AfterDispatch)?;
         std::sync::Arc::make_mut(&mut proof_rows)[proof_index].rect = live;
     }
+    let locator = &checked_tap_target(locator, &proof_rows[proof_index]);
     let refuse = |code, hint| {
         if revealed { UniqueLabelTapError::AfterDispatch(anyhow::anyhow!("{code} after reveal; no tap sent")) }
         else { UniqueLabelTapError::Refused(code, hint) }
@@ -11403,6 +11455,10 @@ fn locator_runner_query(locator: &AgentElementLocator) -> Option<(&'static str, 
     }
     if let Some(value) = &locator.value {
         clauses.push(format!("value == {}", runner_predicate_literal(value)));
+    }
+    if let Some(fragment) = &locator.value_contains {
+        // A missing value makes CONTAINS false, not an error.
+        clauses.push(format!("value CONTAINS {}", runner_predicate_literal(fragment)));
     }
     if let Some(focused) = locator.focused {
         clauses.push(format!("focused == {}", u8::from(focused)));
@@ -13803,7 +13859,7 @@ impl AgentUiExpectation {
     }
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct AgentElementLocator {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -13817,12 +13873,99 @@ struct AgentElementLocator {
     kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     value: Option<String>,
+    /// Case-sensitive literal substring of the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value_contains: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     focused: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     visible: Option<bool>,
+    /// The element must be inside the single element these conditions match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    within: Option<core::container_locator::ContainerLocator>,
+}
+
+/// Where a locator's `within` points in one tree read. Several matching
+/// containers stay ambiguous: the first is never picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContainerScope {
+    /// The locator has no `within`.
+    Anywhere,
+    /// The container's own span in the tree.
+    Inside((usize, usize)),
+    Missing,
+    Ambiguous,
+    /// An incomplete tree cannot show that the match is the only one.
+    Unproven,
+}
+
+impl ContainerScope {
+    fn resolve(
+        rows: &[crate::runner::ElementRow],
+        within: Option<&core::container_locator::ContainerLocator>,
+        complete: bool,
+    ) -> Self {
+        let Some(within) = within else { return Self::Anywhere; };
+        let container = container_as_locator(within);
+        let mut found = rows
+            .iter()
+            .filter(|row| agent_locator_assessment(row, &container) == Some(true));
+        match (found.next(), found.next()) {
+            (_, Some(_)) => Self::Ambiguous,
+            _ if !complete => Self::Unproven,
+            (Some(row), None) => row.span.map_or(Self::Unproven, Self::Inside),
+            (None, None) => Self::Missing,
+        }
+    }
+
+    /// Whether `row` is inside; `None` when this read cannot tell.
+    fn holds(self, row: &crate::runner::ElementRow) -> Option<bool> {
+        match self {
+            Self::Anywhere => Some(true),
+            Self::Missing => Some(false),
+            Self::Ambiguous | Self::Unproven => None,
+            Self::Inside((start, end)) => row.span.map(|(node, _)| start < node && node < end),
+        }
+    }
+
+    fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Anywhere => None,
+            Self::Inside(_) => Some("found"),
+            Self::Missing => Some("not_found"),
+            Self::Ambiguous => Some("ambiguous"),
+            Self::Unproven => Some("unproven"),
+        }
+    }
+}
+
+const CONTAINER_AMBIGUOUS_HINT: &str = "Nothing was sent: more than one element matches within. Add its label, identifier or kind until exactly one matches.";
+
+fn container_as_locator(within: &core::container_locator::ContainerLocator) -> AgentElementLocator {
+    AgentElementLocator {
+        label: within.label.clone(),
+        label_contains: within.label_contains.clone(),
+        identifier: within.identifier.clone(),
+        kind: within.kind.as_deref()
+            .map(|kind| kind.strip_prefix("XCUIElementType").unwrap_or(kind).to_string()),
+        ..Default::default()
+    }
+}
+
+/// A row against the whole locator: its own fields, then the container.
+fn scoped_locator_assessment(
+    row: &crate::runner::ElementRow,
+    locator: &AgentElementLocator,
+    container: ContainerScope,
+) -> Option<bool> {
+    let fields = agent_locator_assessment(row, locator);
+    match (fields, container.holds(row)) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
 }
 
 fn default_agent_actions_wait_ms() -> u64 {
@@ -14182,15 +14325,18 @@ fn locator_has_condition(locator: &AgentElementLocator) -> bool {
         locator.identifier.as_deref(),
         locator.kind.as_deref(),
         locator.value.as_deref(),
+        locator.value_contains.as_deref(),
     ]
     .into_iter()
     .flatten()
     .all(|text| !text.contains('\0'))
-        && locator
-            .label_contains
-            .as_ref()
-            .is_none_or(|text| !text.is_empty() && text.chars().count() <= 1000)
+        && [&locator.label_contains, &locator.value_contains]
+            .into_iter()
+            .flatten()
+            .all(|text| !text.is_empty() && text.chars().count() <= 1000)
+        && locator.within.as_ref().is_none_or(|within| within.is_valid())
         && (locator.label_contains.is_some()
+            || locator.value_contains.is_some()
             || locator.label.is_some()
             || locator.identifier.is_some()
             || locator.kind.is_some()
@@ -14308,7 +14454,7 @@ fn validate_agent_action_value(
                 .and_then(|locator| serde_json::from_value::<AgentElementLocator>(locator).ok());
             if !locator.as_ref().is_some_and(locator_has_condition) {
                 return invalid(
-                    "tap_locator needs one non-empty strict locator with supported fields",
+                    "tap_locator needs one non-empty strict locator with supported fields; within alone is not a target and cannot nest",
                 );
             }
             if action
@@ -14831,10 +14977,12 @@ fn agent_locator_assessment(row: &crate::runner::ElementRow, locator: &AgentElem
         || locator.kind.as_ref().is_some_and(|value| &row.kind != value)
     { return Some(false); }
     let mut unknown = false;
-    if let Some(expected) = &locator.value {
+    if locator.value.is_some() || locator.value_contains.is_some() {
         if row.value_unavailable || row.value_truncated == Some(true) || row.kind == "SecureTextField" {
             unknown = true;
-        } else if row.value.as_ref() != Some(expected) {
+        } else if locator.value.as_ref().is_some_and(|expected| row.value.as_ref() != Some(expected))
+            || locator.value_contains.as_ref().is_some_and(|part| !row.value.as_ref().is_some_and(|value| value.contains(part.as_str())))
+        {
             return Some(false);
         }
     }
@@ -14895,20 +15043,20 @@ fn agent_expectation_observation(
     let assess = |selector: &AgentWaitSelector| {
         let mut known = 0usize;
         let mut unknown = 0usize;
+        let container = ContainerScope::resolve(rows, selector.within.as_ref(), complete);
         for row in rows {
-            match agent_locator_assessment(row, selector) {
+            match scoped_locator_assessment(row, selector, container) {
                 Some(true) => known += 1,
                 None => unknown += 1,
                 Some(false) => {}
             }
         }
-        (
-            selector.index.assess(known, unknown, complete),
-            serde_json::json!({
-                "required_matches":selector.index.required_matches(),"known_matches":known,
-                "unproven_matches":unknown,"complete":complete
-            }),
-        )
+        let mut counts = serde_json::json!({
+            "required_matches":selector.index.required_matches(),"known_matches":known,
+            "unproven_matches":unknown,"complete":complete
+        });
+        if let Some(status) = container.as_str() { counts["within"] = status.into(); }
+        (selector.index.assess(known, unknown, complete), counts)
     };
     let present: Vec<_> = expect.present.iter().map(assess).collect();
     let absent: Vec<_> = expect.absent.iter().map(assess).collect();
@@ -15197,6 +15345,8 @@ fn wait_probe_predicates(expect: &AgentUiExpectation) -> Option<Vec<String>> {
             if !locator.index.is_zero()
                 || locator.label_contains.is_some()
                 || locator.value.is_some()
+                || locator.value_contains.is_some()
+                || locator.within.is_some()
                 || locator.focused.is_some()
                 || locator.enabled.is_some()
                 || locator.visible.is_some()
@@ -15257,6 +15407,8 @@ fn alert_only_expectation(expect: &AgentUiExpectation) -> bool {
                 && locator.identifier.is_none()
                 && locator.label_contains.is_none()
                 && locator.value.is_none()
+                && locator.value_contains.is_none()
+                && locator.within.is_none()
                 && locator.focused.is_none()
                 && locator.enabled.is_none()
                 && locator.visible.is_none()
@@ -20231,6 +20383,10 @@ async fn agent_elements_unfenced(
     let Some(mut json) = json.filter(|json| json.get("elements").is_some()) else {
         return response;
     };
+    // The container could not be told apart: there is no view to filter.
+    if json.get("error").and_then(serde_json::Value::as_str).is_some_and(|error| error.starts_with("container_")) {
+        return json_response(StatusCode::CONFLICT, json);
+    }
     // Stamp the read so a screenshot taken for it can say how it relates.
     json["tree_returned_at_ms"] = serde_json::json!(crate::metrics::now_ms());
     // From its real source: the video hub's verdict, as /agent/status reports.
@@ -20305,6 +20461,12 @@ async fn agent_elements_unfenced(
     }
     // After the scope, so `query`/`limit` narrow a scoped view too.
     crate::scope::filter(&mut json, filter_query.as_deref(), filter_limit, selector.as_ref());
+    if let Some(within) = json.as_object_mut().and_then(|json| json.remove("within")) {
+        json["filter"]["within"] = within;
+        for row in json["elements"].as_array_mut().into_iter().flatten() {
+            if let Some(row) = row.as_object_mut() { row.remove(core::element_selector::WITHIN_MATCH); }
+        }
+    }
     let (mut parts, _) = response.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     if json.get("error").and_then(serde_json::Value::as_str)==Some("ordinal_unproven") {parts.status=StatusCode::CONFLICT;}
@@ -20668,6 +20830,16 @@ async fn agent_elements_inner(
         remember_element_snapshot(&state, &snapshot, &rows);
         note_owner_snapshot(&state, &headers, &snapshot);
     }
+    let container = ContainerScope::resolve(&rows, selector.and_then(|selector| selector.within.as_ref()), coverage.is_complete());
+    let container_error = match container {
+        ContainerScope::Ambiguous => Some(("container_ambiguous", "More than one element matches within; no rows are returned. Add its label, identifier or kind until exactly one matches.")),
+        ContainerScope::Unproven => Some(("container_unproven", "This read did not cover the whole tree, so within cannot be shown to match only one element. Read again after the screen settles, or drop within.")),
+        _ => None,
+    };
+    if let Some((error, hint)) = container_error {
+        return json_body(StatusCode::CONFLICT, serde_json::json!({"ok":false,"error":error,"elements":[],
+            "snapshot":snapshot,"coverage":coverage.as_str(),"hint":hint}).to_string());
+    }
     // Additive, read-only usability signals over the same rows (visual-fallback
     // design §1.3): the client decides AX-vs-vision policy; the daemon only
     // reports. Computed before `screen` is consumed by JSON conversion.
@@ -20708,9 +20880,17 @@ async fn agent_elements_inner(
     let include_locator_state = query.locator_state.as_deref() == Some("1");
     let include_enabled = include_locator_state || selector.and_then(|selector| selector.enabled).is_some();
     let ordinal_query=selector.is_some_and(|selector|selector.index.is_some()) && query.query.is_some();
-    let include_value = include_locator_state || ordinal_query || selector.is_some_and(|selector| selector.value.is_some() || selector.value_present.is_some());
+    let include_value = include_locator_state || ordinal_query || selector.is_some_and(|selector| selector.value.is_some() || selector.value_contains.is_some() || selector.value_present.is_some());
     if include_locator_state { body["locator_state"] = 1.into(); }
     if include_locator_state || selector.is_some_and(|selector|selector.index.is_some()) {body["coverage"]=coverage.as_str().into();}
+    if container != ContainerScope::Anywhere {
+        body["within"] = container.as_str().into();
+        if let Some(elements) = body.get_mut("elements").and_then(|value| value.as_array_mut()) {
+            for (element, row) in elements.iter_mut().zip(rows.iter()) {
+                if let Some(inside) = container.holds(row) { element[core::element_selector::WITHIN_MATCH] = inside.into(); }
+            }
+        }
+    }
     if include_enabled || include_value {
         if let Some(elements) = body.get_mut("elements").and_then(|value| value.as_array_mut()) {
             for (element, row) in elements.iter_mut().zip(rows.iter()) {
@@ -20725,7 +20905,7 @@ async fn agent_elements_inner(
                 }
                 if include_value {
                     if let Some(value) = &row.value { element["value"] = serde_json::json!(value); }
-                    if (ordinal_query || selector.is_some_and(|selector| selector.value_present.is_some() || selector.value.is_some())) && row.value_unavailable {
+                    if (ordinal_query || selector.is_some_and(|selector| selector.value_present.is_some() || selector.value.is_some() || selector.value_contains.is_some())) && row.value_unavailable {
                         // Retain normalization failure until matching; otherwise
                         // an unsupported raw value would look like known absence.
                         element["snapshot_value_unavailable"] = true.into();
@@ -28818,7 +28998,7 @@ mod tests {
     #[test]
     fn locator_runner_query_uses_element_clickable_predicate_fields() {
         let locator = AgentElementLocator {
-            label_contains: None,
+            label_contains: None, value_contains: None, within: None,
             label: Some("保存到“文件”".to_string()),
             identifier: Some("actionGroupCell".to_string()),
             kind: Some("Cell".to_string()),
@@ -28859,7 +29039,7 @@ mod tests {
     #[test]
     fn locator_runner_query_matches_the_identifier_and_escapes_predicates() {
         let locator = AgentElementLocator {
-            label_contains: None,
+            label_contains: None, value_contains: None, within: None,
             label: None,
             identifier: Some("unique-control".to_string()),
             kind: None,
@@ -29563,7 +29743,7 @@ mod tests {
         let expect = AgentUiExpectation {
             application: Some("招商银行".to_string()),
             present: vec![AgentElementLocator {
-                label_contains: None,
+                label_contains: None, value_contains: None, within: None,
                 label: Some("搜索".to_string()),
                 identifier: Some("search-field".to_string()),
                 kind: Some("TextField".to_string()),
@@ -29573,7 +29753,7 @@ mod tests {
                 visible: Some(true),
             }.into()],
             absent: vec![AgentElementLocator {
-                label_contains: None,
+                label_contains: None, value_contains: None, within: None,
                 label: Some("确认转账".to_string()),
                 identifier: None,
                 kind: None,

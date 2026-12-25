@@ -1088,9 +1088,18 @@ impl RunnerClient {
 
     /// Live matches with producer coverage. A one-item prefix is not a unique target.
     pub async fn find_element_matches(&mut self, using: &str, value: &str) -> Result<ElementMatches> {
+        self.element_matches("elements".into(), using, value).await
+    }
+
+    /// The same below one already resolved element, whose subtree is read afresh.
+    pub async fn find_element_matches_within(&mut self, container: &str, using: &str, value: &str) -> Result<ElementMatches> {
+        self.element_matches(format!("element/{container}/elements"), using, value).await
+    }
+
+    async fn element_matches(&mut self, path: String, using: &str, value: &str) -> Result<ElementMatches> {
         let sid = self.ensure_session().await?.to_string();
         let response = self
-            .post_req(format!("{}/session/{}/elements", self.base, sid))
+            .post_req(format!("{}/session/{}/{path}", self.base, sid))
             .json(&serde_json::json!({ "using": using, "value": value }))
             .send_signed(&self.auth)
             .await
@@ -3608,6 +3617,11 @@ pub struct ElementRow {
     /// containers are omitted from the wire. Never serialized or action refs.
     pub modal_path: Option<Vec<(usize, &'static str)>>,
 
+    /// Internal tree position: this node's ordinal and the first ordinal after
+    /// its subtree. Depth alone cannot tell a child from the child of an
+    /// omitted sibling. `None` when the row did not come from a tree.
+    pub span: Option<(usize, usize)>,
+
     /// Element type without the `XCUIElementType` prefix (e.g. `Button`).
     pub kind: String,
     /// User-facing accessibility label. When runner has no label, this falls back
@@ -4008,7 +4022,9 @@ fn flatten_node(
             label = only;
         }
     }
+    let mut emitted = None;
     if !label.is_empty() || INTERACTIVE_KINDS.contains(&kind.as_str()) {
+        emitted = Some(out.len());
         let r = node.get("rect").cloned().unwrap_or_default();
         let g = |k: &str| r.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
         // Current value/state (issue #20). runner reports `value` as a string
@@ -4068,6 +4084,7 @@ fn flatten_node(
         let value_truncated = (kind != "SecureTextField").then(||runner_bool(node,"value_truncated").filter(|flag|*flag)).flatten();
         out.push(ElementRow {
             modal_path: Some(layers.clone()),
+            span: None,
             web_content,
             browser_chrome,
             kind,
@@ -4095,6 +4112,9 @@ fn flatten_node(
         for c in children {
             flatten_node(c, depth + 1, out, options, overlay, &layers, ordinal, web_content, browser_chrome);
         }
+    }
+    if let Some(row) = emitted {
+        out[row].span = Some((node_ordinal, *ordinal));
     }
 }
 

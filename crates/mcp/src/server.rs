@@ -789,12 +789,22 @@ pub struct PhoneElementLocator {
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// Case-sensitive literal substring of the value; never proven for password
+    /// fields or truncated values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 1000))]
+    pub value_contains: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible: Option<bool>,
+    /// The element must be inside the one element these conditions match, e.g.
+    /// {"kind":"Cell","label":"Alice"}. Several matches: container_ambiguous,
+    /// nothing sent. Needs another condition beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<iu_core::container_locator::ContainerLocator>,
 }
 
 fn default_phone_wait_ms() -> u64 {
@@ -2656,7 +2666,7 @@ impl PhoneHandler {
                     }
                     if error.status==reqwest::StatusCode::CONFLICT {
                         if let Ok(body)=serde_json::from_str::<serde_json::Value>(&error.body) {
-                            if matches!(body.get("error").and_then(serde_json::Value::as_str), Some("ordinal_unproven" | "foreground_unproven")) {
+                            if matches!(body.get("error").and_then(serde_json::Value::as_str), Some("ordinal_unproven" | "foreground_unproven" | "container_ambiguous" | "container_unproven")) {
                                 let mut body = body;
                                 if body["error"] == "foreground_unproven" && body.get("blocked_by").is_none() && body["foreground_check"] != "system_auth_prompt" {
                                     body["fallback"] = serde_json::json!("Check phone_status and verify the foreground. When permitted, use phone_ocr or phone_screenshot(inline:false).");
@@ -4545,15 +4555,18 @@ fn phone_locator_has_condition(locator: &PhoneElementLocator) -> bool {
         locator.identifier.as_deref(),
         locator.kind.as_deref(),
         locator.value.as_deref(),
+        locator.value_contains.as_deref(),
     ]
     .into_iter()
     .flatten()
     .all(|text| !text.contains('\0'))
-        && locator
-            .label_contains
-            .as_ref()
-            .is_none_or(|text| !text.is_empty() && text.chars().count() <= 1000)
+        && [&locator.label_contains, &locator.value_contains]
+            .into_iter()
+            .flatten()
+            .all(|text| !text.is_empty() && text.chars().count() <= 1000)
+        && locator.within.as_ref().is_none_or(|within| within.is_valid())
         && (locator.label_contains.is_some()
+            || locator.value_contains.is_some()
             || locator.label.is_some()
             || locator.identifier.is_some()
             || locator.kind.is_some()
@@ -4843,7 +4856,7 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                 }
                 if !phone_locator_has_condition(&locator) {
                     return Err(format!(
-                        "steps[{index}].locator must include at least one condition; no action was sent"
+                        "steps[{index}].locator needs at least one valid condition of its own (within alone is not a target); no action was sent"
                     ));
                 }
                 let locator = serde_json::to_value(locator).map_err(|error| {
@@ -6926,7 +6939,7 @@ mod tests {
                 via: None,
                 if_present: false,
                 locator: PhoneElementLocator {
-                    label_contains: None,
+                    label_contains: None, value_contains: None, within: None,
                     label: None,
                     identifier: Some("search-field".to_string()),
                     kind: Some("TextField".to_string()),
@@ -6941,7 +6954,7 @@ mod tests {
                 expect: PhoneUiExpectation {
                     application: Some("聚焦".to_string()),
                     present: vec![PhoneElementLocator {
-                        label_contains: None,
+                        label_contains: None, value_contains: None, within: None,
                         label: Some("搜索".to_string()),
                         identifier: None,
                         kind: Some("TextField".to_string()),
@@ -7366,6 +7379,28 @@ mod tests {
     }
 
     #[test]
+    fn value_contains_and_within_reach_the_daemon_and_cannot_stand_alone() {
+        let encode = |locator: serde_json::Value| -> Result<serde_json::Value, String> {
+            let steps = serde_json::json!([{"kind":"tap_locator","locator":locator},
+                {"kind":"wait_for","expect":{"present":[locator]},"timeout_ms":0}]);
+            let steps: Vec<PhoneStep> = serde_json::from_value(steps).map_err(|error| error.to_string())?;
+            phone_steps_request(steps)
+        };
+        let locator = serde_json::json!({"label":"Delete","value_contains":"50%","within":{"kind":"Cell","label":"Alice"}});
+        let body = encode(locator.clone()).unwrap();
+        assert_eq!(body["steps"][0]["action"]["locator"], locator);
+        assert_eq!(body["steps"][1]["expect"]["present"][0], locator);
+        for bad in [
+            serde_json::json!({"within":{"kind":"Cell"}}),
+            serde_json::json!({"label":"Delete","within":{}}),
+            serde_json::json!({"label":"Delete","value_contains":""}),
+            serde_json::json!({"label":"Delete","within":{"kind":"Cell","within":{"kind":"Table"}}}),
+        ] {
+            assert!(encode(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn literal_contains_and_single_read_wait_are_encoded_and_budgeted() {
         let steps:Vec<PhoneStep>=serde_json::from_value(serde_json::json!([{"kind":"wait_for","expect":{"present":[{"label":"保存\n'O\\K'🙂","label_contains":"'O\\K'"}]},"timeout_ms":0,"poll_ms":50}])).unwrap();
         let body = phone_steps_request(steps).unwrap();
@@ -7430,7 +7465,7 @@ mod tests {
             expect: PhoneUiExpectation {
                 application: None,
                 present: vec![PhoneElementLocator {
-                    label_contains: None,
+                    label_contains: None, value_contains: None, within: None,
                     label: None,
                     identifier: None,
                     kind: None,
@@ -8027,7 +8062,7 @@ mod tests {
         assert!(object["properties"]["enabled"].to_string().contains("boolean"));
         assert!(object["properties"]["value_present"].to_string().contains("boolean"));
         assert!(object["properties"]["name"].to_string().contains("string"));
-        assert_eq!(object["properties"].as_object().unwrap().len(),9);
+        assert_eq!(object["properties"].as_object().unwrap().len(),11);
         let index=resolve(&schema,&object["properties"]["index"]);
         assert_eq!(index["type"],"integer");assert_eq!(index["minimum"],0);assert_eq!(index["maximum"],199);
         assert!(!object["required"].as_array().is_some_and(|fields|fields.iter().any(|v|v=="index")));
