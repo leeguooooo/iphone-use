@@ -949,6 +949,11 @@ pub fn collected_list(json: &Value) -> Option<String> {
     if let Some(error) = text(json, "stop_error") {
         out.push(format!("stopped by: {}", clip(&error)));
     }
+    if let Some(count) = text(json, "rows_with_children") {
+        out.push(format!(
+            "{count} rows have child text their own label lacks (after \"+\"); the order of fields inside a label can differ between rows"
+        ));
+    }
     for row in rows {
         let mut line = format!(
             "p{} {} \"{}\"",
@@ -961,6 +966,18 @@ pub fn collected_list(json: &Value) -> Option<String> {
         }
         if let Some(identifier) = text(row, "identifier") {
             line.push_str(&format!(" id={identifier}"));
+        }
+        for child in row.get("children").and_then(Value::as_array).into_iter().flatten() {
+            line.push_str(&format!(" + {}", text(child, "kind").unwrap_or_default()));
+            if let Some(label) = text(child, "label").filter(|label| !label.is_empty()) {
+                line.push_str(&format!(" \"{}\"", clip(&label)));
+            }
+            if let Some(value) = text(child, "value") {
+                line.push_str(&format!(" value=\"{}\"", clip(&value)));
+            }
+        }
+        if let Some(omitted) = text(row, "children_omitted") {
+            line.push_str(&format!(" + {omitted} more"));
         }
         out.push(line);
     }
@@ -1141,6 +1158,24 @@ mod tests {
         assert!(text.contains("p2 Cell \"B\" value=\"3\""), "{text}");
         assert!(text.contains("coverage: NOT proven complete"));
         assert!(text.ends_with("snapshot (last page): S1"));
+    }
+
+    #[test]
+    fn a_collected_row_prints_the_child_text_its_label_lacks() {
+        let body = json!({
+            "ok": true, "rows": [
+                {"kind": "Cell", "label": "2026.01.10, - ¥ 1,000", "identifier": "cell_transaction", "page": 1,
+                 "children": [{"kind": "Button", "label": "示例商店"}, {"kind": "Switch", "label": "", "value": "1"}],
+                 "children_omitted": 2},
+                {"kind": "Cell", "label": "B", "page": 1}
+            ],
+            "rows_with_children": 1, "pages": [{"page": 1}], "swipes": 0,
+            "stop_reason": "max_pages", "complete": false
+        });
+        let text = collected_list(&body).unwrap();
+        assert!(text.contains("p1 Cell \"2026.01.10, - ¥ 1,000\" id=cell_transaction + Button \"示例商店\" + Switch value=\"1\" + 2 more"), "{text}");
+        assert!(text.contains("1 rows have child text"), "{text}");
+        assert!(text.lines().any(|line| line == "p1 Cell \"B\""), "{text}");
     }
 
     #[test]

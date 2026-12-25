@@ -16,7 +16,8 @@
 //! daemon's pager reads the runner's element tree and swipes with the same
 //! helper `/agent/input` scrolls use.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::runner::ElementRow;
@@ -43,6 +44,8 @@ pub fn too_late_to_swipe(deadline: tokio::time::Instant) -> bool {
 pub const SWIPE_SETTLE: Duration = Duration::from_millis(500);
 /// Descendant texts kept per row when the row itself has no label.
 const MAX_ROW_TEXTS: usize = 6;
+/// Descendants kept per row whose text the row's own label does not contain.
+const MAX_ROW_CHILDREN: usize = 8;
 
 /// A normalized `[0,1]` rectangle of the screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -376,7 +379,70 @@ pub struct CollectedRow {
     /// The descendant texts, when the label was built from them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub texts: Vec<String>,
+    /// Drawn descendants whose text is not part of `label` (a Cell labelled
+    /// with date and amount keeps its payee in a child Button).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<RowChild>,
+    /// Further such descendants left out over the per-row cap.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub children_omitted: usize,
     pub page: u32,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Text of a row's descendant that the row's own label does not carry.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RowChild {
+    pub kind: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// `text` occurs in `label` as whole words: "1" is not part of "12 unread".
+fn contains_words(label: &str, text: &str) -> bool {
+    label.match_indices(text).any(|(at, _)| {
+        let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+        edge(label[..at].chars().next_back()) && edge(label[at + text.len()..].chars().next())
+    })
+}
+
+/// The drawn descendants whose label or value is missing from `label`, in
+/// tree order, and how many more there were over the cap.
+fn row_children(descendants: &[ElementRow], label: &str) -> (Vec<RowChild>, usize) {
+    let mut children: Vec<RowChild> = Vec::new();
+    let mut omitted = 0;
+    let adds = |text: &str| !text.is_empty() && !contains_words(label, text);
+    for row in descendants {
+        if row.visible == Some(false) {
+            continue;
+        }
+        let text = row.label.trim();
+        let value = row.value.as_deref().map(str::trim).filter(|v| adds(v) && *v != text);
+        if !adds(text) && value.is_none() {
+            continue;
+        }
+        // A Button and the StaticText inside it usually repeat one text.
+        if children
+            .iter()
+            .any(|c| c.label == text && (value.is_none() || c.value.as_deref() == value))
+        {
+            continue;
+        }
+        if children.len() == MAX_ROW_CHILDREN {
+            omitted += 1;
+            continue;
+        }
+        children.push(RowChild {
+            kind: row.kind.clone(),
+            label: text.to_string(),
+            value: value.map(str::to_string),
+        });
+    }
+    (children, omitted)
 }
 
 impl CollectedRow {
@@ -404,9 +470,10 @@ pub fn page_rows(
         .enumerate()
         .filter(|(_, row)| row.kind == kind && row_in_area(row, area))
         .filter_map(|(index, row)| {
+            let descendants = &rows[index + 1..subtree_end(rows, index)];
             let mut texts = Vec::new();
             let label = if row.label.trim().is_empty() {
-                for child in &rows[index + 1..subtree_end(rows, index)] {
+                for child in descendants {
                     let text = child.label.trim();
                     if child.kind == "StaticText"
                         && !text.is_empty()
@@ -425,6 +492,7 @@ pub fn page_rows(
             if label.is_empty() && row.value.as_deref().is_none_or(str::is_empty) {
                 return None;
             }
+            let (children, children_omitted) = row_children(descendants, &label);
             Some((
                 CollectedRow {
                     kind: row.kind.clone(),
@@ -432,6 +500,8 @@ pub fn page_rows(
                     value: row.value.clone().filter(|v| !v.is_empty()),
                     identifier: row.identifier.clone().filter(|identifier| !identifier.is_empty()),
                     texts,
+                    children,
+                    children_omitted,
                     page,
                 },
                 row.rect,
@@ -527,7 +597,7 @@ pub(crate) async fn collect<P: Pager>(
 ) -> anyhow::Result<Collection> {
     let mut page = pager.read().await?;
     let mut rows: Vec<CollectedRow> = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     let mut seen_pages = Vec::new();
     let mut pages = Vec::new();
     let mut swipes = 0;
@@ -547,9 +617,22 @@ pub(crate) async fn collect<P: Pager>(
         let mut new_rows = 0;
         if !duplicate {
             for (row, _) in &current {
-                if seen.insert(row.key()) {
-                    rows.push(row.clone());
-                    new_rows += 1;
+                match seen.entry(row.key()) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(rows.len());
+                        rows.push(row.clone());
+                        new_rows += 1;
+                    }
+                    // A row cut off by the screen edge may not have had its
+                    // children drawn yet. Only an empty list is filled in:
+                    // look-alike rows must not mix their texts.
+                    Entry::Occupied(slot) => {
+                        let first: &mut CollectedRow = &mut rows[*slot.get()];
+                        if first.children.is_empty() && !row.children.is_empty() {
+                            first.children = row.children.clone();
+                            first.children_omitted = row.children_omitted;
+                        }
+                    }
                 }
             }
         }
@@ -641,6 +724,10 @@ pub fn collection_json(collection: &Collection, snapshot: Option<&str>) -> serde
         "business_complete": false,
         "coverage": coverage_note(collection),
     });
+    let with_children = collection.rows.iter().filter(|row| !row.children.is_empty()).count();
+    if with_children > 0 {
+        body["rows_with_children"] = with_children.into();
+    }
     if let Some(snapshot) = snapshot {
         body["snapshot"] = snapshot.into();
         body["snapshot_note"] = "the snapshot is the last page's tree; rows from earlier pages are no longer on screen — find them with phone_scroll_find or a label tap".into();
@@ -992,6 +1079,84 @@ mod tests {
         assert_eq!(collection.rows.len(), 3);
         assert_eq!(labels(&collection), ["Same", "Same", "Other"]);
         assert_eq!(collection.rows[1].value.as_deref(), Some("2"));
+    }
+
+    /// A labelled Cell whose payee is only in a child Button.
+    fn transaction(label: &str, payee: &str, y: f64) -> Vec<ElementRow> {
+        vec![
+            row("Cell", label, y, 1),
+            row("Other", "", y, 2),
+            row("Button", payee, y, 3),
+            row("StaticText", payee, y, 4),
+            row("StaticText", "¥ 1,000", y, 2),
+        ]
+    }
+
+    #[test]
+    fn a_labelled_row_keeps_the_child_text_its_label_lacks() {
+        let mut page = screen_of(&[]);
+        page.extend(transaction("2026.01.10, - ¥ 1,000, ¥ 9,000", "示例商店", 100.0));
+        page.extend(transaction("2026.01.11, - ¥ 1,000, ¥ 8,000", "Example Cafe", 200.0));
+        let mut hidden = row("Button", "删除", 200.0, 2);
+        hidden.visible = Some(false);
+        page.push(hidden);
+        let collection = run(&mut Scripted::new(vec![page]), &request(serde_json::json!({})));
+        let json = collection_json(&collection, None);
+        assert_eq!(json["row_count"], 2);
+        assert_eq!(json["rows"][0]["label"], "2026.01.10, - ¥ 1,000, ¥ 9,000");
+        assert_eq!(
+            json["rows"][0]["children"],
+            serde_json::json!([{"kind": "Button", "label": "示例商店"}]),
+            "text already in the label and repeats of a child are left out"
+        );
+        assert_eq!(
+            json["rows"][1]["children"],
+            serde_json::json!([{"kind": "Button", "label": "Example Cafe"}]),
+            "undrawn children are left out"
+        );
+        assert_eq!(json["rows_with_children"], 2);
+        assert_eq!(collection.stop, StopReason::DuplicatePage);
+        assert_eq!(json["complete"], false);
+    }
+
+    #[test]
+    fn child_text_does_not_change_deduplication_and_fills_in_from_a_later_page() {
+        let mut clipped = screen_of(&[]);
+        clipped.push(row("Cell", "2026.01.10, ¥ 9,000", 795.0, 1));
+        let mut whole = screen_of(&[]);
+        whole.extend(transaction("2026.01.10, ¥ 9,000", "示例商店", 300.0));
+        let mut changed = screen_of(&[]);
+        changed.extend(transaction("2026.01.10, ¥ 9,000", "另一家", 200.0));
+        let collection = run(
+            &mut Scripted::new(vec![clipped, whole, changed]),
+            &request(serde_json::json!({"max_pages": 3})),
+        );
+        assert_eq!(collection.rows.len(), 1);
+        assert_eq!(collection.rows[0].children[0].label, "示例商店");
+        assert_eq!(collection.rows[0].page, 1);
+    }
+
+    #[test]
+    fn a_child_text_is_in_the_label_only_as_whole_words() {
+        assert!(contains_words("Wi-Fi, HomeNet", "HomeNet"));
+        assert!(contains_words("2026.01.10, - ¥ 1,000", "¥ 1,000"));
+        assert!(!contains_words("Inbox, 12 unread", "1"));
+        assert!(!contains_words("Inbox", ""), "nothing before or after a letter boundary");
+    }
+
+    #[test]
+    fn child_text_is_capped_and_says_how_much_was_left_out() {
+        let mut page = screen_of(&[]);
+        page.push(row("Cell", "Row", 100.0, 1));
+        for n in 0..MAX_ROW_CHILDREN + 3 {
+            page.push(row("StaticText", &format!("text {n}"), 100.0, 2));
+        }
+        let collection = run(
+            &mut Scripted::new(vec![page]),
+            &request(serde_json::json!({"max_pages": 1})),
+        );
+        assert_eq!(collection.rows[0].children.len(), MAX_ROW_CHILDREN);
+        assert_eq!(collection.rows[0].children_omitted, 3);
     }
 
     #[test]
