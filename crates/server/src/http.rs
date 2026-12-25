@@ -20404,6 +20404,7 @@ async fn agent_elements_inner(
                             elapsed_ms: read_started.elapsed().as_millis() as u64,
                         }));
                     }
+                    let transport = transport_error(&error);
                     let error = format!("{error:#}");
                     source_failures += 1;
                     if first_source_error.is_none() {
@@ -20470,6 +20471,7 @@ async fn agent_elements_inner(
                         return Err(anyhow::Error::new(SourceGaveUp {
                             attempts: source_failures,
                             elapsed_ms: read_started.elapsed().as_millis() as u64,
+                            transport,
                         }));
                     }
                     if !waited {
@@ -20498,8 +20500,12 @@ async fn agent_elements_inner(
         }).to_string());
     }
     // One look at `/status` for a read that got nothing usable back: a silent
-    // runner is a lost connection, whatever the read itself looked like.
-    let reach = if read_may_have_lost_the_link(&result) {
+    // runner is a lost connection, whatever the read itself looked like. An
+    // automatic bounded read also stops on its own busy check, which a dead
+    // link fails too.
+    let stopped_early = adaptive
+        && matches!(&result, Ok(Err(error)) if crate::runner::runner_http_error(error).is_none());
+    let reach = if stopped_early || read_may_have_lost_the_link(&result) {
         runner_reach(runner).await
     } else {
         None
@@ -21530,6 +21536,8 @@ fn source_retry_delay(failures: u32) -> std::time::Duration {
 struct SourceGaveUp {
     attempts: u32,
     elapsed_ms: u64,
+    /// The last read got no reply at all.
+    transport: bool,
 }
 
 impl std::fmt::Display for SourceGaveUp {
@@ -21632,8 +21640,12 @@ fn mark_partial(body: &mut serde_json::Value) {
     );
 }
 
+fn transport_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<reqwest::Error>())
+}
+
 /// Whether a failed elements read could be a lost connection: it timed out
-/// here or on HTTP, or every attempt errored. Refusals and the runner's own
+/// here or on HTTP, or got no reply. Refusals, error replies and the runner's own
 /// deadline came back over the link and prove it works.
 fn read_may_have_lost_the_link<T>(
     result: &Result<anyhow::Result<T>, tokio::time::error::Elapsed>,
@@ -21645,10 +21657,11 @@ fn read_may_have_lost_the_link<T>(
             if let Some(deadline) = error.downcast_ref::<NativeSourceDeadline>() {
                 return !deadline.native;
             }
-            // An HTTP error reply is a reply.
-            crate::runner::runner_http_error(error).is_none()
-                && error.downcast_ref::<BlockingAlert>().is_none()
-                && error.downcast_ref::<SourceBusy>().is_none()
+            // Any reply, an error envelope included, proves the link works.
+            // Only a transport failure leaves that open.
+            error
+                .downcast_ref::<SourceGaveUp>()
+                .map_or_else(|| transport_error(error), |gave_up| gave_up.transport)
         }
     }
 }
