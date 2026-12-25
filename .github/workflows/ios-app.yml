@@ -59,6 +59,8 @@ jobs:
     runs-on: ${{ (vars.USE_HOSTED_RUNNERS == 'true' || github.repository_owner != 'leeguooooo' || github.event.pull_request.head.repo.fork) && 'macos-26' || fromJSON('["self-hosted","build"]') }}
     timeout-minutes: 40
     env:
+      # Runners on the build Mac share the rustup default; another job can change it mid-run.
+      RUSTUP_TOOLCHAIN: stable
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -28,6 +28,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 105
     env:
+      # Runners on the build Mac share the rustup default; another job can change it mid-run.
+      RUSTUP_TOOLCHAIN: 1.96.0
       CARGO_BUILD_JOBS: 2
       CARGO_TERM_COLOR: always
       DEVELOPER_DIR: ${{ inputs.platform == 'xcode16.4-ios18.5' && '/Applications/Xcode_16.4.app/Contents/Developer' || '/Applications/Xcode_16.2.app/Contents/Developer' }}
