@@ -985,6 +985,12 @@ you (the MCP tool included): pass one only from a read of the app you mean to
 swipe.
 
 A row without a label (most Cells) is named by its texts, joined with ` · `.
+`children` lists the drawn descendants whose label or value the row's `label`
+does not contain (`[{"kind":"Button","label":"…"}]`, at most 8;
+`children_omitted` counts the rest), and `rows_with_children` counts the rows
+that have any. Child text never takes part in deduplication. The app decides
+the order of fields inside a label, and it can differ between rows and
+screens: match fields by their form, not their position.
 Rows are deduplicated on `(kind, identifier, label, value)`. Different exposed
 identifiers keep identical-looking rows distinct; absent or reused identifiers
 with identical content may collapse. A changed page that adds no distinct rows

@@ -1296,7 +1296,8 @@ pub struct CollectListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
     /// Element kind of one list row (default `Cell`; e.g. `StaticText`,
-    /// `Button`, `Link`). A row without a label is named by its texts.
+    /// `Button`, `Link`). A row without a label is named by its texts; child
+    /// text a labelled row's own label lacks is listed after `+`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_kind: Option<String>,
     /// Only rows whose centre lies in this normalized `[x, y, w, h]` area,
@@ -2893,7 +2894,8 @@ impl PhoneHandler {
         description = "Read a scrolling list across pages in ONE call: reads rows of one kind (default Cell), \
         swipes a page, repeats until the page repeats (duplicate_page), end_label shows, or \
         max_pages (default 6, max 10). Rows dedupe on (kind, identifier, label, value): look-alike \
-        rows without identifiers may collapse, so reconcile counts the user cares about. \
+        rows without identifiers may collapse, so reconcile counts the user cares about. Field order \
+        inside a label can differ between rows: do not parse by position. \
         complete=true ONLY when end_label was seen; duplicate_page is not proof of the end. Leaves \
         the screen on the last page. swipes_uncertain: never replay."
     )]
