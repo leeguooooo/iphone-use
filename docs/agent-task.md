@@ -57,6 +57,7 @@ screen. Callers supplying `app` keep its current screen unless `app_fresh` is tr
   "confirm": {"action": "CLICK", "target": "确认支付", "reason": "pays ¥55.51", "app": "拼多多"} | null,
   "summary": "电池电量 87%，低电量模式关闭。",   // plain words for the person, when finished
   "error": null,
+  "left_in": null,   // "spotlight" when the task stopped with its search still open
   "started_at_ms": 0, "elapsed_ms": 0,
   "models_used": {"jev": "jev-latest", "assist": "…"}
 }
