@@ -140,7 +140,7 @@ verified on every Xcode yet; see [the design note](research/2026-10-simulator-su
 # .github/workflows/ui-tests.yml
 jobs:
   ui-tests:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Install iphone-use (no device setup, no MCP client registration)
