@@ -5707,6 +5707,7 @@ function elementFailureText(error) {
     case 'runner_source_timeout':
       return t('读取控件超时，请保持 iPhone 解锁和亮屏');
     case 'runner_source_failed':
+    case 'runner_unreachable':
     case 'runner_not_configured':
       return t('当前无法读取 iPhone 控件，请检查设备连接');
     default:

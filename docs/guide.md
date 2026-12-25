@@ -467,7 +467,8 @@ Full reference: **[`docs/agent-api.html`](agent-api.html)**. The bundled skill
 
 ### Semantics an agent must respect
 
-- **Gate on `drivable:true`** (and `runner_actionable:true`). `device_state` is one of
+- **Gate on `drivable:true`** (and `runner_actionable:true`). With `screen_reads_ok:false` the
+  phone takes input but its element tree cannot be read: use OCR and coordinate taps. `device_state` is one of
   `ready`, `locked`, `blocked`, `offline`, `releasing`, `released`, `reconnecting`;
   `mode` is `agent` or `offline`.
 - **At-most-once delivery.** Expiry before dispatch → `408 not_sent`, `retry_safe:true`.
