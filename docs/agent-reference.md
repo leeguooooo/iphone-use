@@ -695,7 +695,9 @@ For typing,
 (`done`, `blocked`, `max_steps`, `error`), `history` and a timing split
 (`jev_ms`, `act_ms`, `observe_ms`, `text_ms`). Jev answers BLOCKED rather than
 send, pay, delete or share what the goal did not ask for; still confirm such
-goals with the user, and verify the end screen. The policy is adapted from
+goals with the user, and verify the end screen. A run that stops with Spotlight
+search still open reports `left_in: "spotlight"` (null otherwise): tap the
+result there or go home before starting something else. The policy is adapted from
 browser-use/jev-ultrafast (MIT) via chrome-use's `jev run`.
 
 On HTTP 504 `runner_source_timeout`, Jev waits the supplied integer

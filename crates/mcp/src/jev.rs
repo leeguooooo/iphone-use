@@ -650,6 +650,22 @@ impl std::fmt::Display for ActionFailure {
 impl std::error::Error for ActionFailure {}
 
 /// A lost reply is not proof that nothing happened. WAIT sends no mutation.
+/// The run opened Spotlight and nothing that leaves it succeeded afterwards.
+/// Typing and scrolling stay in the search, and a refused or failed tap opened
+/// no result.
+pub(crate) fn left_in_spotlight(steps: &[Value]) -> bool {
+    steps
+        .iter()
+        .rev()
+        .filter(|s| s["error"].is_null() && s["ok"] != false && s["applied"] != false)
+        .find_map(|s| match s["action"].as_str()? {
+            "SPOTLIGHT" => Some(true),
+            "HOME" | "CLICK" | "BACK" | "LAUNCH" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 fn record_action_outcome(entry: &mut Value, operation: &str, result: &Result<()>) {
     let (outcome, applied) = if operation == "WAIT" {
         ("no_action", json!(false))
@@ -946,9 +962,11 @@ pub async fn run(daemon: &DaemonClient, opts: Options) -> Result<Value> {
         history.push(entry);
         screen = next;
     }
+    let left_in = (outcome != "done" && left_in_spotlight(&history)).then_some("spotlight");
     Ok(json!({
         "ok": outcome == "done",
         "status": outcome,
+        "left_in": left_in,
         "reason": reason,
         "goal": goal,
         "steps": history.len(),
@@ -959,6 +977,8 @@ pub async fn run(daemon: &DaemonClient, opts: Options) -> Result<Value> {
         "history": history,
         "next": if outcome == "done" {
             "The goal looks done; check the screen yourself before telling the user. If this is a task someone will repeat, the daemon's draft (phone_flow_draft) holds these steps — ask the user whether to save it as a flow."
+        } else if left_in.is_some() {
+            "Jev stopped before the goal with Spotlight search still open: tap the result there, or go home (phone_shortcut home) before starting something else."
         } else {
             "Jev stopped before the goal: read the screen (phone_elements) and continue by hand, or retry with a more specific goal."
         },
@@ -1013,6 +1033,23 @@ mod tests {
             assert_eq!(models.typesafe_base,expected);
             assert_eq!(models.typesafe_model,"@makers/jev");
             assert_eq!(models.text_base,"http://127.0.0.1:9/text/v1");
+        }
+    }
+
+    #[test]
+    fn a_run_that_stops_in_spotlight_is_recognised() {
+        let ok = |action: &str| serde_json::json!({"action": action});
+        let refused = serde_json::json!({"action": "CLICK", "applied": false, "error": "stale_element"});
+        for (steps, want) in [
+            (vec![ok("SPOTLIGHT"), ok("TYPE_TEXT")], true),
+            (vec![ok("SPOTLIGHT"), ok("TYPE_TEXT"), refused.clone(), ok("WAIT")], true),
+            (vec![ok("SPOTLIGHT"), ok("TYPE_TEXT"), ok("CLICK")], false),
+            (vec![ok("SPOTLIGHT"), ok("HOME")], false),
+            (vec![serde_json::json!({"action": "SPOTLIGHT", "ok": false})], false),
+            (vec![ok("CLICK"), refused], false),
+            (vec![], false),
+        ] {
+            assert_eq!(super::left_in_spotlight(&steps), want, "{steps:?}");
         }
     }
 

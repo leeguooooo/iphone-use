@@ -202,6 +202,8 @@ struct State {
     confirm: Option<Value>,
     summary: Option<String>,
     error: Option<String>,
+    /// `spotlight`: the task stopped with its search still open on the phone.
+    left_in: Option<&'static str>,
     started_at_ms: u64,
     started: Instant,
     finished_ms: Option<u64>,
@@ -221,6 +223,7 @@ impl State {
             "confirm": self.confirm,
             "summary": self.summary,
             "error": self.error,
+            "left_in": self.left_in,
             "started_at_ms": self.started_at_ms,
             "elapsed_ms": elapsed,
             "step_count": self.steps.len(),
@@ -385,6 +388,7 @@ pub fn start(
             confirm: None,
             summary: None,
             error: None,
+            left_in: None,
             started_at_ms: unix_ms(),
             started: Instant::now(),
             finished_ms: None,
@@ -1461,7 +1465,10 @@ async fn finish(task: &Arc<Task>, daemon: &DaemonClient, chat: &Chat, request: &
         task.with(|s| s.error = Some("the requested result could not be verified".into()));
     }
     let summary = summary.map(|(_, text)| text).unwrap_or_else(|| plain_summary(status, steps.len(), error.as_deref()));
+    // A return app is opened below, which leaves the search.
+    let in_search = status != Status::Done && request.return_bundle.is_none() && jev::left_in_spotlight(&steps);
     task.with(|s| {
+        s.left_in = in_search.then_some("spotlight");
         s.summary = Some(summary);
         s.status = status;
         s.phase = "finished";
@@ -1498,7 +1505,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         let request_fingerprint=hex::encode(Sha256::digest(format!("{request:?}").as_bytes()));
         let task=Arc::new(Task {
-            state: Mutex::new(State {request_fingerprint,id:"fixture-dedup".into(),goal:"synthetic goal".into(),client_request_id:Some("fixture-client".into()),status:Status::Running,phase:"observing",planned_action:None,flow:None,steps:vec![],confirm:None,summary:None,error:None,started_at_ms:unix_ms(),started:Instant::now(),finished_ms:None,models_used:json!({})}),
+            state: Mutex::new(State {request_fingerprint,id:"fixture-dedup".into(),goal:"synthetic goal".into(),client_request_id:Some("fixture-client".into()),status:Status::Running,phase:"observing",planned_action:None,flow:None,steps:vec![],confirm:None,summary:None,error:None,left_in:None,started_at_ms:unix_ms(),started:Instant::now(),finished_ms:None,models_used:json!({})}),
             cancel:AtomicBool::new(false),paused:AtomicBool::new(false),cancel_signal:tokio::sync::Notify::new(),answer:Mutex::new(None),
         });
         registry(|r| { r.current=Some(task.clone());r.recent.clear(); });
