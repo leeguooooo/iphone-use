@@ -543,7 +543,12 @@ fn gate_for_run(status: &serde_json::Value, me: &str, manual: bool) -> Gate {
         return Gate::WaitUnlock;
     }
     if status.get("drivable").and_then(|v| v.as_bool()) == Some(true) {
-        return Gate::Run;
+        // Nobody is there to fall back to coordinates: a flow needs the tree.
+        return if status.get("screen_reads_ok").and_then(|v| v.as_bool()) == Some(false) {
+            Gate::Reconnect
+        } else {
+            Gate::Run
+        };
     }
     let device = status
         .get("device_state")
@@ -2174,6 +2179,15 @@ mod tests {
         assert_eq!(
             s(serde_json::json!({"drivable": true, "owner": null})),
             Gate::Run
+        );
+        assert_eq!(
+            s(serde_json::json!({"drivable": true, "screen_reads_ok": true})),
+            Gate::Run
+        );
+        assert_eq!(
+            s(serde_json::json!({"drivable": true, "screen_reads_ok": false})),
+            Gate::Reconnect,
+            "an unattended flow needs the element tree"
         );
         assert_eq!(
             s(serde_json::json!({"drivable": true, "owner": me})),

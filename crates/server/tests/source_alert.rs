@@ -304,3 +304,51 @@ fn after_a_deadline_auto_reads_are_bounded_and_never_queue_behind_busy_work() {
         assert!(!state.runner_read_degraded.load(Ordering::Relaxed));
     });
 }
+
+/// Reads `/agent/elements` from a runner whose `/source` never answers and
+/// whose `/status` answers only when `status_answers`.
+fn read_with_a_silent_source(status_answers: bool) -> (StatusCode, serde_json::Value, bool) {
+    block(async move {
+        let runner = mock_runner(move |request, _| {
+            if request.starts_with("GET /status") && status_answers {
+                return Some((Duration::ZERO, r#"{"value":{"ready":true,"busy":false}}"#.to_string()));
+            }
+            // Everything else gets no reply, like a phone that left the Wi-Fi.
+            None
+        });
+        let state = build_state_with_runner(runner.url());
+        state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
+        let response = server::http::router(state.clone())
+            .oneshot(Request::builder().uri("/agent/elements").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let drivable = state.runner_actionable.load(std::sync::atomic::Ordering::Acquire);
+        (status, serde_json::from_slice(&bytes).unwrap(), drivable)
+    })
+}
+
+/// #568: a phone that dropped off the Wi-Fi was reported as a heavy page, so
+/// the agent switched pages and waited instead of having it reconnected.
+#[test]
+fn a_read_with_a_silent_status_is_a_lost_link_not_a_heavy_page() {
+    let (status, body, drivable) = read_with_a_silent_source(false);
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
+    assert_eq!(body["error"], "runner_unreachable", "{body}");
+    assert_eq!(body["cause"], "link", "{body}");
+    assert!(body["transport"].is_string(), "{body}");
+    assert_eq!(body["elements"], serde_json::json!([]));
+    let hint = body["hint"].as_str().unwrap();
+    assert!(hint.contains("the link to the phone is slow or dropping"), "{hint}");
+    assert!(!hint.contains("heavy page"), "{hint}");
+    assert!(!drivable, "a runner nobody can reach is not drivable");
+}
+
+#[test]
+fn a_failing_read_with_an_answering_status_is_not_blamed_on_the_link() {
+    let (status, body, _) = read_with_a_silent_source(true);
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"], "runner_source_failed", "{body}");
+    assert!(body.get("cause").is_none(), "{body}");
+}

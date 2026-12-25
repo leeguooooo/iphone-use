@@ -54,6 +54,15 @@ pub fn status_busy_ms(status: &serde_json::Value) -> Option<u64> {
     Some(value.get("busyMs").and_then(serde_json::Value::as_u64).unwrap_or(0))
 }
 
+/// What [`RunnerClient::reach`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerReach {
+    /// `/status` answered; `busy_ms` as in [`status_busy_ms`].
+    Answered { busy_ms: Option<u64> },
+    /// `/status` got no HTTP answer at all.
+    Silent,
+}
+
 /// Busy, but not for so long that the request it is on must be stuck: the
 /// runner is serving a slow read and must be left to finish it.
 pub fn busy_working(busy_ms: Option<u64>) -> bool {
@@ -681,6 +690,31 @@ impl RunnerClient {
             .ok()
             .and_then(Result::ok)
             .flatten()
+    }
+
+    /// Whether anything answers at the runner's address, asked after a read got
+    /// nothing back. `/status` is answered off the main thread, so a runner
+    /// stuck on a heavy tree still answers it: silence means the connection
+    /// (or the runner) is gone, not that the page is slow.
+    pub async fn reach(&self) -> RunnerReach {
+        let reply = self
+            .http
+            .get(format!("{}/status", self.base))
+            .send_signed(&self.auth);
+        match tokio::time::timeout(Duration::from_secs(3), reply).await {
+            // Any HTTP reply, an error status included, came over the link.
+            Ok(Ok(reply)) => {
+                let body = tokio::time::timeout(Duration::from_secs(1), reply.json()).await;
+                RunnerReach::Answered {
+                    busy_ms: body
+                        .ok()
+                        .and_then(std::result::Result::ok)
+                        .as_ref()
+                        .and_then(status_busy_ms),
+                }
+            }
+            Ok(Err(_)) | Err(_) => RunnerReach::Silent,
+        }
     }
 
     /// The rest of [`Self::probe_health`] once `/status` answered.

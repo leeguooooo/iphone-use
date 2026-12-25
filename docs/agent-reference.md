@@ -429,7 +429,7 @@ only on a trusted network.
 
 | Call | Purpose |
 |---|---|
-| `GET /agent/status` | `{ok, backend, device_state, screen_state, runner, runner_actionable, runner_locked, drivable, released, owner, hint, setup_blocked_on, setup_phase, setup_message, version, latest, update_available, lock_readiness, keep_runner_alive, device, …}` — gate on `drivable` |
+| `GET /agent/status` | `{ok, backend, device_state, screen_state, runner, runner_actionable, runner_locked, drivable, screen_reads_ok, released, owner, hint, setup_blocked_on, setup_phase, setup_message, version, latest, update_available, lock_readiness, keep_runner_alive, device, …}` — gate on `drivable`. `screen_reads_ok:false` with `drivable:true` means the element tree cannot be read right now but input works: use OCR and coordinates |
 | `GET /agent/capabilities` | What this build supports + whether the phone is drivable now (`blocked_by`); touches nothing |
 | `GET /agent/elements` | UI as text: `{snapshot, elements:[{kind,label,identifier?,rect,depth,value?,enabled?,visible?,accessible?,focused?,placeholder?}], ax_stats, alert?, registry?}`. `?since=<snapshot>` returns a `delta` `{added,changed,removed,unchanged}` (+ `app_changed`) instead of the full tree. With `IPHONE_USE_ELEMENTS_AFFORDANCES=1` rows also carry `actions`, `selected`, `min`/`max`. `?scope=`, `?query=` and `?limit=` filter the same read ([below](#scoped-and-searched-reads)). `?ocr=auto` adds `ocr:{rows,source}` text rows when the tree is unusable, `?ocr=force` always ([below](#vision-fallback)) |
 | `GET /agent/screenshot` | Device PNG. `?max_side=1200` shrinks it (~0.9k image tokens instead of ~1.5k; MCP's default) and lets a current live frame answer while someone watches. `X-Capture-Redacted: 1` = wireframe of a protected screen ([below](#screens-hidden-from-capture)); `?raw=1` untouched. A sized request is shrunk and JPEG-encoded on the phone, so a slow link carries ~50–100 KB instead of a multi-MB PNG. A capture the link cuts or times out is retried once smaller (`X-Screenshot-Degraded: max_side=N`); a failure is JSON with `cause` (`timeout`, `body_truncated`, `connection_lost`, `connect`, `runner_error`), `transport` and `attempts` (504 on timeout, else 502). `?overlay=elements` numbers each interactive element on the picture ([below](#vision-fallback)) |
@@ -1076,6 +1076,13 @@ partial when expansion stops. A recognized native AX/work deadline returns
 `runner_source_timeout` with `native_timeout:true` and `source_attempts:1`;
 the daemon queues no retry, alert/health probe or restart and does not mark the
 whole Runner degraded. Use bounded mode or bring a lighter screen forward.
+
+When a read times out or keeps failing without an HTTP reply, the daemon asks
+the runner's `GET /status` once. `/status` is answered off the runner's main
+thread, so a runner busy with a heavy page still answers it. If it stays
+silent, the read returns HTTP 504 `runner_unreachable` with `cause:"link"` and
+`transport`: the connection is the problem, so check `/agent/status` and
+reconnect the phone instead of changing pages.
 
 A Simulator fixture that blocks its main thread for 15 seconds verifies the IPC
 timeout and a subsequent SpringBoard read while that thread remains blocked;

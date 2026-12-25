@@ -2543,12 +2543,17 @@ fn failed_element_read_revokes_cached_actionability() {
         );
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let expected_error = if status == StatusCode::GATEWAY_TIMEOUT {
-            "runner_source_timeout"
+        // The mock goes away after its four requests, so the later reads and
+        // the last `/status` get no answer: that is a lost link.
+        let expected_errors: &[&str] = if status == StatusCode::GATEWAY_TIMEOUT {
+            &["runner_unreachable", "runner_source_timeout"]
         } else {
-            "runner_source_failed"
+            &["runner_source_failed"]
         };
-        assert_eq!(json["error"], expected_error);
+        assert!(
+            expected_errors.iter().any(|error| json["error"] == *error),
+            "{json}"
+        );
         assert!(!observed.runner_actionable.load(Ordering::Acquire));
         let health = *observed.runner_health.lock().unwrap();
         assert!(health.up);

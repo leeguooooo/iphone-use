@@ -462,6 +462,7 @@ const DAEMON_ERROR_CODES: &[&str] = &[
     "runner_source_failed",
     "runner_source_timeout",
     "runner_unavailable_or_unsupported",
+    "runner_unreachable",
 ];
 
 /// Stand-in for an `error` code that is not (yet) in [`DAEMON_ERROR_CODES`].

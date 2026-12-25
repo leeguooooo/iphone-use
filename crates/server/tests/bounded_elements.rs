@@ -38,6 +38,11 @@ fn bounded_read_is_one_native_capped_call_without_probes_full_fallback_or_comple
         let seen = calls.clone();
         let runner = mock_runner(move |r, _| {
             seen.lock().unwrap().push(r.into());
+            // Only a read that timed out asks whether the runner still answers.
+            if mode.load(Ordering::SeqCst) == 2 && r.starts_with("GET /status ") {
+                let idle = json!({"value":{"ready":true,"busy":false}}).to_string();
+                return Some((Duration::ZERO, idle));
+            }
             assert!(
                 r.starts_with("GET /source?"),
                 "bounded path must not set up sessions or probe: {r}"
@@ -120,7 +125,10 @@ fn bounded_read_is_one_native_capped_call_without_probes_full_fallback_or_comple
         let response = request(state.clone(), q).await;
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(value(response).await["error"], "bounded_read_timeout");
-        assert_eq!(calls.lock().unwrap().len(), 4);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        assert!(calls[3].starts_with("GET /source?"));
+        assert!(calls[4].starts_with("GET /status "));
     });
 }
 

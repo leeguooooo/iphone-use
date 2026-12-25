@@ -2986,30 +2986,13 @@ async fn cached_runner_health(state: &AppState) -> crate::runner::RunnerHealth {
                 } else if health.up && health.locked == Some(false) {
                     consume_bringup = true;
                 }
-                let degraded = read_degraded.load(Ordering::Acquire);
-                // Only a runner that otherwise looks fine needs the read: if it
-                // is down or not actionable, that already keeps it undrivable.
-                // Not while the runner is still on a slow read: the probe
-                // would only queue behind it; stay degraded until it is free.
-                let read_ok = if degraded
-                    && health.actionable
-                    && !crate::runner::busy_working(client.main_busy_ms().await)
-                {
-                    tokio::time::timeout(std::time::Duration::from_secs(10), client.read_probe())
-                        .await
-                        .ok()
-                } else {
-                    None
-                };
-                let (health, still) = gate_on_read_path(health, degraded, read_ok);
+                // Published before the read below: failed screen reads do not
+                // make the runner unable to act (#531). Coordinate input and
+                // screenshots do not use the element tree.
                 let _ = lifecycle.publish_if_active_stamp(Some(active_stamp), || {
                     if consume_bringup {
                         lifecycle.clear_bringup_unlock_for_generation(active_generation);
                     }
-                    if degraded && !still {
-                        tracing::info!("screen reads work again; the device runner is drivable");
-                    }
-                    read_degraded.store(still, Ordering::Release);
                     apply_runner_health_probe_tracked(
                         &health_cache,
                         &actionable,
@@ -3019,6 +3002,25 @@ async fn cached_runner_health(state: &AppState) -> crate::runner::RunnerHealth {
                         health,
                     );
                 });
+                // Not while the runner is still on a slow read: the probe
+                // would only queue behind it.
+                if read_degraded.load(Ordering::Acquire)
+                    && health.actionable
+                    && !crate::runner::busy_working(client.main_busy_ms().await)
+                    && matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            client.read_probe(),
+                        )
+                        .await,
+                        Ok(true)
+                    )
+                {
+                    let _ = lifecycle.publish_if_active_stamp(Some(active_stamp), || {
+                        tracing::info!("screen reads work again");
+                        read_degraded.store(false, Ordering::Release);
+                    });
+                }
             }
             Err(_) => {
                 // A timeout does not prove the runner is down or locked, but
@@ -3715,6 +3717,11 @@ async fn agent_status(
     // `mode` remains for old clients: agent while runner answers, else offline.
     let mode = if runner { "agent" } else { "offline" };
     let drivable = runner_actionable && !releasing && !reconnecting && !released;
+    // Whether the last element read worked. Separate from `drivable`: a page
+    // whose tree cannot be read still takes coordinate input (#531).
+    let screen_reads_ok = !state
+        .runner_read_degraded
+        .load(std::sync::atomic::Ordering::Acquire);
     // Version + update hint. `latest_release` is fetched by a background
     // task (24h cadence); `update::is_newer` is the same comparison
     // `iphone-use upgrade` uses (numeric, so a build ahead of the last release
@@ -3866,14 +3873,10 @@ async fn agent_status(
     } else if reconnecting {
         ("reconnecting", "the daemon is restarting its managed direct device service — wait for reconnecting=false before retrying")
     } else if runner && !runner_actionable {
-        if state
-            .runner_read_degraded
-            .load(std::sync::atomic::Ordering::Acquire)
-            && runner_locked != "true"
-        {
+        if !screen_reads_ok && runner_locked != "true" {
             (
                 "read_failing",
-                "the device runner answers /status but its last screen reads failed; reads are probed again on every status poll, and the runner is replaced only if even a minimal read keeps failing — wait for drivable=true before retrying",
+                "the device runner answers /status but its last screen read or action failed; it is being rechecked — wait for drivable=true before retrying. The runner is replaced only if even a minimal read keeps failing",
             )
         } else if runner_locked == "true" {
             (
@@ -3893,6 +3896,9 @@ async fn agent_status(
             // recovery path for a condition that clears itself (#74).
             ("degraded", "the device runner is reachable but the last read or action did not complete (usually a /source read that timed out on a heavy page, or a stalled app) — retry the read; the next health probe decides whether this clears or becomes offline")
         }
+    } else if drivable && !screen_reads_ok {
+        // No advice: nothing for a person to do.
+        ("", "the last screen read failed, but the phone still takes input: use phone_ocr with phone_tap_text, or phone_screenshot with coordinate taps. Element and label taps need a read that works; reads are probed again on every status poll")
     } else {
         ("", "")
     };
@@ -4038,6 +4044,7 @@ async fn agent_status(
         ("runner_actionable", serde_json::json!(runner_actionable)),
         ("runner_locked", serde_json::json!(health.locked)),
         ("drivable", serde_json::json!(drivable)),
+        ("screen_reads_ok", serde_json::json!(runner.then_some(screen_reads_ok))),
         ("mode", serde_json::json!(mode)),
         ("device_state", serde_json::json!(device_state)),
         ("screen_state", serde_json::json!(screen_state)),
@@ -12297,7 +12304,7 @@ fn runner_rejected_response(detail: Option<&serde_json::Value>) -> Response {
 
 // NotSent itself marks the read path unhealthy. That flag cannot prove
 // a prior read failure caused this request to fail.
-const PRE_DISPATCH_HINT: &str = "Step not sent. Check phone_status. Under read_failing the runner answers but screen reads failed. Wait for drivable=true and verify the screen. Do not replay earlier steps.";
+const PRE_DISPATCH_HINT: &str = "Step not sent. Check phone_status and wait for drivable=true, then verify the screen. screen_reads_ok=false there means only element reads fail: with drivable=true, phone_ocr, phone_tap_text and coordinate taps still work. Do not replay earlier steps.";
 
 fn runner_failed_before_dispatch_response() -> Response {
     with_security_headers(
@@ -12965,13 +12972,17 @@ async fn with_scroll_alert_detail(
 #[cfg(target_os = "macos")]
 fn recovery_launch_target<'a>(state: &'a AppState, value: &serde_json::Value) -> Option<&'a str> {
     if value["type"] != "launch_app" || !state.managed_runner || state.managed_runner_pending
-        || state.simulator.is_some() || state.runner_actionable.load(std::sync::atomic::Ordering::Acquire)
+        || state.simulator.is_some()
         || !value["bundle"].as_str().is_some_and(|bundle| !bundle.starts_with('-') && crate::app_lookup::valid_bundle(bundle))
     {
         return None;
     }
     let health = *recover(state.runner_health.lock());
-    if !health.up || health.actionable || health.locked == Some(true) { return None; }
+    // Failed screen reads count too: the runner may still take input, but a
+    // launch through it waits on the app it cannot read.
+    let acts = health.actionable || state.runner_actionable.load(std::sync::atomic::Ordering::Acquire);
+    if acts && !state.runner_read_degraded.load(std::sync::atomic::Ordering::Acquire) { return None; }
+    if !health.up || health.locked == Some(true) { return None; }
     state.device_udid.as_deref().filter(|id| id.len() >= 16 && id.len() <= 64
         && id.as_bytes()[0].is_ascii_hexdigit() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
 }
@@ -20393,6 +20404,7 @@ async fn agent_elements_inner(
                             elapsed_ms: read_started.elapsed().as_millis() as u64,
                         }));
                     }
+                    let transport = transport_error(&error);
                     let error = format!("{error:#}");
                     source_failures += 1;
                     if first_source_error.is_none() {
@@ -20459,6 +20471,7 @@ async fn agent_elements_inner(
                         return Err(anyhow::Error::new(SourceGaveUp {
                             attempts: source_failures,
                             elapsed_ms: read_started.elapsed().as_millis() as u64,
+                            transport,
                         }));
                     }
                     if !waited {
@@ -20485,6 +20498,25 @@ async fn agent_elements_inner(
         return json_body(StatusCode::CONFLICT, serde_json::json!({
             "elements": [], "error": "observation_scope_changed", "observation_omitted": true
         }).to_string());
+    }
+    // One look at `/status` for a read that got nothing usable back: a silent
+    // runner is a lost connection, whatever the read itself looked like. An
+    // automatic bounded read also stops on its own busy check, which a dead
+    // link fails too.
+    let stopped_early = adaptive
+        && matches!(&result, Ok(Err(error)) if crate::runner::runner_http_error(error).is_none());
+    let reach = if stopped_early || read_may_have_lost_the_link(&result) {
+        runner_reach(runner).await
+    } else {
+        None
+    };
+    if reach == Some(crate::runner::RunnerReach::Silent) {
+        tracing::warn!("screen read failed and /status did not answer: treating it as a lost link");
+        mark_runner_read_path_unactionable(&state);
+        return json_body(
+            StatusCode::GATEWAY_TIMEOUT,
+            link_lost_body(managed_transport(&state).await).to_string(),
+        );
     }
     if adaptive && !matches!(&result, Ok(Ok(_))) {
         if let Ok(Err(error)) = &result {
@@ -20561,12 +20593,10 @@ async fn agent_elements_inner(
             // it drivable (a degraded runner is what the KeepAlive supervisor
             // and scheduled runs restart), and do not queue an alert probe
             // behind the read.
-            let busy = tokio::time::timeout(std::time::Duration::from_secs(4), async {
-                runner.lock().await.main_busy_ms().await
-            })
-            .await
-            .ok()
-            .flatten();
+            let busy = match reach {
+                Some(crate::runner::RunnerReach::Answered { busy_ms }) => busy_ms,
+                _ => None,
+            };
             // `retry_after_secs` so the caller waits instead of hammering a
             // page that is already too heavy to serialize — without it the
             // only signal was `transitioning:true`, which says "this may
@@ -21506,6 +21536,8 @@ fn source_retry_delay(failures: u32) -> std::time::Duration {
 struct SourceGaveUp {
     attempts: u32,
     elapsed_ms: u64,
+    /// The last read got no reply at all.
+    transport: bool,
 }
 
 impl std::fmt::Display for SourceGaveUp {
@@ -21608,6 +21640,56 @@ fn mark_partial(body: &mut serde_json::Value) {
     );
 }
 
+fn transport_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<reqwest::Error>())
+}
+
+/// Whether a failed elements read could be a lost connection: it timed out
+/// here or on HTTP, or got no reply. Refusals, error replies and the runner's own
+/// deadline came back over the link and prove it works.
+fn read_may_have_lost_the_link<T>(
+    result: &Result<anyhow::Result<T>, tokio::time::error::Elapsed>,
+) -> bool {
+    match result {
+        Ok(Ok(_)) => false,
+        Err(_) => true,
+        Ok(Err(error)) => {
+            if let Some(deadline) = error.downcast_ref::<NativeSourceDeadline>() {
+                return !deadline.native;
+            }
+            // Any reply, an error envelope included, proves the link works.
+            // Only a transport failure leaves that open.
+            error
+                .downcast_ref::<SourceGaveUp>()
+                .map_or_else(|| transport_error(error), |gave_up| gave_up.transport)
+        }
+    }
+}
+
+/// [`crate::runner::RunnerClient::reach`], or `None` when another request
+/// holds the client for too long to ask.
+async fn runner_reach(
+    runner: &tokio::sync::Mutex<crate::runner::RunnerClient>,
+) -> Option<crate::runner::RunnerReach> {
+    let client = tokio::time::timeout(std::time::Duration::from_secs(1), runner.lock())
+        .await
+        .ok()?;
+    Some(client.reach().await)
+}
+
+/// The elements answer when the runner is silent on `/status` too.
+fn link_lost_body(transport: &str) -> serde_json::Value {
+    serde_json::json!({
+        "elements": [],
+        "error": "runner_unreachable",
+        "cause": "link",
+        "transport": transport,
+        "transitioning": true,
+        "retry_after_secs": RUNNER_SOURCE_TIMEOUT_RETRY_AFTER_SECS,
+        "hint": "the device runner answered neither the screen read nor GET /status: the link to the phone is slow or dropping, not a slow page. Check /agent/status after retry_after_secs; if it is still not drivable, ask the person to bring the iPhone back onto this Mac's Wi-Fi or connect it with a cable. Switching pages or restarting the app will not help"
+    })
+}
+
 const SOURCE_GAVE_UP_HINT: &str = "the device runner kept failing to read the screen (not a slow page: every read errored). Wait retry_after_secs and read once more; if it keeps failing, check /agent/status and reconnect the phone rather than reading in a loop";
 
 fn mark_runner_read_path_unactionable(state: &AppState) {
@@ -21618,26 +21700,6 @@ fn mark_runner_read_path_unactionable(state: &AppState) {
         .runner_read_degraded
         .store(true, std::sync::atomic::Ordering::Release);
     recover(state.runner_health.lock()).actionable = false;
-}
-
-/// Keep a runner whose screen reads failed out of `drivable` until a light
-/// read succeeds again. `read_ok` is `None` when no read was attempted.
-/// Returns the health to publish and whether the read path is still degraded.
-fn gate_on_read_path(
-    mut health: crate::runner::RunnerHealth,
-    degraded: bool,
-    read_ok: Option<bool>,
-) -> (crate::runner::RunnerHealth, bool) {
-    if !degraded {
-        return (health, false);
-    }
-    match read_ok {
-        Some(true) => (health, false),
-        _ => {
-            health.actionable = false;
-            (health, true)
-        }
-    }
 }
 
 /// `GET /agent/screenshot` — current phone screen as a PNG.
@@ -36522,38 +36584,6 @@ mod page_scroll_tests {
         assert!(!ok(serde_json::json!({"type":"scroll","page":true,"x":0.5,"y":0.5,"dy":300})));
         assert!(!ok(serde_json::json!({"type":"scroll","page":false,"dy":300})));
         assert!(!ok(serde_json::json!({"type":"scroll","page":true,"element":3,"snapshot":"a","dy":300})));
-    }
-}
-
-#[cfg(test)]
-mod read_path_gate_tests {
-    use super::gate_on_read_path;
-    use crate::runner::RunnerHealth;
-
-    fn up() -> RunnerHealth {
-        RunnerHealth {
-            up: true,
-            actionable: true,
-            locked: Some(false),
-        }
-    }
-
-    #[test]
-    fn a_runner_whose_reads_failed_stays_undrivable_until_a_read_works() {
-        // Not degraded: the probe's verdict stands.
-        let (health, still) = gate_on_read_path(up(), false, None);
-        assert!(health.actionable && !still);
-        // Degraded and the light read failed or timed out: still not drivable.
-        let (health, still) = gate_on_read_path(up(), true, Some(false));
-        assert!(!health.actionable && still);
-        let (health, still) = gate_on_read_path(up(), true, None);
-        assert!(
-            !health.actionable && still,
-            "no read attempted keeps it degraded"
-        );
-        // A read that works clears it.
-        let (health, still) = gate_on_read_path(up(), true, Some(true));
-        assert!(health.actionable && !still);
     }
 }
 
