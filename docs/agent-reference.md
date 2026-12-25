@@ -490,6 +490,7 @@ Coordinates are normalized `[0,1]` (`0,0` top-left).
 {"type":"tap_locator","locator":{"identifier":"save"}}  // label/identifier/kind/value/focused/enabled/visible
 {"type":"tap","x":0.5,"y":0.3}                          // last resort
 {"type":"text","text":"Health"}                         // into the FOCUSED field; up to 20000 chars (see long text below)
+{"type":"text","text":"Health","submit":true}           // then Return, once, only if the focused field reads back as the text (see type and submit below)
 {"type":"set_value","element":5,"snapshot":"…","value":"你好"}  // write a field directly; 409 value_not_applied → tap + text instead (web views); password fields fall back to typing by themselves
 {"type":"key","name":"return"}                          // return|enter|send|go|search fire Return; escape, space, tab, delete/backspace, arrows
 {"type":"keyboard"}                                     // dismiss the keyboard
@@ -584,6 +585,24 @@ must be at most 10000 ms. Only one finger press/release is sent, including when
 hovering at an edge to flip a folder page. Use coordinates observed on the
 current screen, then verify the end screen. Flow drafts preserve all points and
 dwells. `supported.drag_path` in `/agent/capabilities` advertises this format.
+
+**Type and submit.** `{"type":"text","text":"hello","submit":true}` types one
+line and then presses Return once. Return is pressed only after the field that has
+focus at that moment reads back as the text. It needs a Runner advertising
+`ipu:guardedInput` and `ipu:valueRead`; `supported.text_submit` in
+`/agent/capabilities` says the daemon knows the option. Without `submit`, typing
+behaves as before. In a multi-line field Return may add a line instead of sending.
+
+| Answer | What happened | What to do |
+|---|---|---|
+| `ok:true`, `submit.status:"acknowledged"` | Text verified, Return acknowledged. The app's own result is not checked | Verify the end screen |
+| `409 submit_withheld`, `outcome:"partial"` | Text typed, Return not pressed. `submit.reason`: `readback_unavailable`, `focused_field_unverified`, `deadline` or `return_not_sent` | Look at the screen. If the field holds exactly the text, send `{"type":"key","name":"return"}` |
+| `502 submit_withheld`, `outcome:"unknown"` | The app does not let the field be read back, or typing failed midway. Return not pressed | The same, after checking that the whole text is there |
+| `502 submit_uncertain` | Text verified, Return sent without an acknowledgement | Look at the screen; press Return only if the text is clearly still unsent |
+| `502 text_partially_typed` | Long text stopped part-way; `submit.status:"withheld"` | Finish the text as below. A `continue_token` does not carry `submit`; send Return separately |
+| `409 secure_field_use_set_value`, `outcome:"not_sent"` | Password field: nothing typed, Return not pressed | Follow its hint. After the password is in, send Return separately |
+
+None of these answers permits typing the text again without looking.
 
 **Long text.** Text over 200 Unicode scalars is sent in complete grapheme
 chunks. If typing stops, `502 text_partially_typed` reports acknowledged
@@ -2339,7 +2358,7 @@ active setup sessions defer building to the next connect.
 | Tap a unique label | `tap` + `label` | `phone_tap_label` | `tap_label` |
 | Tap by locator | `tap_locator` + `locator` | `phone_run_steps` step | `tap_locator` |
 | Tap a point | `tap` + `x`,`y` | `phone_tap` | `tap` |
-| Type | `text` (up to 20000 scalars; optional `budget_ms` 6000..15000 requires `inputContinuation`; use a returned `continue_token` alone, once; uncertain delivery requires inspecting the original field, never replaying the whole text) | `phone_type` | `type` (`input` names a runtime value) |
+| Type | `text` (up to 20000 scalars; optional `submit` presses Return only after a verified readback; optional `budget_ms` 6000..15000 requires `inputContinuation`; use a returned `continue_token` alone, once; uncertain delivery requires inspecting the original field, never replaying the whole text) | `phone_type` | `type` (`input` names a runtime value) |
 | Key | `key` `return`… | `phone_key` | `key` |
 | Home / Spotlight / Lock / Photos capture / physical volume | `shortcut` (`home`, `spotlight`, `lock`, `save_screenshot`, `volume_up`, `volume_down`) | `phone_shortcut` | `shortcut` |
 | Scroll | `scroll` `dy` (80 ≈ 15% of a screen, 400 ≈ 75%) | `phone_scroll` (`x`, `y`, `dx`, `dy` required) | `scroll` (`x`, `y`, `dx`, `dy` required in MCP batches) |

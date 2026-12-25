@@ -7277,6 +7277,9 @@ async fn agent_capabilities(State(state): State<Arc<AppState>>, headers: HeaderM
             // set_value with refuse_secure:true refuses a password field
             // before writing; MCP sends set_value steps only when this is true.
             "set_value_refuse_secure": true,
+            // text with submit:true presses Return only after the focused field
+            // reads back as that text; MCP sends submit only when this is true.
+            "text_submit": true,
             "home_layout": {"source":"springboardservices","read_only":false,"write_actions":["backup","preview","apply","restore"],"write_needs_confirm":true,
                 "physical_only":true,"target_required":true,"positions":"derived_from_icon_state_order"},
             "drag_path": {
@@ -8147,6 +8150,49 @@ fn coordinates_out_of_range(values: &[Option<f64>]) -> bool {
         && values.iter().flatten().any(|n| !(0.0..=1.0).contains(n))
 }
 
+/// Where a `text` action with `submit:true` stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubmitStop {
+    /// The text was acknowledged; Return was not pressed.
+    Withheld,
+    /// The text may be only partly typed; Return was not pressed.
+    TextUnknown,
+    /// The text was verified; Return went out without an acknowledgement.
+    ReturnUncertain,
+}
+
+impl SubmitStop {
+    /// (status, error code, outcome, what the caller does next).
+    fn report(self) -> (StatusCode, &'static str, &'static str, &'static str) {
+        match self {
+            Self::Withheld => (StatusCode::CONFLICT, "submit_withheld", "partial",
+                "The text was typed, but Return was not pressed (see submit.reason). Look at the screen: if the field holds exactly your text, send key return on its own; otherwise fix the field first. Do not type the text again."),
+            Self::TextUnknown => (StatusCode::BAD_GATEWAY, "submit_withheld", "unknown",
+                "Return was not pressed: the field could not be read back, so the text may be missing or partial. Look at the screen: if the field holds exactly your text, send key return on its own; otherwise fix the field first. Do not type it again blindly."),
+            Self::ReturnUncertain => (StatusCode::BAD_GATEWAY, "submit_uncertain", "unknown",
+                "The text was verified, but Return was not acknowledged and may have been pressed. Look at the screen first; send key return only if the text is clearly still unsent."),
+        }
+    }
+
+    /// Something was sent without a trustworthy answer: read before acting again.
+    fn uncertain(self) -> bool {
+        self != Self::Withheld
+    }
+}
+
+fn copy_submit_receipt(body: &mut serde_json::Value, detail: Option<&serde_json::Value>) {
+    copy_detail_keys(body, detail, &["submit", "runner_error"]);
+}
+
+fn submit_incomplete_response(stop: SubmitStop, detail: Option<&serde_json::Value>) -> Response {
+    let (status, error, outcome, hint) = stop.report();
+    let mut body = serde_json::json!({
+        "ok": false, "error": error, "outcome": outcome, "retry_safe": false, "hint": hint,
+    });
+    copy_submit_receipt(&mut body, detail);
+    json_response(status, body)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunnerControlOutcome {
     Applied,
@@ -8182,6 +8228,9 @@ enum RunnerControlOutcome {
     /// ones were sent without an acknowledgement and may be partly typed.
     /// Never replayed — the caller appends only the rest.
     TextPartial { confirmed: usize, uncertain: usize },
+    /// A `text` action with `submit:true` that did not end in an acknowledged
+    /// Return. The text itself was typed or may have been; never replayed.
+    SubmitIncomplete(SubmitStop),
     /// The runner refused the request and said nothing reached the screen
     /// (issue #257: a scroll point outside the runner's screen). Its reason
     /// is in the `runner_error` detail.
@@ -12743,6 +12792,108 @@ async fn type_text_chunked(
     RunnerControlOutcome::Applied
 }
 
+/// Time kept for the Return key itself; with less left it is not pressed.
+const SUBMIT_RETURN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+const SUBMIT_PROOF_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn note_submit(detail: &mut Option<serde_json::Value>, status: &str, reason: &str) {
+    detail.get_or_insert_with(|| serde_json::json!({}))["submit"] = serde_json::json!({
+        "status": status, "reason": reason, "application_commit": "not_verified"
+    });
+}
+
+/// Does the field that has focus NOW hold the text? Typing verifies the field it
+/// was bound to, which may have lost focus since (a code field that jumps to
+/// the next one), and Return goes to whatever is focused. Reads only.
+async fn focused_field_holds(
+    w: &mut crate::runner::RunnerClient,
+    text: &str,
+    replaced: bool,
+) -> anyhow::Result<bool> {
+    const LIMIT: u32 = 65536;
+    let Some(token) = w.input_target_for_text(text).await? else {
+        return Ok(false);
+    };
+    let value = w.read_element_value(&token, LIMIT).await?;
+    Ok(core::value_read::valid_contract(&value, LIMIT)
+        && value["complete"] == true
+        && value["value"].as_str().is_some_and(|value| {
+            if replaced { value == text } else { value.ends_with(text) }
+        }))
+}
+
+/// The second half of a `text` action with `submit:true`: press Return once,
+/// and only when the focused field provably holds the text. Neither the text
+/// nor Return is ever sent twice.
+#[allow(clippy::too_many_arguments)]
+async fn submit_typed_text(
+    w: &mut crate::runner::RunnerClient,
+    actionable: &std::sync::atomic::AtomicBool,
+    text: &str,
+    cleared: bool,
+    typed: RunnerControlOutcome,
+    anything_sent: bool,
+    deadline: tokio::time::Instant,
+    detail: &mut Option<serde_json::Value>,
+    dispatch_allowed: Option<&(dyn Fn() -> bool + Sync)>,
+) -> RunnerControlOutcome {
+    let withheld = |detail: &mut Option<serde_json::Value>, reason: &str| {
+        note_submit(detail, "withheld", reason);
+        RunnerControlOutcome::SubmitIncomplete(SubmitStop::Withheld)
+    };
+    match typed {
+        RunnerControlOutcome::Applied => {}
+        RunnerControlOutcome::Failed if anything_sent => {
+            note_submit(detail, "withheld", "text_outcome_unknown");
+            return RunnerControlOutcome::SubmitIncomplete(SubmitStop::TextUnknown);
+        }
+        RunnerControlOutcome::TextPartial { .. } => {
+            note_submit(detail, "withheld", "text_partially_typed");
+            return typed;
+        }
+        // Nothing was typed (no field, a password field, a refusal): the
+        // original answer already says so.
+        _ => return typed,
+    }
+    if detail.as_ref().is_none_or(|d| d["verification"]["verified"] != true) {
+        return withheld(detail, "readback_unavailable");
+    }
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    if left() <= SUBMIT_RETURN_BUDGET {
+        return withheld(detail, "deadline");
+    }
+    let budget = SUBMIT_PROOF_BUDGET.min(left() - SUBMIT_RETURN_BUDGET);
+    let proof = tokio::time::timeout(budget, focused_field_holds(w, text, cleared)).await;
+    if !matches!(proof, Ok(Ok(true))) {
+        return withheld(detail, "focused_field_unverified");
+    }
+    if left() < SUBMIT_RETURN_BUDGET {
+        return withheld(detail, "deadline");
+    }
+    if dispatch_allowed.is_some_and(|allowed| !allowed()) {
+        return RunnerControlOutcome::ScopeInterrupted;
+    }
+    let mark = w.last_post();
+    // Answer before the action's own deadline, so the caller learns that it was
+    // Return, not the text, that is uncertain.
+    let budget = left().saturating_sub(std::time::Duration::from_millis(250));
+    let pressed = match tokio::time::timeout(budget, w.named_key("return")).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("return key was not acknowledged in time")),
+    };
+    let Err(error) = pressed else {
+        note_submit(detail, "acknowledged", "focused_field_verified");
+        return RunnerControlOutcome::Applied;
+    };
+    let unsent = w.last_post() == mark;
+    let outcome = runner_failure_outcome(w, actionable, &error, "text submit", detail);
+    if unsent || outcome == RunnerControlOutcome::RunnerRejected {
+        return withheld(detail, "return_not_sent");
+    }
+    note_submit(detail, "uncertain", "return_not_acknowledged");
+    RunnerControlOutcome::SubmitIncomplete(SubmitStop::ReturnUncertain)
+}
+
 fn is_input_continuation(action: &serde_json::Value) -> bool {
     action.get("type").and_then(serde_json::Value::as_str) == Some("text")
         && action.get("continue_token").is_some()
@@ -12776,6 +12927,12 @@ fn validate_text_request(
         return Err("text needs a string up to 20000 characters, optional bool clear, and optional budget_ms from 6000 to 15000");
     }
     let text = action["text"].as_str().unwrap();
+    match action.get("submit") {
+        None | Some(serde_json::Value::Bool(false)) => {}
+        Some(serde_json::Value::Bool(true)) if !text.is_empty() && !text.contains(['\n', '\r']) => {}
+        Some(serde_json::Value::Bool(true)) => return Err("submit needs one line of non-empty text; a line break may submit by itself, and key return alone presses Return"),
+        Some(_) => return Err("submit must be true or false"),
+    }
     if action
         .get("budget_ms")
         .and_then(serde_json::Value::as_u64)
@@ -12814,6 +12971,9 @@ fn text_partial_with_detail(
             return body;
         };
         object.remove("partial_text_receipt");
+        if let Some(submit) = object.remove("submit") {
+            body["submit"] = submit;
+        }
         if let Some(token) = object.remove("continue_token").filter(|_| uncertain == 0) {
             body["continue_token"] = token;
             body["continuation_safe"] = true.into();
@@ -13317,7 +13477,14 @@ async fn direct_agent_action(
                 budget_ms: pending.as_ref().map(|pending| pending.budget_ms).or_else(|| value.get("budget_ms").and_then(serde_json::Value::as_u64)),
                 scope: input_scope,
             };
+            let submit = pending.is_none() && value.get("submit").and_then(serde_json::Value::as_bool) == Some(true);
+            let cleared = plan.clear;
+            let mark = w.last_post();
             let outcome = type_text_chunked(w, actionable, text, plan, deadline, detail, dispatch_allowed).await;
+            if submit {
+                let anything_sent = w.last_post() != mark;
+                return submit_typed_text(w, actionable, text, cleared, outcome, anything_sent, deadline, detail, dispatch_allowed).await;
+            }
             if pending.is_some() {
                 if let RunnerControlOutcome::TextPartial { confirmed, uncertain } = outcome {
                     detail.get_or_insert_with(|| serde_json::json!({}))["partial_text_receipt"] = text_partial_body(&serde_json::json!({"text":text}), confirmed, uncertain);
@@ -15945,7 +16112,7 @@ async fn agent_actions_scoped(
                         "characters_uncertain",
                         "characters_total",
                         "remaining_text",
-                        "hint", "continue_token", "continuation_safe", "continuation_expires_in_ms", "detail",
+                        "hint", "continue_token", "continuation_safe", "continuation_expires_in_ms", "detail", "submit",
                     ] {
                         if let Some(value) = partial.get(key) { body[key] = value.clone(); }
                     }
@@ -16037,6 +16204,10 @@ async fn agent_actions_scoped(
                             "not_sent",
                             true,
                         ),
+                        RunnerControlOutcome::SubmitIncomplete(stop) => {
+                            let (status, error, outcome, _) = stop.report();
+                            (status, error, outcome, false)
+                        }
                         RunnerControlOutcome::HardwarePressUncertain =>
                             (StatusCode::BAD_GATEWAY, HARDWARE_UNCERTAIN, "unknown", false),
                         RunnerControlOutcome::ScopeInterrupted =>
@@ -16053,7 +16224,8 @@ async fn agent_actions_scoped(
                     if matches!(
                         outcome,
                         RunnerControlOutcome::Failed | RunnerControlOutcome::NotSent
-                    ) {
+                    ) || matches!(outcome, RunnerControlOutcome::SubmitIncomplete(stop) if stop.uncertain())
+                    {
                         mark_runner_read_path_unactionable(&state);
                     }
                     let mut body = agent_actions_failure_body(
@@ -16067,6 +16239,10 @@ async fn agent_actions_scoped(
                         None,
                     );
                     copy_app_lifecycle_receipt(&mut body, step_detail.as_ref());
+                    if let RunnerControlOutcome::SubmitIncomplete(stop) = outcome {
+                        body["hint"] = stop.report().3.into();
+                        copy_submit_receipt(&mut body, step_detail.as_ref());
+                    }
                     // The correction for a refused value (e.g. a pinch centre in the
                     // edge zone vs. fingers too close) is what the caller acts on.
                     if let RunnerControlOutcome::InvalidValue(hint) = &outcome {
@@ -16113,6 +16289,9 @@ async fn agent_actions_scoped(
                 }
                 if let Some(verification) = step_detail.as_ref().and_then(|detail| detail.get("verification")) {
                     receipt["verification"] = verification.clone();
+                }
+                if let Some(submit) = step_detail.as_ref().and_then(|detail| detail.get("submit")) {
+                    receipt["submit"] = submit.clone();
                 }
                 if let Some(replacement) = step_detail.as_ref().and_then(|detail| detail.get("replacement")) {
                     receipt["replacement"] = replacement.clone();
@@ -18939,6 +19118,9 @@ async fn agent_input_inner(
             if let Some(verification) = detail.as_ref().and_then(|detail| detail.get("verification")) {
                 blocks.push(("verification", verification.clone()));
             }
+            if let Some(submit) = detail.as_ref().and_then(|detail| detail.get("submit")) {
+                blocks.push(("submit", submit.clone()));
+            }
             if let Some(replacement) = detail.as_ref().and_then(|detail| detail.get("replacement")) {
                 blocks.push(("replacement", replacement.clone()));
             }
@@ -19042,6 +19224,12 @@ async fn agent_input_inner(
                 )
                     .into_response(),
             )
+        }
+        RunnerControlOutcome::SubmitIncomplete(stop) => {
+            if stop.uncertain() {
+                mark_runner_read_path_unactionable(&state);
+            }
+            submit_incomplete_response(stop, detail.as_ref())
         }
         RunnerControlOutcome::RunnerRejected => runner_rejected_response(detail.as_ref()),
         RunnerControlOutcome::ScopeInterrupted => with_app_lifecycle_receipt(
@@ -34659,6 +34847,112 @@ mod tests {
                 assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3, "every chunk sent once");
             }
         });
+    }
+
+    #[test]
+    fn submit_presses_return_once_and_only_after_the_focused_field_holds_the_text() {
+        block(async {
+            use std::sync::atomic::Ordering::SeqCst;
+            use tower::ServiceExt;
+            const REJECTED: &str = r#"{"value":{"error":"invalid argument","message":"key refused; nothing was sent"}}"#;
+            const UNPROVEN: &str = r#"{"value":{"error":"unknown error","message":"text_unverified: original field value unavailable after typing; text outcome unknown; read before typing again"}}"#;
+            const SECURE: &str = r#"{"value":{"error":"invalid argument","message":"input_target_secure_field_requires_human; nothing was sent"}}"#;
+            // (case, submit, status, error, outcome, submit.reason, keys, returns)
+            let cases = [
+                ("ok", true, 200, None, None, Some("focused_field_verified"), 1, 1),
+                ("ok", false, 200, None, None, None, 1, 0),
+                ("no_proof", true, 409, Some("submit_withheld"), Some("partial"), Some("readback_unavailable"), 1, 0),
+                ("no_proof", false, 200, None, None, None, 1, 0),
+                ("focus_moved", true, 409, Some("submit_withheld"), Some("partial"), Some("focused_field_unverified"), 1, 0),
+                ("unreadable", true, 502, Some("submit_withheld"), Some("unknown"), Some("text_outcome_unknown"), 1, 0),
+                ("return_refused", true, 409, Some("submit_withheld"), Some("partial"), Some("return_not_sent"), 1, 1),
+                ("return_lost", true, 502, Some("submit_uncertain"), Some("unknown"), Some("return_not_acknowledged"), 1, 1),
+                ("secure", true, 409, Some("secure_field_use_set_value"), Some("not_sent"), None, 0, 0),
+            ];
+            for (batch, case) in [false, true].into_iter().flat_map(|batch| cases.iter().map(move |case| (batch, *case))) {
+                let (name, submit, status, error, outcome, reason, want_keys, want_returns) = case;
+                let keys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let returns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let (seen_keys, seen_returns) = (keys.clone(), returns.clone());
+                let runner = MockRunner::start(move |request| {
+                    let refuse = |status: &str, body: &str| format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    if request.starts_with("POST /session ") {
+                        return r#"{"value":{"sessionId":"SESSION","capabilities":{"ipu:guardedInput":true,"ipu:valueRead":true}}}"#.into();
+                    }
+                    if request.contains("/wda/input-target") {
+                        return if name == "secure" { refuse("400 Bad Request", SECURE) }
+                            else { r#"{"value":{"token":"focused-field"}}"#.into() };
+                    }
+                    if request.contains("/element/focused-field/value") {
+                        let text = if name == "focus_moved" { "" } else { "hello" };
+                        return serde_json::json!({"value":{"value":text,"source":"ax_value_attribute",
+                            "utf16_length":text.len(),"returned_utf16_length":text.len(),"limit_utf16":65536,
+                            "complete":true,"truncated":false}}).to_string();
+                    }
+                    if request.contains("/wda/keys") {
+                        seen_keys.fetch_add(1, SeqCst);
+                        return match name {
+                            "no_proof" => r#"{"value":null}"#.into(),
+                            "unreadable" => refuse("500 Internal Server Error", UNPROVEN),
+                            _ => r#"{"value":{"verified":true}}"#.into(),
+                        };
+                    }
+                    if request.contains("/actions") {
+                        seen_returns.fetch_add(1, SeqCst);
+                        return match name {
+                            "return_refused" => refuse("400 Bad Request", REJECTED),
+                            "return_lost" => refuse("500 Internal Server Error", r#"{"value":{"error":"unknown error","message":"synthesis failed"}}"#),
+                            _ => r#"{"value":null}"#.into(),
+                        };
+                    }
+                    healthy_runner_responder(request)
+                });
+                let state = readiness_state_with_runner(runner.base());
+                state.runner_actionable.store(true, std::sync::atomic::Ordering::Release);
+                let mut action = serde_json::json!({"type":"text","text":"hello"});
+                if submit { action["submit"] = true.into(); }
+                let (path, body) = if batch {
+                    ("/agent/actions", serde_json::json!({"steps":[{"kind":"action","action":action}]}))
+                } else { ("/agent/input", action) };
+                let response = router(state).oneshot(axum::http::Request::builder().method("POST").uri(path)
+                    .header("x-phone-control", "1").header("x-phone-owner", "submit-test")
+                    .body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                let got = response.status().as_u16();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let at = format!("{name} submit={submit} batch={batch}: {value}");
+                assert_eq!(got, status, "{at}");
+                assert_eq!(value.get("error").and_then(serde_json::Value::as_str), error, "{at}");
+                if let Some(outcome) = outcome { assert_eq!(value["outcome"], outcome, "{at}"); }
+                let receipt = if batch && error.is_none() { &value["steps"][0] } else { &value };
+                assert_eq!(receipt["submit"]["reason"].as_str(), reason, "{at}");
+                if matches!(error, Some("submit_withheld" | "submit_uncertain")) {
+                    assert_eq!(value["retry_safe"], false, "{at}");
+                    assert!(value["hint"].as_str().unwrap().contains("send key return"), "{at}");
+                }
+                assert_eq!(keys.load(SeqCst), want_keys, "text sent once: {at}");
+                assert_eq!(returns.load(SeqCst), want_returns, "{at}");
+            }
+        });
+    }
+
+    #[test]
+    fn submit_needs_one_line_of_text_and_a_boolean() {
+        let check = |value: serde_json::Value| validate_text_request(value.as_object().unwrap());
+        assert!(check(serde_json::json!({"type":"text","text":"a","submit":true})).is_ok());
+        assert!(check(serde_json::json!({"type":"text","text":"a\nb","submit":false})).is_ok());
+        for bad in [
+            serde_json::json!({"type":"text","text":"","submit":true}),
+            serde_json::json!({"type":"text","text":"a\n","submit":true}),
+            serde_json::json!({"type":"text","text":"a","submit":"yes"}),
+            serde_json::json!({"type":"text","continue_token":"a".repeat(64),"submit":true}),
+        ] {
+            assert!(check(bad.clone()).is_err(), "{bad}");
+        }
+        for stop in [SubmitStop::Withheld, SubmitStop::TextUnknown, SubmitStop::ReturnUncertain] {
+            assert!(stop.report().3.chars().count() <= 320, "the MCP text cuts longer hints");
+        }
     }
 
     #[test]
