@@ -446,6 +446,11 @@ IPHONE_USE_TOKEN=… "$MCP" flow run health/export-all-zh-cn --artifacts-dir ./r
 `coverage:unknown` 表示提供端没有确认完整性；足够的确定匹配仍可证明存在，但不能
 证明数量不足。负条件需要新版 Native 完整性标记，所选实例的 Runner 也需更新。
 
+几行里有同名按钮时，用 `within` 限定范围：
+`{"label":"删除","within":{"kind":"Cell","label":"张三"}}` 只匹配这一行里面的按钮。
+如果有多个元素符合 `within`，不会点击，返回 `container_ambiguous`。
+`value_contains` 匹配 value 的一部分，规则和 `label_contains` 相同。
+
 标签有动态部分时，可以用 `label_contains:"下载"`，并与 identifier、kind 等条件
 一起匹配。它是区分大小写的字面子串，长度为 1–1000 个字符；定位字符串不接受 NUL。
 树等待的 `timeout_ms:0` 表示最多用 500ms 做一次观察，不轮询，不做可选探测或读取重试，

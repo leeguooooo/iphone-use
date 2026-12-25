@@ -14,6 +14,7 @@ pub mod env;
 pub mod progress;
 pub mod runner_auth;
 pub mod value_read;
+pub mod container_locator;
 pub mod element_selector;
 pub mod wait_selector;
 pub mod match_ordinal;

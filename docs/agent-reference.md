@@ -487,7 +487,7 @@ Coordinates are normalized `[0,1]` (`0,0` top-left).
 // two look-alikes nothing tells apart → ambiguous. Either way nothing is sent: read again.
 // When it does act on a changed screen, the result carries "rebound":{"from":3,"to":4} (old index → live index).
 {"type":"tap","label":"新备忘录"}                         // exact, unique; add "kind":"Button" if a StaticText shares it
-{"type":"tap_locator","locator":{"identifier":"save"}}  // label/identifier/kind/value/focused/enabled/visible
+{"type":"tap_locator","locator":{"identifier":"save"}}  // label/identifier/kind/value/focused/enabled/visible, label_contains/value_contains, within
 {"type":"tap","x":0.5,"y":0.3}                          // last resort
 {"type":"text","text":"Health"}                         // into the FOCUSED field; up to 20000 chars (see long text below)
 {"type":"text","text":"Health","submit":true}           // then Return, once, only if the focused field reads back as the text (see type and submit below)
@@ -820,6 +820,18 @@ is no longer cached). The action result and the observation are separate facts:
 - Locators also accept `label_contains`: a case-sensitive literal substring,
   ANDed with label, identifier, kind, value and state fields. The fragment must
   have 1–1000 characters. NUL is refused in locator strings before execution.
+- `value_contains` does the same for the value. A password field, a truncated
+  value or an unreadable one never proves a match.
+- `within` limits a locator to the inside of one element:
+  `{"label":"Delete","within":{"kind":"Cell","label":"Alice"}}`. It takes
+  `label`, `label_contains`, `identifier` and `kind`, cannot be nested, and
+  needs another condition beside it. If several elements match `within`, a tap
+  answers `409 container_ambiguous` and sends nothing; the first is never
+  chosen. A container that is not on the screen counts as target not found, so
+  `if_present` skips the tap and an `absent` wait is met. Wait observations add
+  `within` (`found`, `not_found`, `ambiguous`, `unproven`) to the counts; an
+  ambiguous or unproven container meets neither `present` nor `absent`. Proving
+  the container unique needs a complete tree (`coverage:"complete"`).
 - Wait locators additionally accept `index:0..199` (default0), selecting an
   ordinal among matching rows, not a snapshot element index. `index:2` means
   presence requires at least3 known matching rows; absence requires proving
@@ -1604,7 +1616,10 @@ Read the whole screen when you do not.
 for example `{"kind":"Button","identifier":"save.primary","enabled":true}`.
 HTTP callers pass the same object as URL-encoded JSON in `?selector=`.
 Fields combine with AND: exact `kind`, `identifier`, `label`, `value`, boolean
-`enabled`, and case-sensitive `label_contains`. Exact values preserve whitespace
+`enabled`, case-sensitive `label_contains` and `value_contains`, and `within`
+(see the locator notes above). If several elements match `within`, the read answers
+`409 container_ambiguous`; an incomplete read answers `409 container_unproven`.
+Neither returns rows. `filter.within` is `found` or `not_found`. Exact values preserve whitespace
 and newlines; an empty `value` matches a present empty value, not a missing one.
 Known truncated value previews cannot match an exact value filter; use
 `phone_read_value` to inspect bounded full values.
@@ -1899,7 +1914,8 @@ listed in `missing_outputs`.
 }
 ```
 
-`locator` matches like `tap_locator`; `label_contains` narrows by substring;
+`locator` matches like `tap_locator`, without `value_contains` and `within`;
+`label_contains` narrows by substring;
 `field` is `value` or `label` (default: value when present); `type: number`
 takes the first number in the text (`8,532 步` → 8532); `all` returns every
 match. End the flow with a `wait_for` on the screen the outputs live on.

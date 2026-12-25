@@ -1047,15 +1047,17 @@ const DIAGNOSIS_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
 const MAX_CANDIDATES: usize = 5;
 
 /// Locator fields the daemon matches on, in the order a reader scans them.
-const LOCATOR_FIELDS: [&str; 8] = [
+const LOCATOR_FIELDS: [&str; 10] = [
     "label",
     "label_contains",
     "identifier",
     "kind",
     "value",
+    "value_contains",
     "focused",
     "enabled",
     "visible",
+    "within",
 ];
 
 /// The locator a failed step was looking for, if it had one.
@@ -1158,7 +1160,7 @@ fn candidate_basis(row: &serde_json::Value, locator: &serde_json::Value) -> Cand
         // Only an explicit boolean can prove a boolean locator constraint.
         let boolean_unknown = matches!(key.as_str(), "enabled" | "visible" | "focused")
             && row.get(key).and_then(serde_json::Value::as_bool).is_none();
-        let value_unknown = key == "value"
+        let value_unknown = matches!(key.as_str(), "value" | "value_contains")
             && (row
                 .get("kind")
                 .and_then(serde_json::Value::as_str)
@@ -1182,16 +1184,17 @@ fn candidate_basis(row: &serde_json::Value, locator: &serde_json::Value) -> Cand
                     .and_then(serde_json::Value::as_str)
                     .is_none()
                     && row.get("value_known") != Some(&serde_json::Value::Bool(true))));
-        if boolean_unknown || value_unknown {
+        // A row does not say which containers it is inside.
+        if boolean_unknown || value_unknown || key == "within" {
             basis.unproven.push(key.clone());
-        } else if (key == "label_contains"
-            && row
-                .get("label")
+        } else if match key.strip_suffix("_contains") {
+            Some(field) => row
+                .get(field)
                 .and_then(serde_json::Value::as_str)
                 .zip(expected.as_str())
-                .is_some_and(|(label, fragment)| label.contains(fragment)))
-            || (key != "label_contains" && row.get(key) == Some(expected))
-        {
+                .is_some_and(|(text, fragment)| text.contains(fragment)),
+            None => row.get(key) == Some(expected),
+        } {
             basis.matched.push(key.clone());
         } else {
             basis.differed.push(key.clone());

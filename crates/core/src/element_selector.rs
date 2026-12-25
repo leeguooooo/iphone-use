@@ -40,6 +40,9 @@ pub struct ElementSelector {
     /// An empty string matches a present empty value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// Case-sensitive literal substring of the exposed value; unknown wherever `value` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_contains: Option<String>,
     /// Whether the snapshot supplies a string value, including empty or truncated
     /// strings. False matches an omitted/null non-secure snapshot value, not an App's
     /// null AX value. Protected SecureTextField rows match neither boolean.
@@ -48,7 +51,15 @@ pub struct ElementSelector {
     /// Exact enabled state. A missing state never matches either boolean.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// Only rows inside the one element these conditions match. Several matching
+    /// containers are an error, never the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<crate::container_locator::ContainerLocator>,
 }
+
+/// Row field the reader of the tree sets for `within`: whether the row is
+/// inside the container. Ancestry is not part of a row's public form.
+pub const WITHIN_MATCH: &str = "within_match";
 
 impl<'de> Deserialize<'de> for ElementSelector {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -70,8 +81,10 @@ impl<'de> Deserialize<'de> for ElementSelector {
                     "label",
                     "label_contains",
                     "value",
+                    "value_contains",
                     "value_present",
                     "enabled",
+                    "within",
                 ];
                 let mut fields = serde_json::Map::new();
                 while let Some((key, value)) = map.next_entry::<String, Value>()? {
@@ -101,8 +114,10 @@ impl<'de> Deserialize<'de> for ElementSelector {
                     label: take(&mut fields, "label")?,
                     label_contains: take(&mut fields, "label_contains")?,
                     value: take(&mut fields, "value")?,
+                    value_contains: take(&mut fields, "value_contains")?,
                     value_present: take(&mut fields, "value_present")?,
                     enabled: take(&mut fields, "enabled")?,
+                    within: take(&mut fields, "within")?,
                 })
             }
         }
@@ -118,13 +133,17 @@ impl ElementSelector {
             && self.label.is_none()
             && self.label_contains.is_none()
             && self.value.is_none()
+            && self.value_contains.is_none()
             && self.value_present.is_none()
             && self.enabled.is_none()
         {
-            return Err("selector needs at least one field: kind, identifier, name, label, label_contains, value, value_present or enabled");
+            return Err("selector needs at least one field: kind, identifier, name, label, label_contains, value, value_contains, value_present or enabled");
         }
-        if self.value.is_some() && self.value_present == Some(false) {
-            return Err("value cannot be combined with value_present:false");
+        if (self.value.is_some() || self.value_contains.is_some()) && self.value_present == Some(false) {
+            return Err("value and value_contains cannot be combined with value_present:false");
+        }
+        if self.within.as_ref().is_some_and(|within| !within.is_valid()) {
+            return Err("within needs label, label_contains, identifier or kind, each 1 to 1000 characters");
         }
         for text in [
             &self.kind,
@@ -133,6 +152,7 @@ impl ElementSelector {
             &self.label,
             &self.label_contains,
             &self.value,
+            &self.value_contains,
         ]
         .into_iter()
         .flatten()
@@ -141,8 +161,8 @@ impl ElementSelector {
                 return Err("each selector string is at most 1000 characters");
             }
         }
-        if self.identifier.as_deref() == Some("") || self.name.as_deref() == Some("") || self.label_contains.as_deref() == Some("") {
-            return Err("identifier, name and label_contains must be non-empty when supplied");
+        if self.identifier.as_deref() == Some("") || self.name.as_deref() == Some("") || self.label_contains.as_deref() == Some("") || self.value_contains.as_deref() == Some("") {
+            return Err("identifier, name, label_contains and value_contains must be non-empty when supplied");
         }
         if let Some(kind) = &self.kind {
             let kind = kind.strip_prefix("XCUIElementType").unwrap_or(kind);
@@ -183,6 +203,20 @@ impl ElementSelector {
                 unknown = true;
             } else if !exact("value",Some(expected)) { return Some(false); }
         }
+        if let Some(expected) = self.value_contains.as_deref() {
+            if unavailable || secure || truncated || malformed_value {
+                unknown = true;
+            } else if !row.get("value").and_then(Value::as_str).is_some_and(|value| value.contains(expected)) {
+                return Some(false);
+            }
+        }
+        if self.within.is_some() {
+            match row.get(WITHIN_MATCH).and_then(Value::as_bool) {
+                Some(true) => {}
+                Some(false) => return Some(false),
+                None => unknown = true,
+            }
+        }
         if let Some(expected) = self.value_present {
             if unavailable || secure { unknown = true; }
             else {
@@ -212,6 +246,29 @@ impl ElementSelector {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn value_contains_and_within_never_match_what_the_row_does_not_prove() {
+        let selector = |value| serde_json::from_value::<ElementSelector>(value).unwrap();
+        let contains = selector(json!({"value_contains":"50%"}));
+        assert!(contains.validate().is_ok());
+        assert_eq!(contains.assess(&json!({"value":"about 50% done"})), Some(true));
+        for no in [json!({"value":"49%"}), json!({"label":"50%"}), json!({"value":""})] {
+            assert_eq!(contains.assess(&no), Some(false), "{no}");
+        }
+        for unknown in [json!({"value":"50%","value_truncated":true}), json!({"kind":"SecureTextField","value":"50%"}), json!({"snapshot_value_unavailable":true})] {
+            assert_eq!(contains.assess(&unknown), None, "{unknown}");
+        }
+        let inside = selector(json!({"kind":"Button","within":{"kind":"Cell","label":"Alice"}}));
+        assert!(inside.validate().is_ok());
+        assert_eq!(inside.assess(&json!({"kind":"Button","within_match":true})), Some(true));
+        assert_eq!(inside.assess(&json!({"kind":"Button","within_match":false})), Some(false));
+        assert_eq!(inside.assess(&json!({"kind":"Button"})), None);
+        for bad in [json!({"within":{"kind":"Cell"}}), json!({"kind":"Button","within":{}}), json!({"value_contains":""}),
+            json!({"value_contains":"a","value_present":false})] {
+            assert!(selector(bad.clone()).validate().is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn ordinal_requires_criteria_and_strict_nonnullable_bounded_index() {

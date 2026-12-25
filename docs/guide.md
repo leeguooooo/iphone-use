@@ -769,6 +769,12 @@ locators reject it. `present_counts` / `absent_counts` expose the evidence.
 known witnesses still prove presence, but shortage stays unproven. Negative
 checks need the new Native completeness marker, including an updated Runner.
 
+When several rows carry the same button, add `within`:
+`{"label":"Delete","within":{"kind":"Cell","label":"Alice"}}` matches only inside
+that cell. If more than one element matches `within`, nothing is tapped and the
+answer is `container_ambiguous`. `value_contains` matches part of the value the
+way `label_contains` matches part of the label.
+
 For a changing label, a locator can use `label_contains:"Download"` together
 with its other fields. Matching is literal and case-sensitive; the fragment
 must have 1–1000 characters, and NUL is refused in locator strings.
