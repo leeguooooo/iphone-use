@@ -414,6 +414,8 @@ static BOOL IPURUseRequestCache(void)
   return element;
 }
 
+static CGSize IPURSnapshotFrameSize(id snapshot);
+
 + (nullable id)foregroundApplicationElementWithProbePoint:(CGPoint)probePoint pid:(int *)pid
 {
   return [self foregroundApplicationElementWithProbe:^CGPoint { return probePoint; } pid:pid];
@@ -524,6 +526,52 @@ static BOOL IPURUseRequestCache(void)
       } else {
         [diagnostic appendFormat:@" portrait_retry:%lu/%lu(%@)", (unsigned long)matching,
           (unsigned long)tested, matching >= 5 ? @"geometry_changed" : @"no_majority"];
+      }
+    }
+  }
+  // A foldable (iPhone Duo, issue #447) draws on its inner display while the hit test seems to
+  // answer only inside the cover display: every point beyond that rectangle misses, so no app can
+  // reach five votes. Retry only when another root really has such a size, the misses are exactly
+  // the points outside it and all hits agree on one active app. Require a fresh majority there.
+  if (chosen == nil && hits.count == 9 && votes.count == 1 && candidates[votes.allKeys.firstObject] != nil
+      && ![diagnostic containsString:@"_majority"] && ![diagnostic containsString:@"geometry_changed"]) {
+    NSNumber *candidate = votes.allKeys.firstObject;
+    CGSize clip = CGSizeZero;
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1.5;
+    for (id element in candidates.allValues) {
+      if (NSProcessInfo.processInfo.systemUptime >= deadline) break;
+      CGSize root = IPURSnapshotFrameSize([self requestSnapshotForElement:element maxDepth:1 maxNodes:1 error:NULL]);
+      for (int turned = 0; turned < 2; turned++) {
+        CGSize size = turned ? CGSizeMake(root.height, root.width) : root;
+        if (size.width <= 0 || size.width * size.height <= clip.width * clip.height) continue;
+        BOOL matches = YES;
+        for (NSUInteger i = 0; i < 9 && matches; i++) {
+          BOOL outside = center.x * factors[i][0] >= size.width || center.y * factors[i][1] >= size.height;
+          matches = outside == (hits[i] == NSNull.null);
+        }
+        if (matches) clip = size;
+      }
+    }
+    if (clip.width <= 0) {
+      [diagnostic appendString:@" clip_retry:skipped(no_matching_root)"];
+    } else {
+      NSUInteger matching = 0, tested = 0;
+      while (matching < 5 && matching + (9 - tested) >= 5) {
+        NSUInteger i = tested++;
+        CGPoint point = CGPointMake(clip.width / 2 * factors[i][0], clip.height / 2 * factors[i][1]);
+        NSError *error = nil;
+        id hit = nil;
+        @try {
+          hit = ((IPURMsgSendHitTestSnapshot)objc_msgSend)(axClient, hitTest, nil, point, &error);
+        } @catch (__unused NSException *exception) { hit = nil; }
+        if (!error && [self pidForAXElement:hit] == candidate.intValue) matching++;
+      }
+      if (matching >= 5 && CGPointEqualToPoint(probe(), center)) {
+        chosen = candidates[candidate];
+        chosenPID = candidate.intValue;
+      } else {
+        [diagnostic appendFormat:@" clip_retry:%.0fx%.0f:%lu/%lu(%@)", clip.width, clip.height,
+          (unsigned long)matching, (unsigned long)tested, matching >= 5 ? @"geometry_changed" : @"no_majority"];
       }
     }
   }

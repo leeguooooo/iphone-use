@@ -68,6 +68,9 @@ static NSInteger snapshotCalls;
 static BOOL slowSnapshot;
 static NSString *snapshotError;
 static NSNumber *hitIdentity;
+// A foldable: the screen's centre, and the rectangle the hit test answers in.
+static CGPoint foldCenter;
+static CGSize foldAnswers;
 @interface HitClient : NSObject
 - (id)accessibilityElementForElementAtPoint:(CGPoint)point error:(NSError **)error;
 - (id)hitTestElement:(id)unused withPoint:(CGPoint)point error:(NSError **)error;
@@ -81,6 +84,11 @@ static NSNumber *hitIdentity;
   if (hitThrows) @throw [NSException exceptionWithName:@"synthetic" reason:nil userInfo:nil];
   if (hitErrors && error) *error = [NSError errorWithDomain:@"synthetic" code:1 userInfo:nil];
   if (point.x <= 0 || point.y <= 0) abort();
+  if (foldCenter.x > 0) {
+    if (point.x >= foldCenter.x * 2 || point.y >= foldCenter.y * 2) abort();
+    if (point.x >= foldAnswers.width || point.y >= foldAnswers.height) return nil;
+    return @{@"pid":index < hits.count ? hits[index] : hits.lastObject};
+  }
   if (landscape) {
     if (index < 9) {
       if (point.x >= 874 || point.y >= 402) abort();
@@ -109,6 +117,8 @@ program += r'''
 program += block(source, "static unsigned long long IPURMainDisplayID(void)\n{") + "\n"
 program += cache + "\n"
 program += block(source, "static id IPURKVC(id snapshot, NSString *key)\n{") + "\n"
+program += (ROOT / "runner/IPhoneUseRunner/IPhoneUseRunnerUITests/IPURGeometry.h").read_text().replace("#pragma once", "") + "\n"
+program += block(source, "static CGSize IPURSnapshotFrameSize(id snapshot)\n{") + "\n"
 program += block(source, "static NSDictionary *IPURHostedHitOwners(") + "\n"
 program += block(source, "static BOOL IPURUseRequestCache(void)")
 program += r'''
@@ -131,7 +141,7 @@ static id root(int pid) { return @{@"pid":@(pid)}; }
 static void reset(NSArray *roots, NSArray *owners) {
   [IPURBridge setRequestCacheEnabled:NO];
   [IPURBridge forgetHostedOwners];
-  landscape=NO; rotateDuringRetry=NO;
+  landscape=NO; rotateDuringRetry=NO; foldCenter=CGPointZero;
   active=roots; hits=owners; client=[HitClient new]; systemRoot=root(1);
   calls=0;probes=0;hitErrors=NO;hitThrows=NO;slowSnapshot=NO;snapshotError=nil;hitIdentity=nil;snapshotCalls=0;
   NSMutableDictionary *trees=[NSMutableDictionary dictionary];
@@ -146,6 +156,7 @@ static void expect(int wanted, NSInteger bound) {
   int pid=999;
   id chosen=[IPURBridge foregroundApplicationElementWithProbe:^CGPoint{
     probes++;
+    if (foldCenter.x > 0) return rotateDuringRetry && probes > 1 ? CGPointMake(1,1) : foldCenter;
     if (landscape && !(rotateDuringRetry && probes > 1)) return CGPointMake(437,201);
     return CGPointMake(195,422);
   } pid:&pid];
@@ -178,6 +189,29 @@ int main(void) { @autoreleasepool {
   check([[IPURBridge lastForegroundDiagnostic] containsString:@"portrait_retry:skipped(pattern)"],@"misplaced misses never trigger a retry");
   reset(@[root(77)],clipped);landscape=YES;expect(0,9);
   check([[IPURBridge lastForegroundDiagnostic] containsString:@"portrait_retry:skipped(hosted)"],@"unknown hosted PID is not an active candidate");
+  // iPhone Duo, inner display open: only points inside the 466x678 cover rectangle are answered.
+  id (^framed)(int, CGFloat, CGFloat) = ^id(int pid, CGFloat w, CGFloat h) {
+    CGRect frame = CGRectMake(0,0,w,h);
+    return @{@"accessibilityElement":root(pid),@"children":@[],
+             @"frame":[NSValue valueWithBytes:&frame objCType:@encode(CGRect)]};
+  };
+  void (^fold)(CGFloat, CGFloat, NSArray *) = ^(CGFloat w, CGFloat h, NSArray *owners) {
+    reset(@[root(42)],owners);foldCenter=CGPointMake(w/2,h/2);foldAnswers=CGSizeMake(466,678);
+    snapshots=@{@42:framed(42,w,h),@1:framed(1,466,678)};
+  };
+  fold(669,951,@[@42]);expect(42,14);check(calls==14,@"portrait: 4 of 9, then five in the answering rectangle");
+  fold(951,669,@[@42]);expect(42,14);check(calls==14,@"landscape: 3 of 9, then five in the answering rectangle");
+  fold(951,669,@[@42]);snapshots=@{@42:framed(42,951,669),@1:framed(1,678,466)};expect(42,14);
+  fold(669,951,@[@42]);snapshots=@{@42:framed(42,669,951),@1:framed(1,669,951)};expect(0,9);
+  check([[IPURBridge lastForegroundDiagnostic] containsString:@"clip_retry:skipped(no_matching_root)"],@"no root of that size: still unproven");
+  fold(669,951,@[@42]);snapshots=@{@42:framed(42,669,951),@1:framed(1,300,300)};expect(0,9);
+  fold(669,951,@[@42,@42,@42,@42,@42,@42,@42,@42,@42,@77]);expect(0,14);
+  check([[IPURBridge lastForegroundDiagnostic] containsString:@"clip_retry:466x678:0/5(no_majority)"],@"another owner in the retry is no proof");
+  fold(669,951,@[@42,@77]);expect(0,9);
+  check(![[IPURBridge lastForegroundDiagnostic] containsString:@"clip_retry"],@"two owners never trigger a retry");
+  fold(669,951,@[@77]);expect(0,9);
+  fold(669,951,@[@42]);rotateDuringRetry=YES;expect(0,14);
+  check([[IPURBridge lastForegroundDiagnostic] containsString:@"(geometry_changed)"],@"folding during the retry discards it");
   reset(@[root(42)],@[@42,@42,@42]);expect(42,3);check(calls==3,@"sole app is proven at three points");
   reset(@[root(77),root(42)],@[@77,@42,@42,@42,@42,@42,@42,@42,@42]);expect(42,9);
   reset(@[root(42),root(77)],@[@77,@42,@42,@42,@42,@42,@42,@42,@42]);expect(42,9);
