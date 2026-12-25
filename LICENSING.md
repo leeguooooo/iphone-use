@@ -29,7 +29,7 @@ In particular:
 - Portions of the Jev integration are adapted from Browser Use's jev-ultrafast
   under MIT. Its complete notice remains in
   [crates/mcp/src/jev.rs](crates/mcp/src/jev.rs).
-- The idevice dependency used by legacy-launch retains its upstream MIT license.
+- The idevice dependency used by legacy-launch and direct-probe retains its upstream MIT license.
   Other dependencies retain their respective upstream licenses.
 
 When distributing binaries that incorporate third-party material, include the
