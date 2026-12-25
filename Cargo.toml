@@ -6,6 +6,7 @@ members = [
     "crates/server",
     "crates/mcp",
     "crates/legacy-launch",
+    "crates/direct-probe",
     "crates/ios-embed",
     "crates/browser-session",
 ]

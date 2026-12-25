@@ -247,6 +247,10 @@ jobs:
           set -euo pipefail
           cargo test -p legacy-launch --locked
 
+      - name: cargo test -p direct-probe
+        timeout-minutes: 15
+        run: cargo test -p direct-probe --locked
+
       - name: Build the MCP binary
         shell: bash
         run: |

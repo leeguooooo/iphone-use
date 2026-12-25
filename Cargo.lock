@@ -658,6 +658,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "direct-probe"
+version = "0.0.0"
+dependencies = [
+ "idevice",
+ "plist",
+ "tokio",
+]
+
+[[package]]
 name = "dispatch2"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
