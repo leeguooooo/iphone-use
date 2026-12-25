@@ -1030,6 +1030,40 @@ fn reconnect_stage(s: &crate::types::StatusResponse) -> &str {
         .or(s.device_state.as_deref()).unwrap_or("connecting")
 }
 
+/// The stage with what setup says it is doing, for a person watching.
+fn reconnect_stage_detail(s: &crate::types::StatusResponse) -> String {
+    let stage = reconnect_stage(s);
+    match s.setup_message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        Some(message) if !matches!(stage, "ready" | "connecting") => format!("{stage}: {message}"),
+        _ => stage.to_owned(),
+    }
+}
+
+/// Close the observed stages: each lasted until the next one was seen, the
+/// last until the wait ended.
+fn with_stage_durations(mut stages: Vec<serde_json::Value>, total_ms: u64) -> Vec<serde_json::Value> {
+    let starts: Vec<u64> = stages.iter().map(|s| s["at_ms"].as_u64().unwrap_or(0)).collect();
+    for (index, stage) in stages.iter_mut().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(total_ms);
+        stage["ms"] = end.saturating_sub(starts[index]).into();
+    }
+    stages
+}
+
+/// "building 55 s, launching 66 s": the stages worth a second or more.
+fn slow_stages(stages: &serde_json::Value) -> String {
+    stages
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["phase"] != "ready")
+        .filter_map(|s| Some((s["phase"].as_str()?, s["ms"].as_u64()? / 1000)))
+        .filter(|(_, secs)| *secs > 0)
+        .map(|(phase, secs)| format!("{phase} {secs} s"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 async fn report_reconnect(ctx: Option<&McpContext>, elapsed: std::time::Duration, stage: &str) {
     let Some(ctx) = ctx else { return };
     let Some(token) = ctx.meta.get_progress_token() else { return };
@@ -1593,9 +1627,11 @@ impl PhoneHandler {
         let wait = self.wait_until_drivable(started, RECONNECT_ON_USE_BUDGET, Some(ctx)).await;
         if wait.outcome == "drivable" {
             self.note_usable(true);
+            let stages = slow_stages(&wait.json["observed_phases"]);
             return Ok(Some(format!(
-                "the phone was released after the last task; brought it back for this call in {} s",
-                wait.json["waited_secs"]
+                "the phone was released after the last task; brought it back for this call in {} s{}",
+                wait.json["waited_secs"],
+                if stages.is_empty() { String::new() } else { format!(" ({stages})") }
             )));
         }
         Err(reconnect_on_use_stopped(tool, &wait))
@@ -1640,12 +1676,12 @@ impl PhoneHandler {
                     let phase = reconnect_stage(&status);
                     let changed = phase != last_stage;
                     if changed && stages.len() < 32 {
-                        stages.push(serde_json::json!({"phase":phase,"at_ms":started.elapsed().as_millis()}));
+                        stages.push(serde_json::json!({"phase":phase,"at_ms":started.elapsed().as_millis() as u64}));
                     }
                     if changed || last_update.elapsed().as_secs() >= 5 {
                         last_stage = phase.to_owned();
                         last_update = tokio::time::Instant::now();
-                        report_reconnect(ctx, started.elapsed(), phase).await;
+                        report_reconnect(ctx, started.elapsed(), &reconnect_stage_detail(&status)).await;
                     }
                     last_status = Some(status);
                     last_error = None;
@@ -1687,7 +1723,7 @@ impl PhoneHandler {
             "outcome": outcome,
             "waited_secs": started.elapsed().as_secs(),
             "elapsed_ms": started.elapsed().as_millis(),
-            "observed_phases": stages,
+            "observed_phases": with_stage_durations(stages, started.elapsed().as_millis() as u64),
             "status": last_status.as_ref().map(reconnect_brief),
         });
         if let Some(error) = last_error {
@@ -8441,5 +8477,47 @@ mod tests {
         let (allow, warnings) = ToolProfile::parse(Some("phone_logs,phone_app_notes"));
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(listed_names(&allow), ["phone_app_notes", "phone_logs"]);
+    }
+}
+
+#[cfg(test)]
+mod reconnect_stage_tests {
+    use super::{reconnect_stage_detail, slow_stages, with_stage_durations};
+
+    #[test]
+    fn a_reconnect_says_how_long_each_stage_took() {
+        let stages = with_stage_durations(
+            vec![
+                serde_json::json!({"phase": "building", "at_ms": 400}),
+                serde_json::json!({"phase": "launching", "at_ms": 55_400}),
+                serde_json::json!({"phase": "ready", "at_ms": 121_900}),
+            ],
+            121_900,
+        );
+        assert_eq!(stages[0]["ms"], 55_000);
+        assert_eq!(stages[1]["ms"], 66_500);
+        assert_eq!(stages[2]["ms"], 0);
+        assert_eq!(slow_stages(&stages.into()), "building 55 s, launching 66 s");
+        assert_eq!(slow_stages(&serde_json::json!([])), "");
+    }
+
+    #[test]
+    fn reconnect_progress_says_what_setup_is_doing() {
+        let status = |body: serde_json::Value| -> crate::types::StatusResponse {
+            serde_json::from_value(body).unwrap()
+        };
+        assert_eq!(
+            reconnect_stage_detail(&status(serde_json::json!({
+                "ok": true, "drivable": false, "setup_phase": "building",
+                "setup_message": "building the device runner once after an upgrade (about 1-2 min)"
+            }))),
+            "building: building the device runner once after an upgrade (about 1-2 min)"
+        );
+        assert_eq!(
+            reconnect_stage_detail(&status(serde_json::json!({
+                "ok": true, "drivable": true, "setup_message": "ready"
+            }))),
+            "ready"
+        );
     }
 }

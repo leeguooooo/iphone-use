@@ -8050,6 +8050,34 @@ fn devicectl_uninstall(udid: Option<&str>, bundle: &str) -> Result<(), Devicectl
     }
 }
 
+/// CoreDevice's own limit or ours ran out: the first call after an idle
+/// period spends it bringing the connection up.
+#[cfg(target_os = "macos")]
+fn devicectl_timed_out(error: &DevicectlError) -> bool {
+    match error {
+        DevicectlError::Timeout => true,
+        DevicectlError::Failed(reason) => {
+            reason.contains("Command timeout of") && reason.contains("exceeded")
+        }
+        DevicectlError::TargetRequired(_) => false,
+    }
+}
+
+/// Run a read-only CoreDevice query, once more if it timed out (#563).
+/// Returns whether the second run was needed.
+#[cfg(target_os = "macos")]
+fn retry_read_on_timeout(
+    mut read: impl FnMut() -> Result<(), DevicectlError>,
+) -> Result<bool, DevicectlError> {
+    match read() {
+        Err(error) if devicectl_timed_out(&error) => {
+            tracing::info!("the installed-app read timed out; reading once more");
+            read().map(|()| true)
+        }
+        result => result.map(|()| false),
+    }
+}
+
 /// Installed-app inventory for `GET /agent/apps` (issue #76): `device info
 /// apps --include-all-apps` plus `device info details`, mapped onto the
 /// endpoint contract. Returns the resolved target alongside the body so the
@@ -8084,8 +8112,15 @@ fn devicectl_installed_apps(
             ))
         }
     };
-    run(&["device", "info", "apps", "--include-all-apps"], &apps_out)?;
-    let details_ok = !preflight && run(&["device", "info", "details"], &details_out).is_ok();
+    let list = || run(&["device", "info", "apps", "--include-all-apps"], &apps_out);
+    let retried = if preflight {
+        // A launch waits on this read: it has its own fallback.
+        list().map(|()| false)?
+    } else {
+        retry_read_on_timeout(list)?
+    };
+    // The device fields are optional; after a retry the caller waited enough.
+    let details_ok = !preflight && !retried && run(&["device", "info", "details"], &details_out).is_ok();
     let apps_json = std::fs::read_to_string(&apps_out)
         .map_err(|e| DevicectlError::Failed(format!("read devicectl apps output: {e}")))?;
     let details_json = details_ok
@@ -36952,5 +36987,35 @@ mod guarded_gesture_tests {
         assert!(validate_agent_actions(&bad_orientation).is_err());
         let ok = parse(serde_json::json!({"expect_app":"com.example.game","expect_orientation":"landscape","steps":[{"kind":"pause","ms":1}]}));
         assert!(validate_agent_actions(&ok).is_ok());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod inventory_retry_tests {
+    use super::{retry_read_on_timeout, DevicectlError};
+
+    fn run(mut replies: Vec<Result<(), DevicectlError>>) -> (Result<bool, DevicectlError>, usize) {
+        let mut calls = 0;
+        let result = retry_read_on_timeout(|| {
+            calls += 1;
+            replies.remove(0)
+        });
+        (result, calls)
+    }
+
+    #[test]
+    fn a_timed_out_app_list_is_read_once_more() {
+        // Hardware (#563): the first read of an idle phone, word for word.
+        let idle = || {
+            Err(DevicectlError::Failed(
+                "ERROR: Command timeout of 20.0 seconds exceeded".into(),
+            ))
+        };
+        assert!(matches!(run(vec![idle(), Ok(())]), (Ok(true), 2)));
+        assert!(matches!(run(vec![Err(DevicectlError::Timeout), Ok(())]), (Ok(true), 2)));
+        assert!(matches!(run(vec![idle(), idle()]), (Err(_), 2)), "never a third read");
+        assert!(matches!(run(vec![Ok(())]), (Ok(false), 1)));
+        let refused = Err(DevicectlError::Failed("The device is not paired".into()));
+        assert!(matches!(run(vec![refused]), (Err(_), 1)), "only a timeout is worth repeating");
     }
 }
