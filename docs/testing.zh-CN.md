@@ -114,7 +114,7 @@ cases:
 # .github/workflows/ui-tests.yml
 jobs:
   ui-tests:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: 安装 iphone-use（不做设备配置，不注册 MCP 客户端）
