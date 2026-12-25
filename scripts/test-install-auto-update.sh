@@ -48,7 +48,7 @@ touch "$TMP/home/.iphone-use/auto-update.disabled"
 [ -z "$(setup)" ] || bad "an install re-enabled a job the user disabled"
 ok_t "a disabled job stays off across installs"
 rm -f "$TMP/home/.iphone-use/auto-update.disabled"
-for var in IPHONE_USE_AUTO_UPDATE_JOB=1 IPHONE_USE_AUTO_UPDATE=1 CI=1 IPHONE_USE_NO_UPDATE_CHECK=1 USE_NO_UPDATE_CHECK=1; do
+for var in IPHONE_USE_AUTO_UPDATE_JOB=1 IPHONE_USE_AUTO_UPDATE=1 CI=1 IPHONE_USE_NO_UPDATE_CHECK=1 USE_NO_UPDATE_CHECK=1 USE_NO_AUTOUPDATE=1; do
     [ -z "$(setup "$var")" ] || bad "$var still touched the job"
 done
 ok_t "under the job, in CI or with the update check off, the job is left alone"

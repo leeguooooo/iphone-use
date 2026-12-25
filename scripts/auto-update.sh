@@ -14,7 +14,8 @@
 #
 # install.sh turns this job on by default. It stays off after `disable` (the
 # marker ~/.iphone-use/auto-update.disabled), an install with --no-auto-update or
-# IPHONE_USE_AUTO_UPDATE=0, or with IPHONE_USE_NO_UPDATE_CHECK / USE_NO_UPDATE_CHECK / CI.
+# IPHONE_USE_AUTO_UPDATE=0, or with IPHONE_USE_NO_UPDATE_CHECK / USE_NO_UPDATE_CHECK /
+# USE_NO_AUTOUPDATE / CI. A scheduled run also skips when USE_NO_AUTOUPDATE is set.
 #
 # Every daemon on this Mac is upgraded: the default instance and each named
 # instance (`install.sh --instance NAME`, LaunchAgent com.leeguoo.iphone-use.NAME),
@@ -410,6 +411,10 @@ cmd_run() {
     mkdir -p "$STATE_DIR"
     if [ -f "$DISABLED_MARKER" ] && [ "$force" = 0 ]; then
         log "skip: disabled ($DISABLED_MARKER; 'auto-update.sh enable' turns it back on)"; return 0
+    fi
+    # launchd does not read shell profiles: `launchctl setenv USE_NO_AUTOUPDATE 1` reaches the job.
+    if [ -n "${USE_NO_AUTOUPDATE:-}" ] && [ "$force" = 0 ]; then
+        log "skip: USE_NO_AUTOUPDATE is set"; return 0
     fi
     local lock="$STATE_DIR/auto-update.lock"
     if ! mkdir "$lock" 2>/dev/null; then

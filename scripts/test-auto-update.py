@@ -370,6 +370,20 @@ def self_refresh_case(name, new_body, expect_body_is_new):
             and (body == new_body or body == "#!/bin/bash\n# old copy\n")
         report(name, ok, f"rc={rc} body={body!r} err={err.strip()[-200:]}")
 
+# The family-wide switch stops a scheduled run before it looks for a release; --force is the user's own call.
+for args, expect_install in [((), False), (("--force",), True)]:
+    with tempfile.TemporaryDirectory() as home:
+        log = Path(home) / "installed"
+        srv = StatusServer(base, marker=f"{log}.default", after_version="0.6.0")
+        write_plist(home, "com.leeguoo.iphone-use", srv.port)
+        try:
+            rc, err = run("v0.6.0", *args, home=home, installed_log=log, extra_env={"USE_NO_AUTOUPDATE": "1"})
+        finally:
+            srv.close()
+        ok = rc == 0 and bool(installed_instances(log)) == expect_install \
+            and ("skip: USE_NO_AUTOUPDATE is set" in err) != expect_install
+        report(f"USE_NO_AUTOUPDATE with run {' '.join(args) or '(scheduled)'}", ok, f"rc={rc} err={err.strip()[-300:]}")
+
 self_refresh_case("upgrade refreshes the installed script", "#!/bin/bash\necho new\n", True)
 self_refresh_case("a broken download keeps the current copy", "#!/bin/bash\nif then fi (\n", False)
 self_refresh_case("a non-script download keeps the current copy", "<html>404</html>\n", False)

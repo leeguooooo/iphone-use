@@ -214,7 +214,7 @@ The daemon checks GitHub daily and reports `version` / `latest` / `update_availa
 `/agent/status`; the web client shows a banner. One-shot commands (`iphone-use stop`) print
 `iphone-use X is available (you have Y). Upgrade: iphone-use upgrade` on stderr at most
 once a day (cached in `${XDG_CACHE_HOME:-~/.cache}/iphone-use/update-check.json`, 2 s
-timeout). `CI`, `IPHONE_USE_NO_UPDATE_CHECK` or `USE_NO_UPDATE_CHECK`
+timeout). `CI`, `IPHONE_USE_NO_UPDATE_CHECK` or `USE_NO_UPDATE_CHECK` / `USE_NO_AUTOUPDATE`
 turn off both the daily check and the notice. Details of
 what the installer verifies are under [Operations → Upgrades](#upgrades).
 
@@ -240,7 +240,7 @@ the new version. The result lands in `~/.iphone-use/auto-update-last.json`, show
 ```
 
 Installing with `--no-auto-update` (or `IPHONE_USE_AUTO_UPDATE=0`) turns it off the same way.
-With `CI`, `IPHONE_USE_NO_UPDATE_CHECK` or `USE_NO_UPDATE_CHECK` set the installer leaves the
+With `CI`, `IPHONE_USE_NO_UPDATE_CHECK` or `USE_NO_UPDATE_CHECK` / `USE_NO_AUTOUPDATE` set the installer leaves the
 job as it is. `run --force` skips the idle gate; `run --reinstall` reinstalls the current release.
 
 ## Drive the phone from the browser
@@ -1089,7 +1089,7 @@ link, and only then replaces the daemon. A skill failure aborts the upgrade; a l
 daemon failure restores the previous skill. `IPHONE_USE_SKIP_SKILL=1` leaves the skill
 untouched (a degraded install with no compatibility claim). Existing settings
 (`IPHONE_USE_RUNNER_URL`, password, token, UDID) carry over.
-`IPHONE_USE_NO_UPDATE_CHECK=1` (or `USE_NO_UPDATE_CHECK=1`) disables the daily check.
+`IPHONE_USE_NO_UPDATE_CHECK=1` (or `USE_NO_UPDATE_CHECK=1` / `USE_NO_AUTOUPDATE=1`) disables the daily check.
 
 On install the app keeps a valid existing signature and repairs an invalid one with
 keychain-free ad-hoc signing; the daemon holds no macOS permission grant that a new

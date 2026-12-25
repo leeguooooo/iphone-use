@@ -2511,7 +2511,7 @@ setup_auto_update() {
     if [ "${IPHONE_USE_AUTO_UPDATE_JOB:-}" = 1 ] || [ "${IPHONE_USE_AUTO_UPDATE:-}" = 1 ]; then
         return 0
     fi
-    if [ -n "${CI:-}" ] || [ -n "${IPHONE_USE_NO_UPDATE_CHECK:-}" ] || [ -n "${USE_NO_UPDATE_CHECK:-}" ]; then
+    if [ -n "${CI:-}" ] || [ -n "${IPHONE_USE_NO_UPDATE_CHECK:-}" ] || [ -n "${USE_NO_UPDATE_CHECK:-}" ] || [ -n "${USE_NO_AUTOUPDATE:-}" ]; then
         info "Automatic upgrades: left as they are (CI or the update check is off)."
         return 0
     fi
@@ -3457,7 +3457,8 @@ for ENV_KEY in \
     IPHONE_USE_SESSION_TTL \
     IPHONE_USE_STATE_DIR \
     IPHONE_USE_TOKEN \
-    IPHONE_USE_URL
+    IPHONE_USE_URL \
+    USE_NO_AUTOUPDATE
 do
     append_plist_env "$ENV_KEY" "$(env_or_existing "$ENV_KEY")"
 done
