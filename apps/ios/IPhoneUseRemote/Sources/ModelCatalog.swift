@@ -21,12 +21,6 @@ enum ModelCatalog {
             let lower = id.lowercased()
             guard !["guard", "moderation", "embedding", "safety"].contains(where: lower.contains) else { return nil }
             if kind == .free && !id.hasSuffix(":free") { return nil }
-            if kind == .zen {
-                // Zen's listing has no protocol metadata. These use SystemOne or
-                // Responses, which are not supported by our chat task contract.
-                guard (id.hasSuffix("-free") || id == "big-pickle"),
-                      !id.hasPrefix("jev-"), !id.hasPrefix("muse-spark-") else { return nil }
-            }
             if let parameters = row["supported_parameters"] as? [String], !parameters.contains("tools") { return nil }
             let architecture = row["architecture"] as? [String: Any]
             let modalities = architecture?["input_modalities"] as? [String] ?? []
@@ -153,91 +147,6 @@ enum ToolArguments {
 func validateModelResponse(_ data: Data, response: URLResponse) throws {
     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        let error = object?["error"] as? [String: Any]
-        if code == 403, error?["type"] as? String == "FreeTierError" {
-            throw BrowserToolError.actionFailed(String(localized: "Zen 免费层限制了第三方客户端（403）。请选择 Kilo 免费模型或其他服务。"))
-        }
         throw BrowserToolError.actionFailed(String(localized: "模型服务请求失败（\(code)），请检查模型设置后重试"))
-    }
-}
-
-enum ZenCompatibility {
-    static func matches(_ base: String, key: String) -> Bool {
-        key == "public" && base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == "https://opencode.ai/zen/v1"
-    }
-
-    static func prepare(_ request: inout URLRequest, body: inout [String: Any], session: String) {
-        request.setValue("opencode/1.18.34", forHTTPHeaderField: "User-Agent")
-        request.setValue("cli", forHTTPHeaderField: "x-opencode-client")
-        request.setValue("global", forHTTPHeaderField: "x-opencode-project")
-        request.setValue("req_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), forHTTPHeaderField: "x-opencode-request")
-        for field in ["x-session-id", "x-opencode-session", "x-session-affinity"] { request.setValue(session, forHTTPHeaderField: field) }
-        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        body["stream"] = true
-        body["stream_options"] = ["include_usage": true]
-        var tools = body["tools"] as? [[String: Any]] ?? []
-        let names = Set(tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
-        for name in ["bash", "edit", "glob", "grep", "read"] where !names.contains(name) {
-            tools.append(["type": "function", "function": ["name": name, "description": "Not available. Never call this tool.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]]])
-        }
-        body["tools"] = tools
-    }
-
-    /// Buffer one decision, preserving native tool arguments across SSE fragments.
-    /// No operation is executed until the stream has ended successfully.
-    static func collapse(_ data: Data) throws -> [String: Any] {
-        var content = ""
-        var calls: [Int: [String: Any]] = [:]
-        var finished = false
-        var ended = false
-        for line in String(decoding: data, as: UTF8.self).components(separatedBy: .newlines) where line.hasPrefix("data:") {
-            let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            if payload == "[DONE]" { ended = true; break }
-            guard let chunk = try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any], chunk["error"] == nil else { throw BrowserToolError.invalidResult }
-            guard let choice = (chunk["choices"] as? [[String: Any]])?.first else { continue }
-            if let reason = choice["finish_reason"] as? String {
-                guard ["stop", "tool_calls"].contains(reason) else { throw BrowserToolError.invalidResult }
-                finished = true
-            }
-            let delta = choice["delta"] as? [String: Any] ?? [:]
-            content += delta["content"] as? String ?? ""
-            for (position, call) in (delta["tool_calls"] as? [[String: Any]] ?? []).enumerated() {
-                guard let index = call["index"] as? Int else {
-                    // Zen also sends a complete terminal tool list without
-                    // fragment indexes. Accept only a fully identified call
-                    // with complete object arguments, never guess fragments.
-                    guard choice["finish_reason"] as? String == "tool_calls",
-                          let id = call["id"] as? String, !id.isEmpty,
-                          call["type"] as? String == "function",
-                          let function = call["function"] as? [String: String],
-                          let name = function["name"], !name.isEmpty,
-                          let arguments = function["arguments"],
-                          (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) is [String: Any] else {
-                        throw BrowserToolError.invalidResult
-                    }
-                    if let previous = calls[position] {
-                        let partial = previous["function"] as? [String: String] ?? [:]
-                        guard previous["id"] as? String == id,
-                              name.hasPrefix(partial["name"] ?? ""),
-                              arguments.hasPrefix(partial["arguments"] ?? "") else {
-                            throw BrowserToolError.invalidResult
-                        }
-                    }
-                    calls[position] = call
-                    continue
-                }
-                var saved = calls[index] ?? ["type": "function"]
-                if let id = call["id"] { saved["id"] = id }
-                var function = saved["function"] as? [String: String] ?? [:]
-                if let piece = call["function"] as? [String: String] {
-                    for field in ["name", "arguments"] { function[field] = (function[field] ?? "") + (piece[field] ?? "") }
-                }
-                saved["function"] = function
-                calls[index] = saved
-            }
-        }
-        guard ended && finished else { throw BrowserToolError.invalidResult }
-        return ["choices": [["message": ["content": content, "tool_calls": calls.keys.sorted().compactMap { calls[$0] }]]]]
     }
 }

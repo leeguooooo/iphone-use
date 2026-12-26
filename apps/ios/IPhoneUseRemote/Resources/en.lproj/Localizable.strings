@@ -474,8 +474,6 @@
 "用你自己的 OpenRouter 密钥；:free 模型不扣费" = "Your own OpenRouter key; :free models cost nothing";
 "用你自己的 Anthropic 密钥" = "Your own Anthropic key";
 "任何兼容 OpenAI 接口的服务：地址、密钥、模型" = "Any OpenAI-compatible service: address, key, model";
-"自动使用 public，无需个人密钥。Zen 可能限制第三方客户端，请先检测连接。" = "Uses public automatically, without a personal key. Zen may restrict third-party clients; check the connection first.";
-"Zen 免费模型，public 已自动配置，无需个人密钥；有频率限制" = "Free Zen models, with public configured automatically. No personal key needed; rate limited.";
 "自动选择免费模型" = "Choose a free model automatically";
 "无需密钥" = "No key needed";
 "从服务选择模型" = "Choose a model from the service";
@@ -488,7 +486,6 @@
 "搜索模型" = "Search models";
 "服务没有返回可用的模型，可以手动填写模型 ID" = "The service returned no usable models. You can enter a model ID manually.";
 "请先填写密钥" = "Enter a key first";
-"Zen 免费层限制了第三方客户端（403）。请选择 Kilo 免费模型或其他服务。" = "Zen restricts third-party clients on its free tier (403). Choose Kilo free models or another service.";
 
 /* Flows and schedules */
 "录制 flow" = "Record flow";
