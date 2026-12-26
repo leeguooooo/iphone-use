@@ -838,6 +838,7 @@ Answer ONLY a JSON object:
  \"reason\": a few words}
 To open another app use SPOTLIGHT, then TYPE_TEXT its name into the search field, then CLICK its result.
 DONE only with visible evidence that the whole goal is satisfied. BLOCKED when nothing can make progress.
+A past step marked returned_to_earlier_screen only undid the one before it: do not repeat that pair, try something else.
 If the goal explicitly asks to pay, send, buy, post or delete, choose that step: the owner confirms it
 on the phone before it runs. Never do such a step the goal did not ask for. Never invent personal data.";
 
@@ -963,6 +964,7 @@ async fn run(task: &Arc<Task>, daemon: &DaemonClient, request: &TaskRequest) -> 
     // 2. Step by step.
     let max_steps = request.max_steps.unwrap_or(jev::DEFAULT_MAX_STEPS).clamp(1, MAX_STEPS_LIMIT);
     let mut history: Vec<Value> = Vec::new();
+    let mut trail = jev::Trail::default();
     let mut screen = jev::read_screen(daemon).await?;
     let mut jev_misses = 0u32;
     let mut text_ms = 0u128;
@@ -1082,7 +1084,7 @@ async fn run(task: &Arc<Task>, daemon: &DaemonClient, request: &TaskRequest) -> 
                             return Ok(());
                         }
                         None => {
-                            screen = after_step(task, daemon, &screen, &mut history).await?;
+                            screen = after_step(task, daemon, &screen, &mut history, &mut trail).await?;
                             continue;
                         }
                     }
@@ -1104,10 +1106,19 @@ async fn run(task: &Arc<Task>, daemon: &DaemonClient, request: &TaskRequest) -> 
             finish(task, daemon, &chat, request, stop, why).await;
             return Ok(());
         }
-        screen = after_step(task, daemon, &screen, &mut history).await?;
+        screen = after_step(task, daemon, &screen, &mut history, &mut trail).await?;
         // A step that changed nothing, twice: let the assist model look.
         if history.iter().rev().take(2).filter(|h| h["page_changed"] == json!(false)).count() >= 2 {
             jev_misses = jev_misses.max(JEV_MISSES_BEFORE_ASSIST);
+        }
+        // Two screens, back and forth: the assist model gets a look after the
+        // second round, and a third round ends the task.
+        if jev::back_and_forth(&history, 2).is_some() {
+            jev_misses = jev_misses.max(JEV_MISSES_BEFORE_ASSIST);
+        }
+        if jev::back_and_forth(&history, 3).is_some() {
+            finish(task, daemon, &chat, request, Status::Blocked, Some("the same two steps went back and forth three times; stopped instead of repeating".into())).await;
+            return Ok(());
         }
         if by == "assist" && history.len() >= 3 && history.iter().rev().take(3).all(|h| h["page_changed"] == json!(false)) {
             finish(task, daemon, &chat, request, Status::Blocked, Some("three steps made no progress; stopped instead of repeating".into())).await;
@@ -1212,12 +1223,15 @@ fn uncertain_action_error(message: &str) -> bool {
 }
 
 /// Read the screen after a step, noting in the history whether it changed.
-async fn after_step(task: &Arc<Task>, daemon: &DaemonClient, before: &Screen, history: &mut [Value]) -> Result<Screen> {
+async fn after_step(task: &Arc<Task>, daemon: &DaemonClient, before: &Screen, history: &mut [Value], trail: &mut jev::Trail) -> Result<Screen> {
     task.with(|s| { s.phase = "observing"; s.planned_action = None; });
     tokio::time::sleep(Duration::from_millis(300)).await;
     let next = jev::read_screen(daemon).await?;
     if let Some(last) = history.last_mut() {
         last["page_changed"] = json!(next.fingerprint != before.fingerprint);
+        if trail.step(before, &next) {
+            last["returned_to_earlier_screen"] = json!(true);
+        }
     }
     Ok(next)
 }

@@ -176,6 +176,53 @@ async fn done_without_the_requested_result_is_not_reported_as_success() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_and_leaving_the_same_page_three_times_ends_the_task() {
+    let _serial = SERIAL.lock().await;
+    let flows = tempfile::tempdir().unwrap();
+    std::env::set_var("IPHONE_USE_FLOWS_DIR", flows.path());
+    let inputs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = inputs.clone();
+    // The list, or the page a tap opens; "back" returns to the list.
+    let daemon_url = serve(move |method, path, body| {
+        let mut seen = seen.lock().unwrap();
+        let opened = seen.last().is_some_and(|t| t == "tap");
+        let reply = match (method, path.split('?').next().unwrap_or("")) {
+            ("GET", "/agent/status") => json!({"ok": true, "drivable": true, "backend": "direct"}),
+            ("GET", "/agent/elements") => json!({"snapshot": if opened { "s2" } else { "s1" }, "elements": [
+                {"kind": "Application", "label": "设置"},
+                {"kind": "Button", "label": if opened { "电池健康" } else { "电池" }, "rect": [20, 200, 400, 50]}
+            ]}),
+            ("POST", "/agent/input") => {
+                let action: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                seen.push(action["type"].as_str().unwrap_or("").to_string());
+                json!({"ok": true})
+            }
+            ("GET", "/agent/screenshot") => return (200, "PNG".into()),
+            ("POST", "/agent/owner") => json!({"ok": true, "owner": null}),
+            _ => return (404, json!({"ok": false}).to_string()),
+        };
+        (200, reply.to_string())
+    });
+    let model = serve(move |_, _, body| {
+        let body: Value = serde_json::from_str(body).unwrap();
+        let system = body["messages"][0]["content"].as_str().unwrap_or("");
+        let content = if system.contains("operate a real iPhone") {
+            if body.to_string().contains("电池健康\\\"\\n") { r#"{"operation":"BACK","target":null}"# }
+            else { r#"{"operation":"CLICK","target":0}"# }
+        } else {
+            r#"{"goal_achieved":false,"summary":"没有找到。"}"#
+        };
+        (200, json!({"choices":[{"message":{"content":content}}]}).to_string())
+    });
+    let mut req = request(&model);
+    req.goal = "找到隐藏的开关".into();
+    let id = task::start(req, |owner| DaemonClient::new(daemon_url.clone(), None).with_owner(owner)).ok().unwrap();
+    let blocked = wait_for(&id, "blocked").await;
+    assert!(blocked["error"].as_str().unwrap_or("").contains("back and forth"), "{blocked}");
+    assert_eq!(*inputs.lock().unwrap(), ["tap", "back", "tap", "back", "tap", "back"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicitly_opened_app_can_start_fresh_without_changing_the_default() {
     let _serial = SERIAL.lock().await;
     let flows = tempfile::tempdir().unwrap();
