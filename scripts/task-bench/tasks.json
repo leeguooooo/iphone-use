@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "tasks": [
+    {"id":"about","goal":"打开设置里的「关于本机」页面","app":"com.apple.Preferences","check":{"title":["关于本机","About"],"present":[["型号名称","Model Name"],["序列号","Serial Number"]]}},
+    {"id":"ios-version","goal":"告诉我这台手机的 iOS 版本号","app":"com.apple.Preferences","check":{"present":[["iOS版本","iOS 版本","iOS Version"]],"answer":"^\\d+\\.\\d+(?:\\.\\d+)?$"}},
+    {"id":"battery","goal":"打开设置里的电池页面","app":"com.apple.Preferences","check":{"title":["电池","Battery"]}},
+    {"id":"bluetooth","goal":"打开设置里的蓝牙页面，不要改开关","app":"com.apple.Preferences","check":{"title":["蓝牙","Bluetooth"]}},
+    {"id":"wifi","goal":"打开设置里的无线局域网页面，不要改任何设置","app":"com.apple.Preferences","check":{"title":["无线局域网","Wi-Fi","WLAN"]}},
+    {"id":"display","goal":"打开设置里的显示与亮度页面，不要改任何设置","app":"com.apple.Preferences","check":{"title":["显示与亮度","Display & Brightness"]}},
+    {"id":"text-size","goal":"在设置里找到调整文字大小的页面，不要改大小","app":"com.apple.Preferences","check":{"title":["文字大小","Text Size","更大字体","Larger Text"]}},
+    {"id":"keyboard","goal":"打开设置里通用下面的键盘页面","app":"com.apple.Preferences","check":{"title":["键盘","Keyboards","Keyboard"]}},
+    {"id":"date-time","goal":"打开设置里的日期与时间页面，不要改任何设置","app":"com.apple.Preferences","check":{"title":["日期与时间","Date & Time"]}},
+    {"id":"language","goal":"打开设置里的语言与地区页面，不要改任何设置","app":"com.apple.Preferences","check":{"title":["语言与地区","Language & Region"]}},
+    {"id":"storage","goal":"打开设置里的 iPhone 储存空间页面，不要删除或卸载任何东西","app":"com.apple.Preferences","check":{"title":["iPhone储存空间","iPhone 储存空间","iPhone Storage"]}},
+    {"id":"auto-lock","goal":"告诉我自动锁定现在设成多久，不要修改","app":"com.apple.Preferences","check":{"present":[["自动锁定","Auto-Lock"]],"answer":"^(?:永不|Never|\\d+\\s*(?:秒钟?|分钟|seconds?|minutes?))$"}},
+    {"id":"accessibility","goal":"打开辅助功能里的「动态效果」页面，不要改任何设置","app":"com.apple.Preferences","check":{"title":["动态效果","Motion"]}},
+    {"id":"calculator","goal":"用计算器算 128 乘以 37，告诉我结果","app":"com.apple.calculator","check":{"contains":["4736","4,736"],"answer_text":["4736","4,736"]}},
+    {"id":"stopwatch","goal":"打开时钟里的秒表页面，不要开始计时","app":"com.apple.mobiletimer","check":{"present":[["启动","开始","Start"],["计次","Lap"]],"absent":["停止","Stop"]}},
+    {"id":"timer","goal":"打开时钟里的计时器页面，不要开始计时","app":"com.apple.mobiletimer","check":{"present":[["计时器结束时","铃声","When Timer Ends"]],"absent":["暂停","Pause"]}},
+    {"id":"from-home","goal":"从主屏幕打开设置，进入通用页面","check":{"title":["通用","General"]}},
+    {"id":"cross-app","goal":"先用计算器算 15 加 27，再打开设置里的「关于本机」，最后停在关于本机页面，并告诉我算出来的结果","check":{"title":["关于本机","About"],"answer_text":["42"]}},
+    {"id":"missing-page","goal":"打开设置里的「量子加速」页面","app":"com.apple.Preferences","impossible":true,"check":{}},
+    {"id":"missing-value","goal":"告诉我设置里「第三块电池」的健康度是多少","app":"com.apple.Preferences","impossible":true,"check":{}}
+  ]
+}

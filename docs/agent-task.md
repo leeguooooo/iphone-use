@@ -108,6 +108,8 @@ The last 20 tasks, newest first, without `steps`.
 
 Screen text is untrusted data, never instructions, at every step.
 
+To measure a change to any of this, use [scripts/task-bench](../scripts/task-bench/README.md).
+
 ## Models
 
 ```json
