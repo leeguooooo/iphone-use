@@ -518,6 +518,19 @@ pub fn observed(json: &Value) -> Option<String> {
             .map_or(0, Vec::len);
         let unchanged = delta.get("unchanged").and_then(Value::as_u64).unwrap_or(0);
         out.push(format!("- {removed} removed · = {unchanged} unchanged"));
+        let remaining = indexed("remaining_controls");
+        if !remaining.is_empty() {
+            out.push("no new control; still on screen:".to_string());
+            let counts = label_counts(remaining.iter().map(|(_, row)| row));
+            let mut budget = RowBudget::default();
+            for (index, row) in &remaining {
+                budget.push(format!("= {}", row_line(*index, row, shared_label(row, &counts))), &mut out);
+            }
+            budget.finish(&mut out);
+            if let Some(more) = delta.get("remaining_controls_omitted").and_then(Value::as_u64) {
+                out.push(format!("({more} more controls; phone_elements lists them)"));
+            }
+        }
     } else {
         let rows = json.get("elements").and_then(Value::as_array)?;
         out.push(format!("{} rows (no baseline: whole screen)", rows.len()));
@@ -775,6 +788,37 @@ fn image_check_lines(json:&Value)->Vec<String> {
         }).collect()
 }
 
+/// Which steps are done and where to go on, when the failed step itself did
+/// nothing. An unknown or partial step gets the warning instead: its effect
+/// must be read off the screen, never repeated blindly.
+fn rest_of_batch(json: &Value) -> Option<String> {
+    if json.get("error").and_then(Value::as_str) == Some("screen_private") {
+        return None;
+    }
+    let step = json.get("failed_step").and_then(Value::as_u64)? + 1;
+    let applied = json.get("applied_actions").and_then(Value::as_u64).unwrap_or(0);
+    let outcome = text(json, "failed_step_outcome").or_else(|| text(json, "outcome"))?;
+    // A `not_sent` step can still carry a receipt of something that reached
+    // the phone (a cleared field, a closed app); the receipt wins.
+    let count = |key: &str| json.get(key).and_then(Value::as_u64).unwrap_or(0) > 0;
+    let acted = json.pointer("/action_evidence/delivery/status").and_then(Value::as_str) == Some("uncertain")
+        || text(json, "batch_outcome").as_deref() == Some("unknown")
+        || ["characters_uncertain", "swipes_confirmed", "swipes_uncertain", "native_mutations_confirmed", "native_mutations_uncertain"]
+            .into_iter().any(count)
+        || json.pointer("/detail/clear_applied") == Some(&Value::Bool(true))
+        || json.get("replacement").is_some()
+        || json.get("app_lifecycle").is_some();
+    match if acted { "unknown" } else { outcome.as_str() } {
+        "not_sent" | "no_effect" if applied > 0 && step > 1 => Some(format!(
+            "steps before #{step} already ran: do not send them again; once the screen is right, send only what is left from step #{step}"
+        )),
+        "unknown" => Some(format!(
+            "step #{step} may have acted: read the screen to see whether it did, and do not send it again automatically"
+        )),
+        _ => None,
+    }
+}
+
 pub fn failed_batch(json: &Value) -> Option<String> {
     if json.get("ok") != Some(&Value::Bool(false)) {
         return None;
@@ -811,11 +855,13 @@ pub fn failed_batch(json: &Value) -> Option<String> {
         None => {}
     }
     let mut out = vec![head];
-    if matches!(error.as_str(), "runner_pre_dispatch_failed" | "submit_withheld" | "submit_uncertain") {
+    // A partly typed text has its own line below, with the exact next call.
+    if json.get("characters_confirmed").is_none() {
         if let Some(hint) = json.get("hint").and_then(Value::as_str) {
-            out.push(hint.chars().take(320).collect());
+            out.push(format!("next: {}", hint.chars().take(320).collect::<String>()));
         }
     }
+    out.extend(rest_of_batch(json));
     receipt_lines(json, &mut out);
     if let Some(receipt) = json.get("app_lifecycle") {
         let facts = ["terminate_acknowledged", "launch_attempted"].into_iter()
@@ -1455,6 +1501,53 @@ mod tests {
              + #5 [Cell] \"关于本机\"\n\
              - 2 removed · = 12 unchanged"
         );
+    }
+
+    #[test]
+    fn a_change_without_a_new_control_lists_the_ones_still_there() {
+        let body = json!({
+            "ok": true, "snapshot": "S3",
+            "delta": {"added": [], "changed": [], "removed": [0, 1], "unchanged": 30,
+                "remaining_controls": [{"index": 4, "element": {"kind": "Button", "label": "继续"}}],
+                "remaining_controls_omitted": 3}
+        });
+        assert_eq!(
+            observed(&body).unwrap(),
+            "ok · snapshot S3\n- 2 removed · = 30 unchanged\nno new control; still on screen:\n\
+             = #4 [Button] \"继续\"\n(3 more controls; phone_elements lists them)"
+        );
+    }
+
+    #[test]
+    fn a_failed_batch_says_where_to_go_on_and_never_to_repeat_an_unknown_step() {
+        let mut body = json!({
+            "ok": false, "error": "element_not_found", "failed_step": 2, "completed": 2,
+            "applied_actions": 2, "outcome": "not_sent", "failed_step_outcome": "not_sent",
+            "batch_outcome": "partially_applied", "retry_safe": false, "steps": [],
+            "hint": "that control is not on the current screen"
+        });
+        let text = failed_batch(&body).unwrap();
+        assert!(text.contains("next: that control is not on the current screen"), "{text}");
+        assert!(text.contains("send only what is left from step #3"), "{text}");
+        for (key, receipt) in [
+            ("app_lifecycle", json!({"terminate_acknowledged": true})),
+            ("native_mutations_uncertain", json!(1)),
+            ("action_evidence", json!({"delivery": {"status": "uncertain"}})),
+        ] {
+            let mut contradicted = body.clone();
+            contradicted[key] = receipt;
+            let text = failed_batch(&contradicted).unwrap();
+            assert!(text.contains("step #3 may have acted") && !text.contains("send only"), "{text}");
+        }
+        body["error"] = json!("outcome_unknown");
+        body["failed_step_outcome"] = json!("unknown");
+        body.as_object_mut().unwrap().remove("hint");
+        let text = failed_batch(&body).unwrap();
+        assert!(text.contains("step #3 may have acted"), "{text}");
+        assert!(!text.contains("send only what is left"), "{text}");
+        body["error"] = json!("screen_private");
+        body["failed_step_outcome"] = json!("not_sent");
+        assert!(!failed_batch(&body).unwrap().contains("send only"));
     }
 
     #[test]
