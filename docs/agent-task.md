@@ -97,6 +97,10 @@ The last 20 tasks, newest first, without `steps`.
    asked again without it, and get none for the rest of the task. When two steps only lead back
    and forth between the same screens, Jev is no longer offered the first of them after the second
    round, and the task ends as `blocked` after the third.
+   The [app notes](agent-reference.md#app-notes) the daemon sends on entering an app (their first
+   2 KB) go into its prompt while the task is in that app, so they reach whichever assist provider
+   is configured, free ones included. They are hints only; the confirm gate below still applies.
+   Jev does not get them.
 4. **Confirm gate.** Before a step that would pay, send a message, delete, share, or submit an
    order — judged from the target label, the screen text and the goal — the task stops at
    `needs_confirm` unless `confirm` is `never`. On the phone itself the runner brings the app that

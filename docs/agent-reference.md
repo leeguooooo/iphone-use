@@ -1754,7 +1754,8 @@ returns `{bundle, text, updated_at?}` (`text` is empty when there are none);
 replace), so they survive updates. Their first 2 KB ride along in the
 `registry` block whenever an agent enters the app. When you learn something
 an earlier run would have wanted, add it: read the notes, append, put the
-whole text back. Never write passwords, codes or personal data into them.
+whole text back. Task mode also passes them to the assist model
+([agent-task.md](agent-task.md)). Never write passwords, codes or personal data into them.
 
 ### Compat
 
