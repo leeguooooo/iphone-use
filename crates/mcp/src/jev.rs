@@ -89,6 +89,28 @@ pub(crate) struct Screen {
     pub(crate) targets: Vec<Target>,
     pub(crate) keyboard: bool,
     pub(crate) fingerprint: String,
+    /// Notes the daemon attached to this read, on entering an app.
+    pub(crate) notes: Option<AppNotes>,
+}
+
+/// What earlier runs or the person wrote down about an app.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AppNotes {
+    /// The app as the daemon named it: its label, or the launched bundle id.
+    pub(crate) key: String,
+    pub(crate) text: String,
+}
+
+impl AppNotes {
+    /// From the `registry` block of a screen read or a launch.
+    pub(crate) fn from_answer(answer: &Value) -> Option<Self> {
+        let registry = &answer["registry"];
+        let text = registry["app_notes"].as_str()?.trim();
+        (!text.is_empty()).then(|| AppNotes {
+            key: registry["key"].as_str().unwrap_or_default().trim().to_string(),
+            text: text.to_string(),
+        })
+    }
 }
 
 fn str_of<'a>(row: &'a Value, key: &str) -> &'a str {
@@ -193,6 +215,7 @@ pub(crate) fn observe_screen(tree: &Value) -> Screen {
         targets,
         keyboard,
         fingerprint,
+        notes: AppNotes::from_answer(tree),
     }
 }
 
