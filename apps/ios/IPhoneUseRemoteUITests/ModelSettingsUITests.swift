@@ -8,20 +8,20 @@ final class ModelSettingsUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["模型与服务"].waitForExistence(timeout: 10))
         app.buttons["模型与服务"].tap()
-        let zen = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "OpenCode Zen")).firstMatch
-        XCTAssertTrue(zen.waitForExistence(timeout: 10))
-        zen.tap()
-        XCTAssertTrue(app.staticTexts["public"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.secureTextFields.firstMatch.exists, "The public preset does not ask for a personal key")
+        let free = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "免费试用")).firstMatch
+        XCTAssertTrue(free.waitForExistence(timeout: 10))
+        free.tap()
+        XCTAssertTrue(app.staticTexts["无需密钥"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.secureTextFields.firstMatch.exists, "The free preset does not ask for a personal key")
         let attachment = XCTAttachment(screenshot: app.screenshot())
-        attachment.name = "zen-public-preset"
+        attachment.name = "free-preset"
         attachment.lifetime = .keepAlways
         add(attachment)
-        if ProcessInfo.processInfo.environment["ZEN_LIVE"] == "1" {
+        if ProcessInfo.processInfo.environment["FREE_LIVE"] == "1" {
             app.buttons["检测连接"].tap()
             XCTAssertTrue(app.staticTexts["连接正常，模型已返回有效工具调用"].waitForExistence(timeout: 45))
             let connected = XCTAttachment(screenshot: app.screenshot())
-            connected.name = "zen-live-connected"
+            connected.name = "free-live-connected"
             connected.lifetime = .keepAlways
             add(connected)
         }

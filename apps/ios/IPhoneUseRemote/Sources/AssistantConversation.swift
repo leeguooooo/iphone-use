@@ -148,7 +148,6 @@ final class AssistantConversationModel: AssistantVoiceReasoning {
     private let session: URLSession
     private var discovered: [String: [String]] = [:]
     private var preferred: [String: String] = [:]
-    private let affinity = "ses_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(26)
 
     init(session: URLSession? = nil) {
         self.session = session ?? URLSession(configuration: .ephemeral, delegate: BrowserModelRedirectGuard(), delegateQueue: nil)
@@ -225,11 +224,9 @@ final class AssistantConversationModel: AssistantVoiceReasoning {
             body["tool_choice"] = ["type": "function", "function": ["name": "assistant_turn"]]
             body["parallel_tool_calls"] = false
         }
-        let zen = !anthropic && ZenCompatibility.matches(provider.baseURL, key: provider.key)
-        if zen { ZenCompatibility.prepare(&request, body: &body, session: affinity) }
         let (data, response) = try await sendForcedToolRequest(session, request, body: body, anthropic: anthropic)
         try validateModelResponse(data, response: response)
-        let object = zen ? try ZenCompatibility.collapse(data) : try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         return try Self.decode(object, anthropic: anthropic, fallbackGoal: messages.last { $0.role == .user }?.text)
     }
 

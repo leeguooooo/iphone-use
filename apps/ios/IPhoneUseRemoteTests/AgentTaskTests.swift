@@ -329,12 +329,10 @@ final class ModelsPayloadTests: XCTestCase {
         return String(decoding: try encoder.encode(payload), as: UTF8.self)
     }
 
-    /// Out of the box: the two free services, Zen first. Switching between
-    /// keyless free services costs nothing, so it needs no opt-in.
+    /// Out of the box: Kilo's free models, no key.
     func testDefaultIsTheFreeTier() throws {
         let payload = ModelSettings().payload { _ in nil }
-        XCTAssertEqual(payload?.assist.map(\.model), ["big-pickle", "free"])
-        XCTAssertEqual(payload?.assist.first?.baseURL, "https://opencode.ai/zen/v1")
+        XCTAssertEqual(payload?.assist, [.init(format: "openai", baseURL: "https://api.kilo.ai/api/openrouter", key: "", model: "free")])
     }
 
     /// A paid service is never reached without the switch: not behind a free
@@ -342,9 +340,9 @@ final class ModelsPayloadTests: XCTestCase {
     func testPaidFallbackRequiresExplicitChoiceAndSurvivesSaving() throws {
         var settings = ModelSettings()
         let paid = ModelProvider(kind: .openRouter)
-        settings.assist = [ModelProvider(kind: .zen), paid, ModelProvider(kind: .free)]
+        settings.assist = [ModelProvider(kind: .free, model: "picked:free"), paid, ModelProvider(kind: .free)]
         let keys: (String) -> String? = { $0 == paid.keyAccount ? "k" : nil }
-        XCTAssertEqual(settings.payload(key: keys)?.assist.map(\.model), ["big-pickle", "free"])
+        XCTAssertEqual(settings.payload(key: keys)?.assist.map(\.model), ["picked:free", "free"])
         settings.assist = [ModelProvider(kind: .anthropic), ModelProvider(kind: .free)]
         XCTAssertEqual(settings.payload { _ in "k" }?.assist.count, 1)
         settings.allowModelFallback = true
@@ -427,7 +425,7 @@ final class ModelsPayloadTests: XCTestCase {
         // The defaults are saved on first load: the same list comes back.
         let first = ModelSettingsStore.load(from: defaults)
         XCTAssertEqual(ModelSettingsStore.load(from: defaults), first)
-        XCTAssertEqual(first.assist.map(\.kind), [.zen, .free])
+        XCTAssertEqual(first.assist.map(\.kind), [.free])
         var settings = first
         settings.assist.append(ModelProvider(kind: .anthropic))
         settings.jevModel = "jev-2"
@@ -437,30 +435,34 @@ final class ModelsPayloadTests: XCTestCase {
         XCTAssertFalse(stored.contains("key\""), "no key field is ever written to UserDefaults")
     }
 
-    func testZenUsesPublicWithoutReadingAPersonalKey() throws {
-        var settings = ModelSettings()
-        settings.assist = [ModelProvider(kind: .zen)]
-        let payload = settings.payload { account in
-            XCTAssertNotEqual(account, settings.assist[0].keyAccount)
-            return nil
-        }
-        XCTAssertEqual(try json(payload), #"{"assist":[{"base_url":"https://opencode.ai/zen/v1","format":"openai","key":"public","model":"big-pickle"}]}"#)
-        XCTAssertFalse(settings.assist[0].needsKey)
-    }
-
-    func testUpgradeAddsZenOnceAndPreservesDeletion() throws {
+    /// Settings saved when OpenCode Zen was a preset: Kilo takes its place, the
+    /// rest stays, and a paid service behind it never moves up to be charged.
+    func testRetiredZenEntryBecomesKiloAndKeepsTheRest() throws {
         let suite = "test.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        var old = ModelSettings()
-        old.assist = [ModelProvider(kind: .free)]
-        ModelSettingsStore.save(old, to: defaults)
-        let upgraded = ModelSettingsStore.load(from: defaults)
-        XCTAssertEqual(upgraded.assist[1], old.assist[0])
-        XCTAssertEqual(upgraded.assist.first?.kind, .zen)
-        XCTAssertEqual(upgraded.assist.first?.enabled, true)
-        ModelSettingsStore.save(old, to: defaults)
-        XCTAssertEqual(ModelSettingsStore.load(from: defaults), old)
+        let paid = ModelProvider(kind: .anthropic)
+        let kilo = ModelProvider(kind: .free, model: "picked:free", enabled: false)
+        func upgraded(zen enabled: Bool, _ rest: [ModelProvider]) throws -> [ModelProvider] {
+            var old = ModelSettings()
+            old.assist = [ModelProvider(kind: .free, enabled: enabled)] + rest
+            old.jevModel = "jev-2"
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(old)) as? [String: Any])
+            var entries = try XCTUnwrap(object["assist"] as? [[String: Any]])
+            entries[0]["kind"] = "zen"
+            object["assist"] = entries
+            defaults.set(try JSONSerialization.data(withJSONObject: object), forKey: ModelSettingsStore.key)
+            let loaded = ModelSettingsStore.load(from: defaults)
+            XCTAssertEqual(loaded.jevModel, "jev-2")
+            XCTAssertEqual(ModelSettingsStore.load(from: defaults), loaded, "saved once, ids stay")
+            return loaded.assist
+        }
+        var on = kilo
+        on.enabled = true
+        XCTAssertEqual(try upgraded(zen: true, [paid, kilo]), [on, paid])
+        XCTAssertEqual(try upgraded(zen: true, [on]), [on])
+        XCTAssertEqual(try upgraded(zen: true, [paid]).map(\.kind), [.free, .anthropic])
+        XCTAssertEqual(try upgraded(zen: false, [paid, kilo]), [paid, kilo])
     }
 
     func testUpgradeLeavesCustomProviderOrderUntouched() {

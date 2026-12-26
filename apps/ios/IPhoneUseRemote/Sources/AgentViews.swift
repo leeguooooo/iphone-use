@@ -849,7 +849,7 @@ struct ProviderEditView: View {
                             ModelSettingsStore.setSecret(value, for: provider.keyAccount)
                         }
                 } else {
-                    AppLabeledContent("密钥", value: provider.kind == .zen ? "public" : String(localized: "无需密钥"))
+                    AppLabeledContent("密钥", value: String(localized: "无需密钥"))
                 }
             }
             Section {

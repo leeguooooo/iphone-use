@@ -30,8 +30,6 @@ struct ModelProvider: Codable, Equatable, Identifiable, Sendable {
     enum Kind: String, Codable, CaseIterable, Sendable {
         /// Kilo Gateway's `:free` models: no key at all.
         case free
-        /// Zen's public free-tier credential is not a personal API key.
-        case zen
         case openRouter
         case anthropic
         /// Any OpenAI-compatible (or Anthropic-format) endpoint.
@@ -65,11 +63,10 @@ struct ModelProvider: Codable, Equatable, Identifiable, Sendable {
     /// The Keychain account of its key.
     var keyAccount: String { "model:" + id.uuidString }
     /// The free tier is sent without a key; every other one needs one.
-    var needsKey: Bool { kind != .free && kind != .zen }
-    var isFree: Bool { kind == .free || kind == .zen }
+    var needsKey: Bool { kind != .free }
+    var isFree: Bool { kind == .free }
     func requestKey(_ secret: String?) -> String {
-        if kind == .zen { return "public" }
-        return needsKey ? (secret ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        needsKey ? (secret ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : ""
     }
     /// The person may change where it points (presets keep theirs).
     var editableEndpoint: Bool { kind == .custom }
@@ -79,7 +76,6 @@ extension ModelProvider.Kind {
     var title: String {
         switch self {
         case .free: return String(localized: "免费试用")
-        case .zen: return "OpenCode Zen · Free"
         case .openRouter: return "OpenRouter"
         case .anthropic: return "Anthropic"
         case .custom: return String(localized: "自定义（OpenAI 兼容）")
@@ -89,7 +85,6 @@ extension ModelProvider.Kind {
     var detail: String {
         switch self {
         case .free: return String(localized: "Kilo Gateway 的免费模型，不用密钥；有频率限制")
-        case .zen: return String(localized: "Zen 免费模型，public 已自动配置，无需个人密钥；有频率限制")
         case .openRouter: return String(localized: "用你自己的 OpenRouter 密钥；:free 模型不扣费")
         case .anthropic: return String(localized: "用你自己的 Anthropic 密钥")
         case .custom: return String(localized: "任何兼容 OpenAI 接口的服务：地址、密钥、模型")
@@ -101,7 +96,6 @@ extension ModelProvider.Kind {
     var defaultBaseURL: String {
         switch self {
         case .free: return "https://api.kilo.ai/api/openrouter"
-        case .zen: return "https://opencode.ai/zen/v1"
         case .openRouter: return "https://openrouter.ai/api/v1"
         case .anthropic: return "https://api.anthropic.com"
         case .custom: return ""
@@ -115,7 +109,6 @@ extension ModelProvider.Kind {
     var defaultModel: String {
         switch self {
         case .free, .openRouter: return "free"
-        case .zen: return "big-pickle"
         case .anthropic: return "claude-sonnet-5-5"
         case .custom: return ""
         }
@@ -129,7 +122,7 @@ struct ModelSettings: Codable, Equatable, Sendable {
     /// Switching services requires an explicit choice in model settings.
     var allowModelFallback = false
     /// Tried in this order; the first that answers is used.
-    var assist: [ModelProvider] = [ModelProvider(kind: .zen), ModelProvider(kind: .free)]
+    var assist: [ModelProvider] = [ModelProvider(kind: .free)]
     var jevModel = "jev-latest"
     var textBaseURL = "https://openrouter.ai/api/v1"
     var textModel = "inception/mercury-2.5"
@@ -145,10 +138,41 @@ struct ModelSettings: Codable, Equatable, Sendable {
         let fresh = ModelSettings()
         sendModels = try c.decodeIfPresent(Bool.self, forKey: .sendModels) ?? fresh.sendModels
         allowModelFallback = try c.decodeIfPresent(Bool.self, forKey: .allowModelFallback) ?? false
-        assist = try c.decodeIfPresent([ModelProvider].self, forKey: .assist) ?? fresh.assist
+        assist = try c.decodeIfPresent([SavedProvider].self, forKey: .assist).map(SavedProvider.current) ?? fresh.assist
         jevModel = try c.decodeIfPresent(String.self, forKey: .jevModel) ?? fresh.jevModel
         textBaseURL = try c.decodeIfPresent(String.self, forKey: .textBaseURL) ?? fresh.textBaseURL
         textModel = try c.decodeIfPresent(String.self, forKey: .textModel) ?? fresh.textModel
+    }
+
+    /// A saved entry. `zen` (OpenCode Zen's free models, only for OpenCode
+    /// itself) is no longer a kind; reading it as one would lose the list.
+    private struct SavedProvider: Decodable {
+        enum Keys: String, CodingKey { case kind, enabled }
+        /// nil for a retired entry.
+        var provider: ModelProvider?
+        var enabled: Bool
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Keys.self)
+            enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+            provider = try c.decode(String.self, forKey: .kind) == "zen" ? nil : ModelProvider(from: decoder)
+        }
+
+        /// Kilo's free models take the place of a retired entry that was on,
+        /// so a paid service behind it does not become the first choice.
+        static func current(_ saved: [SavedProvider]) -> [ModelProvider] {
+            var list = saved.compactMap(\.provider)
+            guard let retired = saved.firstIndex(where: { $0.provider == nil && $0.enabled }) else { return list }
+            let position = saved[..<retired].filter { $0.provider != nil }.count
+            if list[..<position].contains(where: { $0.kind == .free && $0.enabled }) { return list }
+            var free = ModelProvider(kind: .free)
+            if let index = list[position...].firstIndex(where: { $0.kind == .free }) {
+                free = list.remove(at: index)
+                free.enabled = true
+            }
+            list.insert(free, at: position)
+            return list
+        }
     }
 
     /// The `models` object for a task, with keys looked up by account; nil
@@ -245,29 +269,18 @@ struct ModelsPayload: Encodable, Equatable, Sendable {
 /// Where the settings are kept: the list in UserDefaults, keys in the Keychain.
 enum ModelSettingsStore {
     static let key = "agent.models.v1"
-    private static let zenPresetKey = "agent.models.zen-preset.v1"
 
     /// The saved settings; the first time, the defaults, saved at once so
     /// the free tier keeps one id (and a key added to it later stays put).
     static func load(from defaults: UserDefaults) -> ModelSettings {
         guard let data = defaults.data(forKey: key),
-              var settings = try? JSONDecoder().decode(ModelSettings.self, from: data) else {
+              let settings = try? JSONDecoder().decode(ModelSettings.self, from: data) else {
             let fresh = ModelSettings()
             save(fresh, to: defaults)
-            defaults.set(true, forKey: zenPresetKey)
             return fresh
         }
-        if !defaults.bool(forKey: zenPresetKey) {
-            // Upgrade only the untouched free preset. Never replace a person's
-            // chosen providers, keys, IDs, order, or enabled state.
-            if settings.assist.count == 1, let first = settings.assist.first,
-               first.kind == .free, first.baseURL == ModelProvider.Kind.free.defaultBaseURL,
-               first.model == "free", first.enabled {
-                settings.assist.insert(ModelProvider(kind: .zen), at: 0)
-                save(settings, to: defaults)
-            }
-            defaults.set(true, forKey: zenPresetKey)
-        }
+        // Keep the id given to an entry that replaced a retired one.
+        if String(decoding: data, as: UTF8.self).contains(#""kind":"zen""#) { save(settings, to: defaults) }
         return settings
     }
 
