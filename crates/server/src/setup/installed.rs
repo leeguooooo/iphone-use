@@ -108,6 +108,33 @@ pub fn remember(state: &Path, app: &Path, key: &str, log: &Path) -> Option<()> {
     sys::write_atomic(&state.join(RECEIPT), receipt.as_bytes(), 0o600).ok()
 }
 
+/// The receipt [`take_plan`] is about to consume. A launch stopped before its
+/// test process started (locked or unreachable phone) changed nothing on the
+/// phone, so its caller may [`restore`] this.
+pub fn receipt(state: &Path) -> Option<String> {
+    let marker = state.join(RECEIPT);
+    if !sys::marker_file_secure(&marker) {
+        return None;
+    }
+    std::fs::read_to_string(marker).ok()
+}
+
+pub fn restore(state: &Path, receipt: &str) {
+    let _ = sys::write_atomic(&state.join(RECEIPT), receipt.as_bytes(), 0o600);
+}
+
+/// `false` when a receipt is still there: do not launch from its plan.
+pub fn consume(state: &Path) -> bool {
+    let marker = state.join(RECEIPT);
+    let _ = std::fs::remove_file(&marker);
+    std::fs::symlink_metadata(marker).is_err()
+}
+
+pub fn test_started(log: &Path) -> bool {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    text.contains("Running tests...") || text.contains(PREFIX)
+}
+
 pub fn is_plan(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()) == Some(PLAN)
 }
@@ -227,10 +254,34 @@ mod tests {
         assert!(is_plan(&dest));
         super::super::runner::disable_test_recording(&dest).unwrap();
         assert!(use_plan("key").is_none());
+        // A launch that never started its test keeps the installation, once.
+        save().unwrap();
+        let kept = receipt(state).unwrap();
+        use_plan("key").unwrap();
+        assert!(receipt(state).is_none());
+        restore(state, &kept);
+        assert!(consume(state));
+        assert!(use_plan("key").is_none());
+        restore(state, &kept);
+        assert!(use_plan("key").is_some());
         save().unwrap();
         std::fs::write(app.join(TEST).join("iPhoneUse"), b"new").unwrap();
         assert!(use_plan("key").is_none());
         assert_eq!(std::fs::read(plan).unwrap(), before);
+    }
+
+    #[test]
+    fn a_started_test_is_read_from_the_launch_log() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for (log, want) in [
+            ("Unlock iPhone to Continue".to_string(), false),
+            ("Using the first of multiple matching destinations".into(), false),
+            ("Running tests...".into(), true),
+            (format!("{PREFIX}{ID}"), true),
+        ] {
+            std::fs::write(file.path(), log).unwrap();
+            assert_eq!(test_started(file.path()), want);
+        }
     }
 
     #[test]
