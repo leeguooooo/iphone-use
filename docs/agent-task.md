@@ -83,7 +83,9 @@ The last 20 tasks, newest first, without `steps`.
 1. **Saved flow first.** If the goal names an app and a saved flow (registry or local) matches the
    goal, the assist model selects it and its inputs, then the daemon runs the flow in one call.
    Flow execution uses no model tokens; selection and the final summary still use the model.
-   Its outputs feed the summary.
+   Its outputs feed the summary. A flow that sends, pays or deletes and fails after any step was
+   applied, or without a clear answer, ends the task as `blocked`: working on step by step could
+   do it twice. Other failed flows continue below.
 2. **Jev** picks each step from the element table (`/agent/elements` semantics: snapshot-bound
    taps, occlusion refusal, `set_value` for text). About 1.5 s per step from a Mac, less on the
    phone itself.

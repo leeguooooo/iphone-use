@@ -975,6 +975,12 @@ async fn run(task: &Arc<Task>, daemon: &DaemonClient, request: &TaskRequest) -> 
                 finish(task, daemon, &chat, request, Status::Done, None).await;
                 return Ok(());
             }
+            if matches!(outcome, FlowAttempt::MayHaveActed) {
+                let status = if task.cancelled() { Status::Cancelled } else { Status::Blocked };
+                let why = "the saved flow stopped partway and may already have sent, paid or deleted something; check the phone before trying again";
+                finish(task, daemon, &chat, request, status, Some(why.into())).await;
+                return Ok(());
+            }
             if matches!(outcome, FlowAttempt::Declined) {
                 let status = if task.cancelled() { Status::Cancelled } else { Status::Blocked };
                 finish(task, daemon, &chat, request, status, Some("the owner did not allow the flow".into())).await;
@@ -1310,9 +1316,24 @@ pub fn parse_assist(answer: &str, targets: usize) -> Result<AssistDecision> {
     Ok((operation, target, text, reason))
 }
 
-enum FlowAttempt { Done, Continue, Declined }
+enum FlowAttempt { Done, Continue, Declined, MayHaveActed }
 
-/// A declined flow ends the task; a failed flow may continue step by step.
+/// Whether a failed flow may already have done what must not happen twice.
+/// Working on step by step could then send, pay or delete a second time.
+fn flow_may_have_acted(risk: Option<crate::flow::FlowRisk>, result: &Value) -> bool {
+    use crate::flow::FlowRisk;
+    match risk {
+        Some(FlowRisk::ReadOnly | FlowRisk::Navigation) => false,
+        Some(FlowRisk::SideEffect) => {
+            !(result["outcome"] == "not_sent" && result["applied_actions"].as_u64().unwrap_or(0) == 0)
+        }
+        // Undeclared risk: only a step whose own result is unknown stops the task.
+        None => result["outcome"] == "unknown",
+    }
+}
+
+/// A declined flow ends the task, and so does one that may have acted; any
+/// other failed flow may continue step by step.
 async fn try_flow(task: &Arc<Task>, daemon: &DaemonClient, chat: &Chat, request: &TaskRequest) -> Result<Option<FlowAttempt>> {
     let filter = crate::registry::ListFilter { category: None, app: None, verified_only: false };
     let Ok((entries, _)) = crate::registry::list(&filter) else {
@@ -1369,16 +1390,25 @@ async fn try_flow(task: &Arc<Task>, daemon: &DaemonClient, chat: &Chat, request:
     let started = Instant::now();
     task.with(|s| s.flow = Some(json!({"id": id, "name": chosen.meta.name, "outcome": "running"})));
     let result = crate::flow::run_for_task(daemon, id, &inputs, side_effect).await;
-    let (ok, value) = match result {
-        Ok((ok, value)) => (ok, value),
-        Err(error) => (false, json!({"error": format!("{error:#}")})),
+    let (ok, value, may_have_acted) = match result {
+        Ok((ok, value)) => {
+            let may_have_acted = !ok && flow_may_have_acted(chosen.meta.risk, &value);
+            (ok, value, may_have_acted)
+        }
+        // Refused before the run was sent: a run that got no answer is an `Ok`
+        // with an unknown outcome.
+        Err(error) => (false, json!({"error": format!("{error:#}")}), false),
     };
     task.push_step(json!({"action": "RUN_FLOW", "target": id, "by": "flow", "ok": ok,
         "ms": started.elapsed().as_millis() as u64, "error": if ok { Value::Null } else { value.get("error").cloned().unwrap_or(Value::Null) },
         "outputs": value.get("outputs").cloned().unwrap_or(Value::Null)}));
     task.with(|s| s.flow = Some(json!({"id": id, "name": chosen.meta.name, "outcome": if ok { "ok" } else { "failed" },
         "outputs": value.get("outputs").cloned().unwrap_or(Value::Null)})));
-    Ok(Some(if ok { FlowAttempt::Done } else { FlowAttempt::Continue }))
+    Ok(Some(match (ok, may_have_acted) {
+        (true, _) => FlowAttempt::Done,
+        (false, true) => FlowAttempt::MayHaveActed,
+        (false, false) => FlowAttempt::Continue,
+    }))
 }
 
 /// Wait for the person to allow a risky step. On the same phone, bring the
@@ -1563,6 +1593,21 @@ mod tests {
         assert!(evidence.contains("电池百分比"));
         assert!(!evidence.contains("synthetic-private-text"));
         assert!(evidence.chars().count() <= SUMMARY_TEXT_CHARS);
+    }
+
+    #[test]
+    fn a_failed_flow_that_may_have_acted_is_not_worked_on() {
+        use crate::flow::FlowRisk::{Navigation, ReadOnly, SideEffect};
+        let unknown = json!({"ok": false, "outcome": "unknown", "applied_actions": 3});
+        let partway = json!({"ok": false, "outcome": "not_sent", "applied_actions": 2});
+        let nothing = json!({"ok": false, "outcome": "not_sent", "applied_actions": 0});
+        for (result, side_effect, undeclared) in
+            [(&unknown, true, true), (&partway, true, false), (&nothing, false, false), (&json!({"ok": false}), true, false)]
+        {
+            assert_eq!(flow_may_have_acted(Some(SideEffect), result), side_effect, "{result}");
+            assert_eq!(flow_may_have_acted(None, result), undeclared, "{result}");
+            assert!(!flow_may_have_acted(Some(ReadOnly), result) && !flow_may_have_acted(Some(Navigation), result));
+        }
     }
 
     #[test]
