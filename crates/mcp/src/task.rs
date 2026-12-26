@@ -513,6 +513,9 @@ struct Chat {
     free_models: tokio::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
     /// The free model that last answered, per gateway: tried first next time.
     free_pick: Mutex<std::collections::HashMap<String, String>>,
+    /// No free model answered a question with a screenshot, and one did without:
+    /// free models get no more screenshots in this task.
+    free_without_image: std::sync::atomic::AtomicBool,
 }
 
 /// `free` (pick one) or a `…:free` model id: free models come and go and hit
@@ -541,6 +544,7 @@ impl Chat {
             chain,
             free_models: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             free_pick: Mutex::new(std::collections::HashMap::new()),
+            free_without_image: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -634,15 +638,31 @@ impl Chat {
     }
 
     /// The first endpoint in the chain that answers. Returns the text and the
-    /// model that wrote it.
+    /// model that wrote it. When none answers with the screenshot, the free ones
+    /// are asked without it: the prompt also describes the screen in text.
     async fn ask(&self, system: &str, user: &str, image: Option<&[u8]>, max_tokens: u32) -> Result<(String, String)> {
         let mut last = None;
-        for endpoint in &self.chain {
+        let skip_free = image.is_some() && self.free_without_image.load(Ordering::Relaxed);
+        for endpoint in self.chain.iter().filter(|e| !(skip_free && is_free(&e.model))) {
             match self.ask_endpoint(endpoint, system, user, image, max_tokens).await {
                 Ok(answer) => return Ok(answer),
                 Err(error) => {
                     tracing::warn!("assist model {} failed: {error:#}", endpoint.model);
                     last = Some(error);
+                }
+            }
+        }
+        if image.is_some() {
+            for endpoint in self.chain.iter().filter(|e| is_free(&e.model)) {
+                match self.ask_endpoint(endpoint, system, user, None, max_tokens).await {
+                    Ok(answer) => {
+                        self.free_without_image.store(true, Ordering::Relaxed);
+                        return Ok(answer);
+                    }
+                    Err(error) => {
+                        tracing::warn!("assist model {} failed without the screenshot: {error:#}", endpoint.model);
+                        last = Some(error);
+                    }
                 }
             }
         }

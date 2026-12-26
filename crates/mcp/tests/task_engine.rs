@@ -375,3 +375,51 @@ async fn a_free_model_falls_through_the_gateways_free_list() {
     assert_eq!(&asked[..first_good], ["gone/model:free", "busy/model:free", "invalid/model:free"], "{asked:?}");
     assert!(asked[first_good..].iter().all(|m| m == "good/model:free"), "the one that answered is tried first afterwards: {asked:?}");
 }
+
+/// Every free model fails on a screenshot: the step is answered from the
+/// screen's text, and later steps send no screenshot at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn free_models_answer_without_a_screenshot_when_none_can_read_it() {
+    let _serial = SERIAL.lock().await;
+    let flows = tempfile::tempdir().unwrap();
+    std::env::set_var("IPHONE_USE_FLOWS_DIR", flows.path());
+    let phone = Arc::new(Phone { paid: Mutex::new(true), inputs: Mutex::new(Vec::new()) });
+    let daemon_url = fake_daemon(phone.clone());
+    // (model, with a screenshot) of every step decision.
+    let steps: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let steps_c = steps.clone();
+    let gateway = serve(move |method, path, body| {
+        if method == "GET" && path == "/models" {
+            return (200, json!({"data": [
+                {"id": "eyes/one:free", "architecture": {"input_modalities": ["text", "image"]}},
+                {"id": "eyes/two:free", "architecture": {"input_modalities": ["text", "image"]}}
+            ]}).to_string());
+        }
+        let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let model = request["model"].as_str().unwrap_or("").to_string();
+        let image = request["messages"][1]["content"].is_array();
+        let content = if request["messages"][0]["content"].as_str().unwrap_or("").contains("operate a real iPhone") {
+            let mut steps = steps_c.lock().unwrap();
+            steps.push((model.clone(), image));
+            if steps.iter().filter(|(_, image)| !image).count() < 3 {
+                r#"{"operation":"WAIT","target":null,"text":null,"reason":"loading"}"#
+            } else {
+                r#"{"operation":"DONE","target":null,"text":null,"reason":"already paid"}"#
+            }
+        } else {
+            r#"{"goal_achieved":true,"summary":"已经付好了。"}"#
+        };
+        if image || model == "eyes/one:free" {
+            return (503, json!({"error": "unavailable"}).to_string());
+        }
+        (200, json!({"choices": [{"message": {"content": content}}]}).to_string())
+    });
+    let mut request = request(&gateway);
+    request.models.as_mut().unwrap().assist[0].model = "free".into();
+    let id = task::start(request, |owner| DaemonClient::new(daemon_url.clone(), None).with_owner(owner)).ok().unwrap();
+    let done = wait_for(&id, "done").await;
+    assert_eq!(done["models_used"]["assist"], "eyes/two:free", "{done}");
+    let steps: Vec<(String, bool)> = steps.lock().unwrap().clone();
+    let expected = [("eyes/one:free", true), ("eyes/two:free", true), ("eyes/one:free", false), ("eyes/two:free", false), ("eyes/two:free", false)];
+    assert_eq!(steps, expected.map(|(m, image)| (m.to_string(), image)));
+}
