@@ -8549,12 +8549,40 @@ fn elements_delta_json(
             })
             .collect()
     };
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "added": indexed(&delta.added),
         "changed": indexed(&delta.changed),
         "removed": delta.removed,
         "unchanged": delta.unchanged,
-    })
+    });
+    // Something closed (a menu, a sheet, the keyboard) and nothing new can be
+    // tapped: the change alone names no next target, and the old indexes have
+    // moved. List what is still there so the caller need not read again.
+    let usable = |index: usize| current.get(index).is_some_and(usable_control);
+    if !delta.removed.is_empty() && !delta.added.iter().chain(&delta.changed).any(|&index| usable(index)) {
+        let remaining: Vec<usize> = (0..current.len()).filter(|&index| usable(index)).collect();
+        if !remaining.is_empty() {
+            let shown = remaining.len().min(REMAINING_CONTROLS_MAX);
+            body["remaining_controls"] = serde_json::json!(indexed(&remaining[..shown]));
+            if remaining.len() > shown {
+                body["remaining_controls_omitted"] = serde_json::json!(remaining.len() - shown);
+            }
+        }
+    }
+    body
+}
+
+const REMAINING_CONTROLS_MAX: usize = 20;
+
+/// A labelled control a caller can act on now.
+fn usable_control(row: &crate::runner::ElementRow) -> bool {
+    matches!(
+        row.kind.as_str(),
+        "Button" | "Cell" | "Link" | "Switch" | "Slider" | "TextField" | "SecureTextField"
+            | "SearchField" | "TextView" | "Tab" | "MenuItem" | "SegmentedControl" | "Stepper"
+    ) && row.visible != Some(false)
+        && row.enabled != Some(false)
+        && (!row.label.is_empty() || row.identifier.is_some() || row.placeholder.is_some())
 }
 
 #[derive(Debug)]
@@ -15734,11 +15762,40 @@ fn agent_actions_failure_body(
     if error == "runner_pre_dispatch_failed" {
         body["hint"] = serde_json::json!(PRE_DISPATCH_HINT);
     }
+    if error == "expectation_timeout" {
+        body["hint"] = serde_json::json!(EXPECTATION_TIMEOUT_HINT);
+    }
     if let (Some(object), Some(observation)) = (body.as_object_mut(), observation) {
         object.insert("observation".to_string(), observation);
     }
     body
 }
+
+/// What to do about a batch step that did not apply. Only for outcomes where
+/// the step changed nothing: an unknown outcome gets no "send it again".
+fn batch_step_hint(outcome: RunnerControlOutcome) -> Option<&'static str> {
+    Some(match outcome {
+        RunnerControlOutcome::InvalidValue(hint)
+        | RunnerControlOutcome::NoEffect(_, hint)
+        | RunnerControlOutcome::Refused(_, hint)
+        | RunnerControlOutcome::NoPageScroller(hint) => hint,
+        RunnerControlOutcome::ElementNotFound =>
+            "that control is not on the current screen; read the elements and use an exact current label, or scroll to it first if it may be further down",
+        RunnerControlOutcome::AmbiguousElement =>
+            "several current controls match; read the elements, pick one by identifier, kind or state, then send its element index with the snapshot",
+        RunnerControlOutcome::StaleElementSnapshot | RunnerControlOutcome::InvalidElementSnapshot =>
+            "that element index no longer matches the screen; read the elements again and use the new index with its snapshot",
+        RunnerControlOutcome::InvalidElementTarget =>
+            "the matched element has no usable tap area; read the elements and choose another control",
+        RunnerControlOutcome::NoAlert =>
+            "no system alert is showing; read the elements and go on from the current screen",
+        RunnerControlOutcome::ForcePressUnsupported => FORCE_PRESS_UNSUPPORTED_HINT,
+        RunnerControlOutcome::RunnerRejected => RUNNER_REJECTED_HINT,
+        _ => return None,
+    })
+}
+
+const EXPECTATION_TIMEOUT_HINT: &str = "the expected screen was not seen in time, which does not prove the earlier steps failed; read the current screen and decide from what it shows";
 
 /// `POST /agent/actions` — execute a bounded, fail-closed Direct/runner sequence.
 ///
@@ -16397,9 +16454,10 @@ async fn agent_actions_scoped(
                     }
                     // The correction for a refused value (e.g. a pinch centre in the
                     // edge zone vs. fingers too close) is what the caller acts on.
-                    if let RunnerControlOutcome::InvalidValue(hint) = &outcome {
-                        if body.get("hint").is_none() {
-                            body["hint"] = serde_json::Value::String((*hint).to_string());
+                    // A single action already answers with the same advice.
+                    if body.get("hint").is_none() {
+                        if let Some(hint) = batch_step_hint(outcome) {
+                            body["hint"] = hint.into();
                         }
                     }
                     if let Some(replacement) = step_detail.as_ref().and_then(|d| d.get("replacement")) {
@@ -28884,6 +28942,48 @@ mod tests {
         assert_eq!(added.len(), 1);
         assert_eq!(added[0]["index"], 0);
         assert_eq!(added[0]["element"]["label"], "横幅");
+        assert!(json.get("remaining_controls").is_none(), "nothing closed: {json}");
+    }
+
+    #[test]
+    fn a_closed_menu_lists_the_controls_still_on_screen() {
+        let mut disabled = delta_row("Button", "完成", 60.0);
+        disabled.enabled = Some(false);
+        let mut hidden = delta_row("Button", "页脚", 2000.0);
+        hidden.visible = Some(false);
+        let current = vec![delta_row("StaticText", "标题", 0.0), delta_row("Button", "继续", 20.0), disabled, hidden];
+        let mut baseline = vec![delta_row("MenuItem", "删除", 100.0)];
+        baseline.extend(current.iter().cloned());
+        let json = elements_delta_json(&diff_element_rows(&baseline, &current), &current);
+        let remaining = json["remaining_controls"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1, "{json}");
+        assert_eq!(remaining[0]["index"], 1, "the current index, not the old one: {json}");
+        assert_eq!(remaining[0]["element"]["label"], "继续");
+
+        // A new control is already a target: no second list.
+        let mut opened = current.clone();
+        opened.push(delta_row("Button", "取消", 300.0));
+        let json = elements_delta_json(&diff_element_rows(&baseline, &opened), &opened);
+        assert!(json.get("remaining_controls").is_none(), "{json}");
+
+        // Long lists stay bounded and say so.
+        let many: Vec<_> = (0..REMAINING_CONTROLS_MAX + 5)
+            .map(|n| delta_row("Cell", &format!("行 {n}"), n as f64 * 44.0)).collect();
+        let mut before = vec![delta_row("MenuItem", "删除", 0.0)];
+        before.extend(many.iter().cloned());
+        let json = elements_delta_json(&diff_element_rows(&before, &many), &many);
+        assert_eq!(json["remaining_controls"].as_array().unwrap().len(), REMAINING_CONTROLS_MAX);
+        assert_eq!(json["remaining_controls_omitted"], 5);
+    }
+
+    #[test]
+    fn a_failed_batch_step_says_what_to_do_but_never_to_resend_an_unknown_one() {
+        assert!(batch_step_hint(RunnerControlOutcome::ElementNotFound).unwrap().contains("read the elements"));
+        assert_eq!(batch_step_hint(RunnerControlOutcome::Refused("element_occluded", "close it")), Some("close it"));
+        assert_eq!(batch_step_hint(RunnerControlOutcome::Failed), None);
+        assert_eq!(batch_step_hint(RunnerControlOutcome::HardwarePressUncertain), None);
+        let body = agent_actions_failure_body(1, 1, 1, "expectation_timeout", "not_sent", false, &[], None);
+        assert_eq!(body["hint"], EXPECTATION_TIMEOUT_HINT);
     }
 
     fn validate_action(value: serde_json::Value) -> Result<(), String> {

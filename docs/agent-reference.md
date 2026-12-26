@@ -780,7 +780,15 @@ frame is tapped. Keep the default (`element`) otherwise — coordinate taps on
 **`?return=delta`** (MCP act tools: on by default, `observe:false` to skip) settles after an applied action and
 returns `{ok, snapshot, baseline, delta}` (full `elements` when the baseline
 is no longer cached). The action result and the observation are separate facts:
-`ok:true` stands even when the observation fails.
+`ok:true` stands even when the observation fails. When rows disappeared and no
+added or changed row can be tapped (a menu, sheet or keyboard closed), the delta
+also carries `remaining_controls`: up to 20 usable controls still on screen, with
+current indexes, plus `remaining_controls_omitted` when there are more.
+
+A failed batch carries a `hint` for the step that stopped it. In the MCP text it
+is the `next:` line. When the failed step changed nothing but earlier steps ran,
+the text names the step to go on from; an unknown step says to read the screen
+and is never offered for a resend.
 
 | `settle.reason` | Meaning | Do |
 |---|---|---|
