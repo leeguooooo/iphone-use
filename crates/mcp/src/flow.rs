@@ -1716,17 +1716,30 @@ pub async fn run_for_task(
     assignments: &[String],
     confirm: bool,
 ) -> Result<(bool, serde_json::Value)> {
+    let (ok, value, _) = run_with_steps(daemon, target, assignments, confirm).await?;
+    Ok((ok, value))
+}
+
+/// `run_for_task`, also answering the requested flow's steps as sent, which
+/// `failed_step` counts.
+pub(crate) async fn run_with_steps(
+    daemon: &DaemonClient,
+    target: &str,
+    assignments: &[String],
+    confirm: bool,
+) -> Result<(bool, serde_json::Value, Vec<serde_json::Value>)> {
     let path = registry::resolve_target(target)?;
     let bytes = read_flow_bytes(&path)?;
     let flow = parse_flow(&bytes, &path.display().to_string())?;
     let inputs = parse_input_assignments(assignments, &flow.inputs)?;
     compat_gate(&flow, daemon, false).await?;
+    let steps = materialize_full(&flow.step_templates, &flow.inputs, Some(&inputs))?.steps;
     let (run, ran_id, _) = execute_with_fallback(target, &flow, &inputs, daemon, confirm).await?;
     let mut value = run.value;
     if let Some(object) = value.as_object_mut() {
         object.insert("flow".into(), serde_json::json!(ran_id));
     }
-    Ok((run.succeeded, value))
+    Ok((run.succeeded, value, steps))
 }
 
 /// `flow run <file|id> [--input K=V]... [--confirm]`.
