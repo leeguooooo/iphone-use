@@ -85,7 +85,8 @@ The last 20 tasks, newest first, without `steps`.
    Flow execution uses no model tokens; selection and the final summary still use the model.
    Its outputs feed the summary. A flow that sends, pays or deletes and fails after any step was
    applied, or without a clear answer, ends the task as `blocked`: working on step by step could
-   do it twice. Other failed flows continue below.
+   do it twice. So does a flow without a declared `risk` when a step that ran pressed Return or a
+   button named like "Send", "Pay" or "Delete". Other failed flows continue below.
 2. **Jev** picks each step from the element table (`/agent/elements` semantics: snapshot-bound
    taps, occlusion refusal, `set_value` for text). About 1.5 s per step from a Mac, less on the
    phone itself.

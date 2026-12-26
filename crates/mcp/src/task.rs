@@ -1320,15 +1320,44 @@ enum FlowAttempt { Done, Continue, Declined, MayHaveActed }
 
 /// Whether a failed flow may already have done what must not happen twice.
 /// Working on step by step could then send, pay or delete a second time.
-fn flow_may_have_acted(risk: Option<crate::flow::FlowRisk>, result: &Value) -> bool {
+fn flow_may_have_acted(risk: Option<crate::flow::FlowRisk>, result: &Value, steps: &[Value]) -> bool {
     use crate::flow::FlowRisk;
     match risk {
         Some(FlowRisk::ReadOnly | FlowRisk::Navigation) => false,
         Some(FlowRisk::SideEffect) => {
             !(result["outcome"] == "not_sent" && result["applied_actions"].as_u64().unwrap_or(0) == 0)
         }
-        // Undeclared risk: only a step whose own result is unknown stops the task.
-        None => result["outcome"] == "unknown",
+        // Undeclared risk: judged from the steps that ran. The failed one
+        // counts unless it is known not to have been sent.
+        None => {
+            if result["outcome"] == "unknown" {
+                return true;
+            }
+            let not_sent = result["outcome"] == "not_sent";
+            if not_sent && result["applied_actions"].as_u64() == Some(0) {
+                return false;
+            }
+            let ran = match result["failed_step"].as_u64() {
+                Some(failed) => failed as usize + usize::from(!not_sent),
+                None => steps.len(),
+            };
+            steps.iter().take(ran).any(flow_step_acts)
+        }
+    }
+}
+
+/// Whether a flow step presses something that sends, pays or deletes. Return
+/// counts too: in a chat it sends. A tap by coordinates says nothing.
+fn flow_step_acts(step: &Value) -> bool {
+    let returns = |name: &Value| name.as_str().is_some_and(|n| n.eq_ignore_ascii_case("return") || n.eq_ignore_ascii_case("enter"));
+    let risky = |label: &Value| risky_step("CLICK", label.as_str()).is_some();
+    match step["kind"].as_str() {
+        Some("tap_label") => risky(&step["label"]),
+        Some("tap_locator") => ["label", "label_contains", "identifier"].iter().any(|key| risky(&step["locator"][*key])),
+        Some("alert") => risky(&step["button"]),
+        Some("type") => step["submit"] == true,
+        Some("key") => returns(&step["name"]) || returns(&step["key"]),
+        _ => false,
     }
 }
 
@@ -1389,10 +1418,10 @@ async fn try_flow(task: &Arc<Task>, daemon: &DaemonClient, chat: &Chat, request:
     }
     let started = Instant::now();
     task.with(|s| s.flow = Some(json!({"id": id, "name": chosen.meta.name, "outcome": "running"})));
-    let result = crate::flow::run_for_task(daemon, id, &inputs, side_effect).await;
+    let result = crate::flow::run_with_steps(daemon, id, &inputs, side_effect).await;
     let (ok, value, may_have_acted) = match result {
-        Ok((ok, value)) => {
-            let may_have_acted = !ok && flow_may_have_acted(chosen.meta.risk, &value);
+        Ok((ok, value, steps)) => {
+            let may_have_acted = !ok && flow_may_have_acted(chosen.meta.risk, &value, &steps);
             (ok, value, may_have_acted)
         }
         // Refused before the run was sent: a run that got no answer is an `Ok`
@@ -1604,9 +1633,33 @@ mod tests {
         for (result, side_effect, undeclared) in
             [(&unknown, true, true), (&partway, true, false), (&nothing, false, false), (&json!({"ok": false}), true, false)]
         {
-            assert_eq!(flow_may_have_acted(Some(SideEffect), result), side_effect, "{result}");
-            assert_eq!(flow_may_have_acted(None, result), undeclared, "{result}");
-            assert!(!flow_may_have_acted(Some(ReadOnly), result) && !flow_may_have_acted(Some(Navigation), result));
+            assert_eq!(flow_may_have_acted(Some(SideEffect), result, &[]), side_effect, "{result}");
+            assert_eq!(flow_may_have_acted(None, result, &[]), undeclared, "{result}");
+            assert!(!flow_may_have_acted(Some(ReadOnly), result, &[]) && !flow_may_have_acted(Some(Navigation), result, &[]));
+        }
+    }
+
+    #[test]
+    fn an_undeclared_flow_is_judged_by_the_steps_that_ran() {
+        let steps = [
+            json!({"kind": "tap_label", "label": "聊天"}),
+            json!({"kind": "tap_locator", "locator": {"label": "发送", "kind": "Button"}}),
+            json!({"kind": "wait_for", "label": "已送达"}),
+        ];
+        let failed = |step: u64, outcome: &str| json!({"ok": false, "outcome": outcome, "applied_actions": step, "failed_step": step});
+        assert!(flow_may_have_acted(None, &failed(2, "not_sent"), &steps), "sent, then a later step failed");
+        assert!(!flow_may_have_acted(None, &failed(1, "not_sent"), &steps), "the send itself never went out");
+        assert!(flow_may_have_acted(None, &failed(1, "applied"), &steps));
+        assert!(flow_may_have_acted(None, &json!({"ok": false, "applied_actions": 2}), &steps), "no failed step named");
+        assert!(!flow_may_have_acted(None, &failed(2, "not_sent"), &steps[..1]));
+
+        for acts in [json!({"kind": "type", "text": "hi", "submit": true}), json!({"kind": "key", "name": "return"}),
+            json!({"kind": "key", "key": "Return"}), json!({"kind": "alert", "button": "Delete"})] {
+            assert!(flow_step_acts(&acts), "{acts}");
+        }
+        for harmless in [json!({"kind": "type", "text": "发送"}), json!({"kind": "key", "name": "delete"}),
+            json!({"kind": "wait_for", "label": "发送"}), json!({"kind": "tap", "x": 0.5, "y": 0.5})] {
+            assert!(!flow_step_acts(&harmless), "{harmless}");
         }
     }
 
