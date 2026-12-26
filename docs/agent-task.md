@@ -94,7 +94,9 @@ The last 20 tasks, newest first, without `steps`.
    other than a risky action, repeats a step without progress, or answers outside the offer. It
    sees the same element table plus a screenshot and answers one action in the same action space.
    After it acts, Jev resumes. When no assist model answers with the screenshot, the free ones are
-   asked again without it, and get none for the rest of the task.
+   asked again without it, and get none for the rest of the task. When two steps only lead back
+   and forth between the same screens, Jev is no longer offered the first of them after the second
+   round, and the task ends as `blocked` after the third.
 4. **Confirm gate.** Before a step that would pay, send a message, delete, share, or submit an
    order — judged from the target label, the screen text and the goal — the task stops at
    `needs_confirm` unless `confirm` is `never`. On the phone itself the runner brings the app that

@@ -244,6 +244,41 @@ pub(crate) fn controls(screen: &Screen) -> Vec<(&'static str, &'static str)> {
     list
 }
 
+/// The screens a run has stood on, to notice one step undoing the one before.
+#[derive(Default)]
+pub(crate) struct Trail(Vec<String>);
+
+impl Trail {
+    /// Record a step from `before` to `next`; true when it led back to the
+    /// screen the previous step started from.
+    pub(crate) fn step(&mut self, before: &Screen, next: &Screen) -> bool {
+        // The screen was read again between steps (a pause, a hand-off): what
+        // came before is no longer this run's doing.
+        if self.0.last() != Some(&before.fingerprint) {
+            self.0 = vec![before.fingerprint.clone()];
+        }
+        let returned = next.fingerprint != before.fingerprint
+            && self.0.len() >= 2
+            && self.0[self.0.len() - 2] == next.fingerprint;
+        self.0.push(next.fingerprint.clone());
+        returned
+    }
+}
+
+/// The step that opened the last `rounds` rounds of A, B, A, B … when every B
+/// led straight back to where A started. Alternating alone is not a loop
+/// ("+", "Next", "+", "Next" fills a form); returning to the same screen is.
+pub(crate) fn back_and_forth(history: &[Value], rounds: usize) -> Option<(String, Value)> {
+    let recent = history.get(history.len().checked_sub(rounds * 2)?..)?;
+    let key = |h: &Value| (h["action"].as_str().unwrap_or("").to_string(), h["target"].clone());
+    let (out, back) = (key(recent.first()?), key(recent.get(1)?));
+    (out != back
+        && recent.chunks(2).all(|pair| {
+            key(&pair[0]) == out && key(&pair[1]) == back && pair[1]["returned_to_earlier_screen"] == json!(true)
+        }))
+    .then_some(out)
+}
+
 /// Operations (with their target label) not to offer again: one that just
 /// changed nothing, or one already taken three times in the last four steps.
 /// Hardware: BACK on a top-level page twelve times in a row; tapping a search
@@ -268,6 +303,9 @@ pub(crate) fn stuck_actions(history: &[Value]) -> Vec<(String, Value)> {
         if recent.iter().filter(|a| **a == action).count() >= 2 && !avoid.contains(&key) {
             avoid.push(key);
         }
+    }
+    if let Some(key) = back_and_forth(history, 2).filter(|key| !avoid.contains(key)) {
+        avoid.push(key);
     }
     // A tap refused because something covers the target (usually the
     // keyboard over a Search key) fails the same way next step; its label
@@ -868,6 +906,7 @@ pub async fn run(daemon: &DaemonClient, opts: Options) -> Result<Value> {
         tokio::time::sleep(Duration::from_millis(800)).await;
     }
     let mut history: Vec<Value> = Vec::new();
+    let mut trail = Trail::default();
     let (mut jev_ms, mut act_ms, mut observe_ms, mut text_ms) = (0u128, 0u128, 0u128, 0u128);
     let mut outcome = "max_steps";
     let mut reason = Value::Null;
@@ -959,6 +998,9 @@ pub async fn run(daemon: &DaemonClient, opts: Options) -> Result<Value> {
             }
         };
         entry["page_changed"] = json!(next.fingerprint != screen.fingerprint);
+        if trail.step(&screen, &next) {
+            entry["returned_to_earlier_screen"] = json!(true);
+        }
         history.push(entry);
         screen = next;
     }
@@ -1319,6 +1361,40 @@ mod tests {
         assert_eq!(parse_field_text(r#"{"text": ""}"#), None);
         assert_eq!(parse_field_text(r#"{"text": "a", "x": 1}"#), None);
         assert_eq!(parse_field_text("sure! {\"text\":\"a\"}"), None);
+    }
+
+    #[test]
+    fn going_back_and_forth_is_noticed_only_when_the_screen_returns() {
+        let page = |label: &str| observe_screen(&json!({"snapshot": "S", "elements": [
+            {"kind": "Application", "label": "设置"}, {"kind": "Button", "label": label}]}));
+        let (list, detail) = (page("电池"), page("电池健康"));
+        let run = |screens: &[&Screen]| {
+            let mut trail = Trail::default();
+            screens.windows(2).enumerate().map(|(i, pair)| {
+                let mut h = if i % 2 == 0 { json!({"action": "CLICK", "target": "电池"}) }
+                    else { json!({"action": "BACK", "target": Value::Null}) };
+                h["page_changed"] = json!(true);
+                if trail.step(pair[0], pair[1]) { h["returned_to_earlier_screen"] = json!(true); }
+                h
+            }).collect::<Vec<Value>>()
+        };
+        let click = ("CLICK".to_string(), json!("电池"));
+        let looping = run(&[&list, &detail, &list, &detail, &list]);
+        assert_eq!(back_and_forth(&looping, 2), Some(click.clone()));
+        assert_eq!(stuck_actions(&looping), vec![click]);
+        assert_eq!(back_and_forth(&looping, 3), None);
+        assert_eq!(back_and_forth(&looping[..2], 2), None, "one visit and back is normal");
+
+        // The same two actions while the screens move on: a form being filled.
+        let pages: Vec<Screen> = (0..5).map(|n| page(&format!("第 {n} 页"))).collect();
+        let filling = run(&pages.iter().collect::<Vec<_>>());
+        assert_eq!(back_and_forth(&filling, 2), None);
+        assert!(stuck_actions(&filling).is_empty());
+
+        // A screen read again in between starts over.
+        let mut trail = Trail::default();
+        assert!(!trail.step(&list, &detail));
+        assert!(!trail.step(&page("别的"), &list));
     }
 
     #[test]
