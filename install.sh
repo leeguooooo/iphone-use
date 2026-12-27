@@ -1381,26 +1381,33 @@ EOF
     fi
 }
 
+verify_release_digest() {
+    local archive="$1" checksum="$2" ref="$3"
+    local expected result actual
+    expected="$(awk '
+        NR != 1 || length($1) != 64 || $1 ~ /[^0-9a-fA-F]/ {exit 1}
+        {print tolower($1)}
+        END {if (NR != 1) exit 1}
+    ' "$checksum")" || die "Release $ref has an invalid SHA-256 checksum for ${archive##*/}."
+    # Called in a conditional for optional runner sources, so handle errors explicitly.
+    result="$(shasum -a 256 "$archive")" || die "SHA-256 verification failed for ${archive##*/} in release $ref."
+    actual="${result%% *}"
+    [ "$actual" = "$expected" ] || die "SHA-256 mismatch for ${archive##*/} in release $ref (expected $expected, got $actual)."
+}
+
 download_verified_release_app() {
     local ref="$1"
     local destination="$2"
     local asset_url="https://github.com/$REPO/releases/download/$ref/${APP_NAME}.zip"
     local zip="$destination/${APP_NAME}.zip"
     local checksum="$zip.sha256"
-    local expected
-    local actual
 
     mkdir -p "$destination"
     info "Downloading $asset_url ..."
     curl -fsSL "$asset_url" -o "$zip"
     curl -fsSL "${asset_url}.sha256" -o "$checksum" \
         || die "Release $ref is missing the required ${APP_NAME}.zip.sha256 file."
-    expected="$(awk 'NR == 1 { print $1 }' "$checksum")"
-    printf '%s' "$expected" | grep -Eq '^[0-9A-Fa-f]{64}$' \
-        || die "Release $ref has an invalid SHA-256 checksum file."
-    actual="$(shasum -a 256 "$zip" | awk '{print $1}')"
-    [ "$actual" = "$expected" ] \
-        || die "SHA-256 mismatch for release $ref (expected $expected, got $actual)."
+    verify_release_digest "$zip" "$checksum" "$ref"
     ok "SHA-256 verified for release $ref"
 
     extract_verified_release_app_archive "$ref" "$zip" "$destination"
@@ -1442,18 +1449,12 @@ download_verified_release_runner() {
     local destination="$2"
     local asset_url="https://github.com/$REPO/releases/download/$ref/$RUNNER_ASSET_NAME"
     local tarball="$destination/$RUNNER_ASSET_NAME"
-    local expected actual
     mkdir -p "$destination"
     info "Downloading $asset_url ..."
     curl -fsSL "$asset_url" -o "$tarball" 2>/dev/null || return 1
     curl -fsSL "${asset_url}.sha256" -o "$tarball.sha256" \
         || die "Release $ref is missing the required $RUNNER_ASSET_NAME.sha256 file."
-    expected="$(awk 'NR == 1 { print $1 }' "$tarball.sha256")"
-    printf '%s' "$expected" | grep -Eq '^[0-9A-Fa-f]{64}$' \
-        || die "Release $ref has an invalid $RUNNER_ASSET_NAME checksum file."
-    actual="$(shasum -a 256 "$tarball" | awk '{print $1}')"
-    [ "$actual" = "$expected" ] \
-        || die "SHA-256 mismatch for $RUNNER_ASSET_NAME in release $ref (expected $expected, got $actual)."
+    verify_release_digest "$tarball" "$tarball.sha256" "$ref"
     extract_verified_runner_archive "$ref" "$tarball" "$destination"
     ok "SHA-256 verified for the release's device runner sources"
 }
