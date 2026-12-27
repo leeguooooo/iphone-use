@@ -32,6 +32,76 @@ fail_test() {
     exit 1
 }
 
+# Exercise both download paths with real SHA-256 and no device, network or extraction.
+(
+    set +o pipefail # install.sh runs under set -eu
+    eval "$(sed -n '/^verify_release_digest() {$/,/^}$/p; /^download_verified_release_app() {$/,/^}$/p; /^download_verified_release_runner() {$/,/^}$/p' "$INSTALLER")"
+    APP_NAME=iPhoneUse.app RUNNER_ASSET_NAME=iphone-use-runner.tar.gz REPO=fixture
+    info() { :; }
+    ok() { :; }
+    die() { echo "$*" >&2; exit 1; }
+    extract_verified_release_app_archive() { touch "$TMP_ROOT/extracted"; }
+    extract_verified_runner_archive() { touch "$TMP_ROOT/extracted"; }
+    curl() {
+        case "$2" in
+            *.sha256)
+                /usr/bin/shasum -a 256 "${4%.sha256}" > "$4"
+                case "$mode" in
+                    duplicate) /usr/bin/shasum -a 256 "${4%.sha256}" >> "$4" ;;
+                    mismatch) echo changed >> "${4%.sha256}" ;;
+                esac ;;
+            *) echo fixture > "$4" ;;
+        esac
+    }
+    shasum() {
+        /usr/bin/shasum "$@" || exit 1
+        [ "$mode" != failed ]
+    }
+    for download in download_verified_release_app download_verified_release_runner; do
+        for mode in good failed duplicate mismatch; do
+            rm -f "$TMP_ROOT/extracted"
+            if ( "$download" v1.2.3 "$TMP_ROOT" ) 2>"$TMP_ROOT/reason"; then
+                [ "$mode" = good ] && [ -f "$TMP_ROOT/extracted" ] || fail_test "$download accepted $mode"
+            else
+                [ "$mode" != good ] && [ ! -f "$TMP_ROOT/extracted" ] || fail_test "$download failed $mode"
+                grep -q SHA-256 "$TMP_ROOT/reason" || fail_test "$download missing error for $mode"
+            fi
+        done
+    done
+)
+pass "app and runner downloads require a single matching digest and a successful verifier"
+
+# A sidecar for another file must never authorize extraction of the bridge.
+(
+    export HOME="$TMP_ROOT/bridge"
+    mkdir -p "$HOME/bin"
+    cat > "$HOME/bin/curl" <<'CURL'
+#!/bin/sh
+case "$4" in
+    *.sha256)
+        if [ "$MODE" = unrelated ]; then
+            /usr/bin/shasum -a 256 "$HOME/bin/curl" > "$6"
+        else
+            (cd "${6%/*}" && /usr/bin/shasum -a 256 browser-use-bridge-macos-universal.tar.gz) > "$6" || exit 1
+        fi ;;
+    *) echo fixture > "$6" ;;
+esac
+CURL
+    printf '%s\n' '#!/bin/sh' 'touch "$HOME/reached-tar"' 'exit 1' > "$HOME/bin/tar"
+    printf '%s\n' '#!/bin/sh' 'echo Darwin' > "$HOME/bin/uname"
+    chmod +x "$HOME/bin/"*
+    for mode in unrelated good; do
+        rm -f "$HOME/reached-tar"
+        MODE="$mode" PATH="$HOME/bin:/usr/bin:/bin" sh "$ROOT/scripts/install-browser-bridge.sh" > "$HOME/log" 2>&1 && fail_test "bridge ran beyond tar"
+        if [ "$mode" = good ]; then
+            [ -f "$HOME/reached-tar" ] || fail_test "bridge rejected valid digest"
+        else
+            [ ! -f "$HOME/reached-tar" ] || fail_test "bridge accepted an unrelated digest"
+        fi
+    done
+)
+pass "bridge checks its own archive before tar"
+
 new_home() {
     local name="$1"
     TEST_ROOT="$TMP_ROOT/$name"
