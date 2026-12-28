@@ -70,10 +70,34 @@ pub async fn put_text(tunnel: &mut AdapterHandle, services: &RsdHandshake, text:
     limited(LIMIT, client.set_text(text, GENERAL_PASTEBOARD)).await
 }
 
-/// Puts `before` back, unless somebody copied something else meanwhile. What
-/// could not be read is lost; then at least the typed text does not stay.
-pub async fn restore(tunnel: &mut AdapterHandle, services: &RsdHandshake, before: &Content, typed: &str) -> Result<(), IdeviceError> {
-    if look(tunnel, services).await? != Content::Text(typed.into()) { return Ok(()) }
+/// A failed write may have reached the phone before the reply was lost.
+/// Keep only the last confirmed value and the one uncertain write.
+#[derive(Default)]
+pub struct Writes<'a> {
+    confirmed: Option<&'a str>,
+    uncertain: Option<&'a str>,
+}
+
+impl<'a> Writes<'a> {
+    pub fn record(&mut self, text: &'a str, success: bool) {
+        if success {
+            self.confirmed = Some(text);
+            self.uncertain = None;
+        } else {
+            self.uncertain = Some(text);
+        }
+    }
+
+    fn matches(&self, current: &Content) -> bool {
+        let Content::Text(text) = current else { return false };
+        self.confirmed == Some(text.as_str()) || self.uncertain == Some(text.as_str())
+    }
+}
+
+/// Return false when the clipboard changed and was left alone.
+pub async fn restore(tunnel: &mut AdapterHandle, services: &RsdHandshake, before: &Content, writes: &Writes<'_>) -> Result<bool, IdeviceError> {
+    if writes.confirmed.is_none() && writes.uncertain.is_none() { return Ok(false) }
+    if !writes.matches(&look(tunnel, services).await?) { return Ok(false) }
     match before {
         Content::Text(text) => put_text(tunnel, services, text).await,
         Content::Picture(kind, bytes) => {
@@ -81,12 +105,34 @@ pub async fn restore(tunnel: &mut AdapterHandle, services: &RsdHandshake, before
             limited(LIMIT, client.set_image(bytes, kind, GENERAL_PASTEBOARD)).await
         }
         Content::Empty | Content::Foreign => put_text(tunnel, services, "").await,
-    }
+    }?;
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncertain_second_write_may_leave_either_segment_on_the_phone() {
+        let mut writes = Writes::default();
+        writes.record("first", true);
+        writes.record("second", false);
+        assert!(writes.matches(&Content::Text("first".into())));
+        assert!(writes.matches(&Content::Text("second".into())));
+        assert!(!writes.matches(&Content::Text("copied elsewhere".into())));
+        assert!(!writes.matches(&Content::Foreign));
+        assert!(!writes.matches(&Content::Empty));
+    }
+
+    #[test]
+    fn a_confirmed_write_retires_earlier_segments() {
+        let mut writes = Writes::default();
+        writes.record("first", true);
+        writes.record("second", true);
+        assert!(!writes.matches(&Content::Text("first".into())));
+        assert!(writes.matches(&Content::Text("second".into())));
+    }
 
     #[test]
     fn what_an_app_promised_is_left_alone() {

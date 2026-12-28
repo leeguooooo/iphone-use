@@ -226,7 +226,7 @@ impl Link {
         let Self { tunnel, services, input, .. } = self;
         let Some(input) = input else { return Err(Trouble::NotSent("no input session".into())) };
         input.attach_keyboard(tunnel, services).await.map_err(not_sent("adding a keyboard"))?;
-        let mut pasted = None;
+        let mut writes = clipboard::Writes::default();
         let mut sent = false;
         let mut result = Ok(());
         for typed in typed {
@@ -236,8 +236,9 @@ impl Link {
                     input.chord(keys).await
                 }
                 Typed::Paste(text) => {
-                    pasted = Some(text);
-                    match clipboard::put_text(tunnel, services, text).await {
+                    let write = clipboard::put_text(tunnel, services, text).await;
+                    writes.record(text, write.is_ok());
+                    match write {
                         Ok(()) => {
                             sent = true;
                             let pressed = input.chord(&[COMMAND, KEY_V]).await;
@@ -253,11 +254,13 @@ impl Link {
                 break;
             }
         }
-        if let (Some(before), Some(pasted)) = (&before, pasted) {
-            if clipboard::restore(tunnel, services, before, pasted).await.is_err() {
-                eprintln!("warning: the phone's clipboard could not be put back");
-            } else if *before == clipboard::Content::Foreign {
-                eprintln!("warning: the phone's clipboard held something that could not be read, so it was cleared after typing");
+        if let Some(before) = &before {
+            match clipboard::restore(tunnel, services, before, &writes).await {
+                Err(_) => eprintln!("warning: the phone's clipboard could not be put back"),
+                Ok(true) if *before == clipboard::Content::Foreign => {
+                    eprintln!("warning: the phone's clipboard held something that could not be read, so it was cleared after typing");
+                }
+                Ok(_) => {}
             }
         }
         // The text is in; a keyboard that stays is dealt with by the caller.
