@@ -664,6 +664,7 @@ dependencies = [
  "idevice",
  "plist",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1213,6 +1214,7 @@ dependencies = [
  "async_zip",
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "futures",
  "indexmap",
  "jktcp",
@@ -1230,6 +1232,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "uuid",
+ "web-time",
 ]
 
 [[package]]

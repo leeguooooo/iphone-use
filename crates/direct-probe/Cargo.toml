@@ -4,9 +4,10 @@ version = "0.0.0"
 edition = "2024"
 license-file = "../../LICENSE"
 publish = false
-description = "Read-only measurement of a phone's own accessibility and screenshot services, without the XCTest runner"
+description = "Measures a phone's own accessibility, screenshot and input services, without the XCTest runner"
 
 [dependencies]
-idevice = { version = "=0.1.68", default-features = false, features = ["ring", "usbmuxd", "core_device_proxy", "tunnel_tcp_stack", "rsd", "core_device", "dvt", "mobile_image_mounter"] }
+idevice = { version = "=0.1.68", default-features = false, features = ["ring", "usbmuxd", "core_device_proxy", "tunnel_tcp_stack", "rsd", "core_device", "display_stream", "dvt", "mobile_image_mounter"] }
 plist = "1.7"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

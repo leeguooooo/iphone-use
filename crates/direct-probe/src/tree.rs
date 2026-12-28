@@ -13,6 +13,7 @@ mod attribute {
     pub const VISIBLE_CHILDREN: u64 = 9;
     pub const FRAME: u64 = 21;
     pub const ROLE: u64 = 45;
+    pub const VALUE: u64 = 53;
     pub const TRAITS: u64 = 77;
 }
 
@@ -25,8 +26,9 @@ type Key = (u64, u64);
 
 #[derive(Default)]
 struct Described {
-    frame: bool,
-    labelled: bool,
+    frame: Option<Rect>,
+    label: Option<String>,
+    value: Option<String>,
     traits: u64,
     role: Option<u64>,
     children: Vec<Key>,
@@ -42,10 +44,44 @@ pub struct Summary {
     pub kinds: BTreeMap<&'static str, usize>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Rect {
+    pub fn center(&self) -> (f64, f64) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+}
+
+/// One element with its text. Never printed: a screen holds personal data.
+#[derive(Clone, PartialEq)]
+pub struct Element {
+    pub pid: u64,
+    pub kind: &'static str,
+    pub label: Option<String>,
+    pub value: Option<String>,
+    pub frame: Option<Rect>,
+}
+
+struct Visited {
+    depth: usize,
+    element: Element,
+}
+
+/// A first pass: what may be reported, and what was on the screen.
+pub struct Tree {
+    pub summary: Summary,
+    pub elements: Vec<Element>,
+}
+
 pub enum Message {
     /// The first pass, which answers a request.
-    Tree(Summary),
+    Tree(Tree),
     /// A first pass without any element, seen while the screen changes.
     Empty,
     /// A later pass, a notification or an answer to something else.
@@ -60,8 +96,10 @@ pub fn read_message(bytes: &[u8]) -> Message {
     if result.get("treeDumpType").and_then(Node::text) != Some("AXPTreeDumpTypeInitialDump") {
         return Message::Other;
     }
-    let summary = summarize(dump);
-    if summary.elements == 0 { Message::Empty } else { Message::Tree(summary) }
+    let visited = walk(dump);
+    if visited.is_empty() { return Message::Empty }
+    let summary = summarize(&visited);
+    Message::Tree(Tree { summary, elements: visited.into_iter().map(|visited| visited.element).collect() })
 }
 
 fn key(node: Node<'_>) -> Option<Key> {
@@ -74,8 +112,9 @@ fn describe(attributes: Node<'_>) -> Described {
     for (number, value) in attributes.entries() {
         let children = || value.items().into_iter().filter_map(key).collect::<Vec<_>>();
         match number.number() {
-            Some(attribute::LABEL) => described.labelled = value.text().is_some_and(|text| !text.trim().is_empty()),
-            Some(attribute::FRAME) => described.frame = value.get("NS.rectval").and_then(Node::text).is_some_and(is_frame),
+            Some(attribute::LABEL) => described.label = value.text().filter(|text| !text.trim().is_empty()).map(String::from),
+            Some(attribute::VALUE) => described.value = value.text().map(String::from),
+            Some(attribute::FRAME) => described.frame = value.get("NS.rectval").and_then(Node::text).and_then(rect),
             Some(attribute::TRAITS) => described.traits = value.number().unwrap_or(0),
             Some(attribute::ROLE) => described.role = value.number(),
             Some(attribute::VISIBLE_CHILDREN) => described.children = children(),
@@ -88,16 +127,20 @@ fn describe(attributes: Node<'_>) -> Described {
 }
 
 /// `{{x, y}, {width, height}}` with a size.
-fn is_frame(text: &str) -> bool {
+fn rect(text: &str) -> Option<Rect> {
     let numbers: Vec<f64> = text
         .split(|c: char| "{}, ".contains(c))
         .filter(|part| !part.is_empty())
         .filter_map(|part| part.parse().ok())
         .collect();
-    matches!(numbers[..], [x, y, w, h] if [x, y, w, h].iter().all(|n| n.is_finite()) && w > 0.0 && h > 0.0)
+    match numbers[..] {
+        [x, y, w, h] if numbers.iter().all(|n| n.is_finite()) && w > 0.0 && h > 0.0 => Some(Rect { x, y, w, h }),
+        _ => None,
+    }
 }
 
-fn summarize(dump: Node<'_>) -> Summary {
+/// Every reachable element once, parents first, with its depth.
+fn walk(dump: Node<'_>) -> Vec<Visited> {
     let mut applications = Vec::new();
     let mut elements: HashMap<Key, Described> = HashMap::new();
     for answer in dump.items() {
@@ -112,18 +155,28 @@ fn summarize(dump: Node<'_>) -> Summary {
             _ => {}
         }
     }
-    let mut summary = Summary::default();
+    let mut visited = Vec::new();
     let mut seen = HashSet::new();
     let mut pending: Vec<(Key, usize)> = applications.iter().map(|key| (*key, 1)).collect();
     while let Some((key, depth)) = pending.pop() {
-        let Some(element) = elements.get(&key).filter(|_| seen.insert(key)) else { continue };
+        if !seen.insert(key) { continue }
+        let Some(described) = elements.remove(&key) else { continue };
+        let kind = if applications.contains(&key) { "Application" } else { kind(described.traits, described.role) };
+        pending.extend(described.children.iter().map(|child| (*child, depth + 1)));
+        let Described { label, value, frame, .. } = described;
+        visited.push(Visited { depth, element: Element { pid: key.0, kind, label, value, frame } });
+    }
+    visited
+}
+
+fn summarize(visited: &[Visited]) -> Summary {
+    let mut summary = Summary::default();
+    for Visited { depth, element } in visited {
         summary.elements += 1;
-        summary.labelled += usize::from(element.labelled);
-        summary.with_frame += usize::from(element.frame);
-        summary.depth = summary.depth.max(depth);
-        let kind = if applications.contains(&key) { "Application" } else { kind(element.traits, element.role) };
-        *summary.kinds.entry(kind).or_default() += 1;
-        pending.extend(element.children.iter().map(|child| (*child, depth + 1)));
+        summary.labelled += usize::from(element.label.is_some());
+        summary.with_frame += usize::from(element.frame.is_some());
+        summary.depth = summary.depth.max(*depth);
+        *summary.kinds.entry(element.kind).or_default() += 1;
     }
     summary
 }
@@ -202,20 +255,22 @@ mod tests {
 
     #[test]
     fn a_first_pass_becomes_counts_without_any_text() {
-        let Message::Tree(summary) = read_message(&screen("AXPTreeDumpTypeInitialDump")) else { panic!("not a tree") };
+        let Message::Tree(Tree { summary, elements }) = read_message(&screen("AXPTreeDumpTypeInitialDump")) else { panic!("not a tree") };
         assert_eq!((summary.elements, summary.labelled, summary.with_frame, summary.depth), (4, 3, 4, 3));
         assert_eq!(summary.kinds, BTreeMap::from([("Application", 1), ("Button", 1), ("Other", 1), ("SecureTextField", 1)]));
         assert!(!format!("{summary:?}").contains("secret"));
+        let save = elements.iter().find(|element| element.label.as_deref() == Some("Save")).unwrap();
+        assert_eq!((save.pid, save.kind, save.frame.unwrap().center()), (7, "Button", (50.0, 32.0)));
     }
 
     #[test]
     fn only_a_first_pass_with_elements_counts_as_a_tree() {
-        assert_eq!(read_message(&screen("AXPTreeDumpTypeAdditionalData")), Message::Other);
-        assert_eq!(read_message(&message(Builder::default(), "AXPTreeDumpTypeInitialDump", vec![])), Message::Empty);
+        assert!(matches!(read_message(&screen("AXPTreeDumpTypeAdditionalData")), Message::Other));
+        assert!(matches!(read_message(&message(Builder::default(), "AXPTreeDumpTypeInitialDump", vec![])), Message::Empty));
         let mut b = Builder::default();
         let root = b.object(vec![("resultData", 1.into())]);
-        assert_eq!(read_message(&b.finish(root)), Message::Other);
-        assert_eq!(read_message(b"not an archive"), Message::Unreadable);
+        assert!(matches!(read_message(&b.finish(root)), Message::Other));
+        assert!(matches!(read_message(b"not an archive"), Message::Unreadable));
     }
 
     #[test]
@@ -230,9 +285,9 @@ mod tests {
         ] {
             assert_eq!(kind(traits, role), name);
         }
-        assert!(is_frame("{{-3.5, 0}, {10, 20}}"));
+        assert_eq!(rect("{{-3.5, 0}, {10, 20}}"), Some(Rect { x: -3.5, y: 0.0, w: 10.0, h: 20.0 }));
         for bad in ["", "{{0, 0}, {0, 20}}", "{{0, 0}, {nan, 1}}", "{{1, 2}, {3}}"] {
-            assert!(!is_frame(bad), "{bad}");
+            assert_eq!(rect(bad), None, "{bad}");
         }
     }
 }

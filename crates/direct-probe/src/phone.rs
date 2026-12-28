@@ -1,11 +1,12 @@
 //! The device side: which phone, whether it is ready, and the timed reads.
 //!
 //! Everything here only asks. It does not touch the screen, pair, mount an
-//! image, or start or stop anything the user would notice.
+//! image, or start or stop anything the user would notice. Input is in
+//! `input` and `drive`.
 
 use crate::{
     stats::Series,
-    tree::{self, Summary},
+    tree::{self, Summary, Tree},
 };
 use idevice::{
     IdeviceError, IdeviceService, RsdService,
@@ -22,10 +23,10 @@ use std::{future::Future, time::Duration};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 const LABEL: &str = "iphone-use-direct-probe";
-const TREE_SERVICE: &str = "com.apple.accessibility.axAuditDaemon.remoteAXService";
+pub(crate) const TREE_SERVICE: &str = "com.apple.accessibility.axAuditDaemon.remoteAXService";
 const SCREENSHOT_SERVICE: &str = "com.apple.coredevice.screencaptureservice";
 
-const STEP_LIMIT: Duration = Duration::from_secs(12);
+pub(crate) const STEP_LIMIT: Duration = Duration::from_secs(12);
 const TREE_LIMIT: Duration = Duration::from_secs(6);
 const SCREENSHOT_LIMIT: Duration = Duration::from_secs(6);
 /// The phone waits about a second of quiet before it answers. A tree that
@@ -57,7 +58,7 @@ pub struct Report {
 }
 
 /// A reason that cannot carry device data: error texts may quote replies.
-fn reason(error: &IdeviceError) -> String {
+pub(crate) fn reason(error: &IdeviceError) -> String {
     match error {
         IdeviceError::Timeout => "timeout".into(),
         IdeviceError::Socket(_) => "connection".into(),
@@ -65,7 +66,7 @@ fn reason(error: &IdeviceError) -> String {
     }
 }
 
-async fn limited<T>(limit: Duration, work: impl Future<Output = Result<T, IdeviceError>>) -> Result<T, IdeviceError> {
+pub(crate) async fn limited<T>(limit: Duration, work: impl Future<Output = Result<T, IdeviceError>>) -> Result<T, IdeviceError> {
     timeout(limit, work).await.unwrap_or(Err(IdeviceError::Timeout))
 }
 
@@ -80,7 +81,7 @@ async fn timed<T>(
     result
 }
 
-fn failed(what: &str) -> impl Fn(IdeviceError) -> Stop + '_ {
+pub(crate) fn failed(what: &str) -> impl Fn(IdeviceError) -> Stop + '_ {
     move |error| Stop::Failed(format!("{what}: {}", reason(&error)))
 }
 
@@ -162,7 +163,7 @@ pub async fn measure(provider: &UsbmuxdProvider, rounds: usize, report: &mut Rep
     Ok(())
 }
 
-type TreeClient = RemoteServerClient<Box<dyn idevice::ReadWrite>>;
+pub(crate) type TreeClient = RemoteServerClient<Box<dyn idevice::ReadWrite>>;
 
 /// The next tree message's payload; other calls from the phone are skipped.
 async fn next_payload(client: &mut TreeClient) -> Result<Vec<u8>, IdeviceError> {
@@ -184,40 +185,56 @@ async fn read_trees(tunnel: &mut impl RsdProvider, port: u16, rounds: usize, rep
     .await;
     let Ok(mut client) = connected else { return };
     for _ in 0..rounds {
-        let start = Instant::now();
-        let result = timeout_at(start + TREE_LIMIT, async {
-            // Asking to be served is the request: the phone answers with a tree.
-            let yes = AuxValue::archived_value(true);
-            client.call_method(0, Some("clientNeedsAccessibility:"), Some(vec![yes]), false).await?;
-            loop {
-                let payload = next_payload(&mut client).await?;
-                let took = start.elapsed();
-                match tree::read_message(&payload) {
-                    tree::Message::Tree(_) if took < ANSWER_AT_LEAST => report.early_trees += 1,
-                    tree::Message::Tree(summary) => return Ok(Ok((took, summary))),
-                    tree::Message::Empty => report.empty_trees += 1,
-                    tree::Message::Other => {}
-                    tree::Message::Unreadable => return Ok(Err("unreadable")),
-                }
-            }
-        })
-        .await
-        .unwrap_or(Err(IdeviceError::Timeout));
+        let mut skipped = Skipped::default();
+        let result = read_tree(&mut client, &mut skipped).await;
+        report.early_trees += skipped.early;
+        report.empty_trees += skipped.empty;
         match result {
-            Ok(Ok((took, summary))) => {
+            Ok((took, tree)) => {
                 report.tree.record(Ok(took));
-                report.last_tree = Some(summary);
+                report.last_tree = Some(tree.summary);
             }
-            Ok(Err(why)) => report.tree.record(Err(why.into())),
-            Err(IdeviceError::Timeout) => report.tree.record(Err("timeout".into())),
             Err(error) => {
                 report.tree.record(Err(reason(&error)));
-                return;
+                if !matches!(error, IdeviceError::Timeout) {
+                    return;
+                }
             }
         }
-        let quiet = Instant::now() + SETTLE;
-        while let Ok(Ok(_)) = timeout_at(quiet, next_payload(&mut client)).await {}
     }
+}
+
+#[derive(Default)]
+pub(crate) struct Skipped {
+    early: usize,
+    empty: usize,
+}
+
+/// Asks for one tree and waits for the answer, then for the quiet the next
+/// request needs. An unreadable answer is an unexpected response.
+pub(crate) async fn read_tree(client: &mut TreeClient, skipped: &mut Skipped) -> Result<(Duration, Tree), IdeviceError> {
+    let start = Instant::now();
+    let result = timeout_at(start + TREE_LIMIT, async {
+        // Asking to be served is the request: the phone answers with a tree.
+        let yes = AuxValue::archived_value(true);
+        client.call_method(0, Some("clientNeedsAccessibility:"), Some(vec![yes]), false).await?;
+        loop {
+            let payload = next_payload(client).await?;
+            let took = start.elapsed();
+            match tree::read_message(&payload) {
+                tree::Message::Tree(_) if took < ANSWER_AT_LEAST => skipped.early += 1,
+                tree::Message::Tree(tree) => return Ok((took, tree)),
+                tree::Message::Empty => skipped.empty += 1,
+                tree::Message::Other => {}
+                tree::Message::Unreadable => return Err(IdeviceError::UnexpectedResponse("unreadable tree".into())),
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(IdeviceError::Timeout));
+    let quiet = Instant::now() + SETTLE;
+    while let Ok(Ok(_)) = timeout_at(quiet, next_payload(client)).await {}
+    result
 }
 
 async fn take_screenshots(
