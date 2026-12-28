@@ -10,6 +10,7 @@ pub mod clipboard;
 pub mod device;
 pub mod gesture;
 pub mod http;
+pub mod image;
 pub mod input;
 pub mod phone;
 pub mod query;

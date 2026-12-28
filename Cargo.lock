@@ -667,8 +667,10 @@ dependencies = [
  "core",
  "idevice",
  "plist",
+ "reqwest",
  "serde_json",
  "server",
+ "sha2 0.11.3",
  "tempfile",
  "tokio",
  "tower",
@@ -1241,6 +1243,7 @@ dependencies = [
  "tracing",
  "uuid",
  "web-time",
+ "webpki-roots",
 ]
 
 [[package]]

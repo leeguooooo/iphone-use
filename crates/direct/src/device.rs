@@ -20,6 +20,7 @@ use idevice::{
     lockdown::LockdownClient,
     provider::{IdeviceProvider, RsdProvider, UsbmuxdProvider},
     rsd::RsdHandshake,
+    services::{amfi::AmfiClient, cryptexd::{Cryptex1Assets, install_ddi}},
     tcp::handle::AdapterHandle,
     usbmuxd::{Connection, UsbmuxdAddr},
 };
@@ -28,6 +29,10 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 const LABEL: &str = "iphone-use-direct";
 const TREE_SERVICE: &str = "com.apple.accessibility.axAuditDaemon.remoteAXService";
+
+const IMAGE_SERVICE: &str = "com.apple.security.cryptexd.remote";
+/// Includes the upload and Apple's signature.
+const MOUNT_LIMIT: Duration = Duration::from_secs(180);
 
 pub(crate) const STEP_LIMIT: Duration = Duration::from_secs(12);
 const TREE_LIMIT: Duration = Duration::from_secs(6);
@@ -116,20 +121,26 @@ async fn next_payload(client: &mut TreeClient) -> Result<Vec<u8>, IdeviceError> 
     }
 }
 
+/// A tunnel to the phone and the services it offers through it.
+async fn open_tunnel(provider: &UsbmuxdProvider) -> Result<(AdapterHandle, RsdHandshake), Trouble> {
+    let (mut tunnel, port) = limited(STEP_LIMIT, async {
+        let proxy = CoreDeviceProxy::connect(provider).await?;
+        let port = proxy.tunnel_info().server_rsd_port;
+        Ok((proxy.create_software_tunnel()?.to_async_handle(), port))
+    })
+    .await
+    .map_err(unread("the phone did not open a tunnel; it must be unlocked, trust this Mac and have Developer Mode on"))?;
+    let services = limited(STEP_LIMIT, async { RsdHandshake::new(tunnel.connect(port).await?).await })
+        .await
+        .map_err(unread("the phone did not list its services"))?;
+    Ok((tunnel, services))
+}
+
 impl Link {
     async fn open(provider: &UsbmuxdProvider) -> Result<Self, Trouble> {
-        let (mut tunnel, port) = limited(STEP_LIMIT, async {
-            let proxy = CoreDeviceProxy::connect(provider).await?;
-            let port = proxy.tunnel_info().server_rsd_port;
-            Ok((proxy.create_software_tunnel()?.to_async_handle(), port))
-        })
-        .await
-        .map_err(unread("the phone did not open a tunnel; it must be unlocked, trust this Mac and have Developer Mode on"))?;
-        let services = limited(STEP_LIMIT, async { RsdHandshake::new(tunnel.connect(port).await?).await })
-            .await
-            .map_err(unread("the phone did not list its services"))?;
+        let (mut tunnel, services) = open_tunnel(provider).await?;
         let port = services.services.get(TREE_SERVICE).map(|service| service.port).ok_or_else(|| {
-            Trouble::Unread("the phone does not offer its screen contents: its developer image is not mounted (it is gone after every restart), or its iOS is too old".into())
+            Trouble::Unread("the phone does not offer its screen contents: its developer image is not mounted (it is gone after every restart; run iphone-use-direct mount), or its iOS is too old".into())
         })?;
         let tree = limited(STEP_LIMIT, async { Ok(TreeClient::new(tunnel.connect_to_service_port(port).await?)) })
             .await
@@ -306,6 +317,42 @@ impl Device {
             1 => Ok(usb.remove(0).to_provider(address, LABEL)),
             count => Err(Trouble::Unread(format!("{count} phones are connected by USB; choose one with --udid"))),
         }
+    }
+
+    /// Whether Developer Mode is on. If not, its switch is made to appear in
+    /// Settings, which otherwise only Xcode does. Switching it on is up to the
+    /// user, on the phone.
+    pub async fn developer_mode(&self) -> Result<bool, Trouble> {
+        let provider = self.provider().await?;
+        let on = limited(STEP_LIMIT, async { AmfiClient::connect(&provider).await?.get_developer_mode_status().await })
+            .await
+            .map_err(unread("asking for Developer Mode; the phone must be unlocked and trust this Mac"))?;
+        if !on {
+            limited(STEP_LIMIT, async { AmfiClient::connect(&provider).await?.reveal_developer_mode_option_in_ui().await })
+                .await
+                .map_err(unread("showing the Developer Mode switch"))?;
+        }
+        Ok(on)
+    }
+
+    /// Whether the phone offers what its developer image brings.
+    pub async fn image_mounted(&self) -> Result<bool, Trouble> {
+        let (_tunnel, services) = open_tunnel(&self.provider().await?).await?;
+        if services.services.contains_key(TREE_SERVICE) { return Ok(true) }
+        if services.services.contains_key(IMAGE_SERVICE) { return Ok(false) }
+        Err(Trouble::Unread("this phone's iOS does not take this kind of developer image; iOS 27 is needed".into()))
+    }
+
+    /// Has Apple sign the image for this phone and mounts it.
+    pub async fn mount(&self, image: &Cryptex1Assets) -> Result<(), Trouble> {
+        let (mut tunnel, mut services) = open_tunnel(&self.provider().await?).await?;
+        limited(MOUNT_LIMIT, install_ddi(&mut tunnel, &mut services, image)).await.map_err(maybe_sent("mounting the developer image"))?;
+        // Its services take a moment to show up, and only in a new tunnel.
+        for _ in 0..10 {
+            sleep(Duration::from_secs(1)).await;
+            if self.image_mounted().await.is_ok_and(|mounted| mounted) { return Ok(()) }
+        }
+        Err(Trouble::Unread("the developer image is mounted, but the phone does not offer its screen contents; restart the phone and mount it again".into()))
     }
 
     async fn link(&mut self) -> Result<&mut Link, Trouble> {
