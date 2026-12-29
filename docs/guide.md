@@ -431,7 +431,7 @@ configuration changes and no restart. For `iphone-use-mcp flow` and `test`, set
   invites. On the Mac with the phones, `iphone-use hosts allowed` lists the computers and
   `iphone-use hosts revoke ID` ends one's access at once; changing the password ends all of
   them. `iphone-use hosts remove macmini` forgets the phones on the agent's side and gives the
-  access up.
+  access up; it keeps those it could not tell, for another try (`--force` forgets them anyway).
 - **Which phone.** Before the credential is sent, the daemon has to prove it is the one that
   made the invite. A phone that cannot be reached is an error; another one is never used instead.
   Over a plain `http://` LAN address the traffic itself is not encrypted, as with any LAN use of

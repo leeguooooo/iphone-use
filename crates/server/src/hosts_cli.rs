@@ -46,7 +46,12 @@ pub enum HostsAction {
     /// Ask each phone's daemon whether it can be reached. Exit 0 when all can.
     Check,
     /// Forget a computer and give up the access it granted.
-    Remove { label: String },
+    Remove {
+        label: String,
+        /// Forget it even when it cannot be told to end the access.
+        #[arg(long)]
+        force: bool,
+    },
     /// On the Mac with the phones: which computers have access.
     Allowed,
     /// On the Mac with the phones: end a computer's access (an id from 'allowed').
@@ -72,7 +77,7 @@ pub fn run(action: Option<HostsAction>) -> Result<i32> {
         }
         HostsAction::List { json } => list(json),
         HostsAction::Check => check(),
-        HostsAction::Remove { label } => remove(&label),
+        HostsAction::Remove { label, force } => remove(&label, force),
     }
 }
 
@@ -236,20 +241,28 @@ fn check() -> Result<i32> {
     Ok(i32::from(failed))
 }
 
-fn remove(label: &str) -> Result<i32> {
+fn remove(label: &str, force: bool) -> Result<i32> {
     let (_lock, path, mut store) = store_to_change()?;
     let index = store.hosts.iter().position(|host| host.label == label).with_context(|| format!("no computer named {label}"))?;
-    let host = store.hosts.remove(index);
-    hosts::save(&path, &store)?;
-    println!("✓ {label} removed here");
-    for phone in &host.phones {
+    let mut kept = Vec::new();
+    for phone in std::mem::take(&mut store.hosts[index].phones) {
         // One added by address holds that daemon's own token: nothing to give up.
         if phone.key.is_none() { continue; }
-        if let Err(error) = block(hosts::give_up(phone))? {
-            println!("  {}: still listed there ({error:#}); on that Mac run iphone-use hosts allowed, then revoke", phone.instance);
+        if let Err(error) = block(hosts::give_up(&phone))? {
+            println!("✗ {label}/{}: its access there was not ended: {error:#}", phone.instance);
+            // Its credential is what a second try needs.
+            if !force { kept.push(phone); }
         }
     }
-    Ok(0)
+    let done = kept.is_empty();
+    if done { store.hosts.remove(index); } else { store.hosts[index].phones = kept; }
+    hosts::save(&path, &store)?;
+    if done {
+        println!("✓ {label} removed here");
+        return Ok(0);
+    }
+    println!("Run this again when that computer answers, or add --force to forget it here and end the access there with iphone-use hosts revoke.");
+    Ok(1)
 }
 
 fn allowed() -> Result<i32> {
