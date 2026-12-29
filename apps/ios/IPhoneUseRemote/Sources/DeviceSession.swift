@@ -503,9 +503,22 @@ final class DeviceSession: ObservableObject, Identifiable {
             self.probeTask = nil
             self.lastProbe = Date()
             guard self.client === client else { return }
-            if hit == nil, client.mustProve { return }
+            if hit == nil, client.mustProve {
+                client.doubtRoute()
+                return
+            }
             if client.use(hit) { self.routeChanged() }
         }
+    }
+
+    /// The network changed or the stream dropped: a LAN address has to prove
+    /// itself again before it gets anything, and there may be a better route.
+    private func recheckRoute() {
+        client?.doubtRoute()
+        // A look begun before the change says nothing about the new network.
+        probeTask?.cancel()
+        probeTask = nil
+        reprobe()
     }
 
     /// The route moved: requests already follow `client.base`; the stream
@@ -525,7 +538,7 @@ final class DeviceSession: ObservableObject, Identifiable {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
-            Task { @MainActor in self?.reprobe() }
+            Task { @MainActor in self?.recheckRoute() }
         }
         monitor.start(queue: .main)
         pathMonitor = monitor
@@ -720,6 +733,7 @@ final class DeviceSession: ObservableObject, Identifiable {
         if wanted, h264Unavailable, mjpegReader == nil, let client {
             let reader = MJPEGStreamReader(
                 request: client.request("agent/mjpeg"),
+                mayConnect: { !client.routeInDoubt },
                 onImage: { [weak self] image in
                     self?.mjpegImage = image
                     self?.frameArrived()
@@ -727,7 +741,7 @@ final class DeviceSession: ObservableObject, Identifiable {
                 onState: { [weak self] ok, why in
                     self?.videoMessage = why
                     if !ok { self?.videoLive = false }
-                    if !ok, self?.onLAN == true { self?.reprobe() }
+                    if !ok, self?.client?.doubtRoute() == true { self?.reprobe() }
                     if why?.contains("401") == true {
                         Task { _ = await self?.relogin() }
                     }
@@ -751,6 +765,7 @@ final class DeviceSession: ObservableObject, Identifiable {
                 request: client.request(
                     "agent/h264",
                     query: [URLQueryItem(name: "mode", value: quality ? "quality" : (savesData ? "saver" : "performance"))]),
+                mayConnect: { !client.routeInDoubt },
                 onMessage: { [weak self] message in self?.video?.enqueue(message) },
                 onState: { [weak self] ok, why in
                     if why?.contains("501") == true, let self {
@@ -763,7 +778,7 @@ final class DeviceSession: ObservableObject, Identifiable {
                     if !ok { self?.videoLive = false }
                     // A dropped stream on the LAN may mean the LAN is gone:
                     // check it, and fall back to the paired address if so.
-                    if !ok, self?.onLAN == true { self?.reprobe() }
+                    if !ok, self?.client?.doubtRoute() == true { self?.reprobe() }
                     if why?.contains("401") == true {
                         Task { _ = await self?.relogin() }
                     }
@@ -818,7 +833,7 @@ final class DeviceSession: ObservableObject, Identifiable {
     /// hand-back made while the app was in the background).
     func becameActive() {
         autoWakeTried = false
-        reprobe()
+        recheckRoute()
     }
 
     #if DEBUG

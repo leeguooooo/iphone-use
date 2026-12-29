@@ -30,11 +30,13 @@ enum CredentialMover {
     static func pairAccount(_ s: String) -> String { "pair:" + s }
     static func lanURLsKey(_ s: String) -> String { "lanURLs:" + s }
 '''
-# The Go library is not linked here: no key, so no Mac is ever offered one.
+# The Go library is not linked here: no key, so no Mac is ever offered one,
+# unless a check puts a server of its own at the end of the tunnel.
 (out/'TailcatLibrary.swift').write_text('''import Foundation
-func ipu_tailcat_new_key() -> UnsafeMutablePointer<CChar>? { nil }
-func ipu_tailcat_public_key(_ key: String) -> UnsafeMutablePointer<CChar>? { nil }
-func ipu_tailcat_open(_ address: String, _ key: String, _ timeout: Int32) -> Int32 { 0 }
+let tunnelPort = LockedState<Int32>(initialState: 0)
+func ipu_tailcat_new_key() -> UnsafeMutablePointer<CChar>? { tunnelPort.withLock { $0 } == 0 ? nil : strdup("synthetic-key") }
+func ipu_tailcat_public_key(_ key: String) -> UnsafeMutablePointer<CChar>? { strdup("synthetic-public-key") }
+func ipu_tailcat_open(_ address: String, _ key: String, _ timeout: Int32) -> Int32 { tunnelPort.withLock { $0 } }
 func ipu_tailcat_close(_ port: Int32) {}
 func ipu_tailcat_free(_ text: UnsafeMutablePointer<CChar>?) { free(text) }
 ''')

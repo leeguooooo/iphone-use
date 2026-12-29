@@ -78,6 +78,35 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
     }
 }
 
+/// A daemon at the end of the tunnel that answers every request with `body`.
+private func serve(_ body: String) -> Int32 {
+    let listener = socket(AF_INET, SOCK_STREAM, 0)
+    var address = sockaddr_in()
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+    withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            precondition(bind(listener, $0, size) == 0 && listen(listener, 8) == 0)
+            precondition(getsockname(listener, $0, &size) == 0)
+        }
+    }
+    Thread.detachNewThread {
+        while true {
+            let peer = accept(listener, nil, nil)
+            guard peer >= 0 else { return }
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            let count = read(peer, &buffer, buffer.count)
+            precondition(count > 0 && String(decoding: buffer[..<count], as: UTF8.self).hasPrefix("GET /pair/probe?"),
+                         "only probes go through the tunnel here")
+            let answer = "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            _ = answer.withCString { write(peer, $0, strlen($0)) }
+            close(peer)
+        }
+    }
+    return Int32(UInt16(bigEndian: address.sin_port))
+}
+
 @main
 private struct Checks {
     static let publicURL = URL(string: "https://expired-tunnel.example")!
@@ -157,6 +186,55 @@ private struct Checks {
             do { try await away.login(password: "synthetic-password", saved: true); fatalError("must fail") } catch {}
         }
         print("PASS: with a tunnel, a LAN address that proves nothing never receives a saved credential")
+
+        // Connected at the LAN address, then the phone changes networks.
+        do {
+            keys.withLock { $0 = KeyState() }
+            let normal = URLSessionConfiguration.ephemeral, probe = URLSessionConfiguration.ephemeral
+            normal.protocolClasses = [FixtureProtocol.self]
+            probe.protocolClasses = [FixtureProtocol.self]
+            let moving = DaemonClient(base: lanURL, lanKey: proofKey, configuration: normal, probeConfiguration: probe)
+            await moving.tailcat!.learn("tc" + String(repeating: "a", count: 40))
+            let home = LockedState<Bool>(initialState: true)
+            FixtureProtocol.handler.withLock { handler in handler = { request in
+                if request.url!.path == "/pair/probe" {
+                    return home.withLock { $0 } ? proof(request) : .http(200, "{\"proof\":\"invalid\"}")
+                }
+                precondition(home.withLock { $0 }, "the session went to a computer that proved nothing")
+                if request.url!.path == "/pair" { return .http(200, "{\"lan_key\":\"\(proofKey.base64URL)\"}", cookie) }
+                return .http(200, "{\"ok\":true,\"drivable\":true,\"device_state\":\"ready\"}")
+            } }
+            try await moving.renew(deviceToken: "synthetic-device-token")
+            _ = try await moving.status()
+            home.withLock { $0 = false }
+            precondition(moving.doubtRoute() && moving.routeInDoubt)
+            do { _ = try await moving.status(); fatalError("must fail") } catch DaemonError.unproven {}
+            guard case .notSent = await moving.deliver(.home) else { fatalError("a held gesture was not sent") }
+            precondition(moving.routeInDoubt)
+            home.withLock { $0 = true }
+            _ = try await moving.status()
+            precondition(!moving.routeInDoubt)
+        }
+        print("PASS: after a network change the session waits until the LAN address proves itself again")
+
+        // A code whose tunnel leads to another Mac, which also answers at the saved LAN address.
+        do {
+            keys.withLock { $0 = KeyState() }
+            tunnelPort.withLock { $0 = serve("{\"proof\":\"another-mac\"}") }
+            let normal = URLSessionConfiguration.ephemeral, probe = URLSessionConfiguration.ephemeral
+            normal.protocolClasses = [FixtureProtocol.self]
+            probe.protocolClasses = [FixtureProtocol.self]
+            let other = DaemonClient(base: lanURL, lanKey: proofKey, configuration: normal, probeConfiguration: probe)
+            await other.tailcat!.offer("tc" + String(repeating: "b", count: 40))
+            FixtureProtocol.handler.withLock { handler in handler = { request in
+                precondition(request.url!.path == "/pair/probe", "the code was spent on another Mac")
+                return .http(200, "{\"proof\":\"another-mac\"}")
+            } }
+            do { _ = try await other.pair(code: "synthetic-code"); fatalError("must fail") } catch DaemonError.anotherMac {}
+            tunnelPort.withLock { $0 = 0 }
+            await other.tailcat!.offer(nil)
+        }
+        print("PASS: a code that leads to another Mac is refused before it is spent")
 
         FixtureProtocol.handler.withLock { handler in handler = { request in
             precondition(request.url!.host == publicURL.host, "a missing proof key must not use LAN")

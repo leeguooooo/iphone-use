@@ -177,6 +177,8 @@ enum DaemonError: LocalizedError {
     case anotherMac
     /// The Mac is not signed in to this account (or refused the token).
     case accountRejected
+    /// Nothing at the LAN address showed it is the Mac, so nothing was sent.
+    case unproven
     /// iOS blocked the request: Local Network access is off for this app.
     case localNetworkDenied
     /// An HTTP error; the body is kept for logs and never shown.
@@ -224,6 +226,11 @@ final class DaemonClient: @unchecked Sendable {
         var lanKey: Data?
         /// There is a tunnel to this Mac (as of the last look for a route).
         var hasTunnel = false
+        /// The network changed or a request failed since `active`, a LAN
+        /// address, last proved itself. Another computer may hold it now.
+        var inDoubt = false
+        /// Counts the doubts, so a proof begun before the latest one does not settle it.
+        var doubts = 0
     }
     private let routes: LockedState<Routes>
     /// Short-fused session for route probes: a LAN address that does not
@@ -388,6 +395,9 @@ final class DaemonClient: @unchecked Sendable {
         if let key = await tailcat?.publicKey { body["tailcat_key"] = key }
         let byAccount = body["account_token"] != nil
         if !byAccount { try await prepareAuthenticationRoute(saved: body["device_token"] != nil) }
+        // The code's tunnel led to another Mac, which may well answer at the
+        // same LAN address too: it must not take the saved one's place.
+        if body["code"] != nil, await tailcat?.foundAnotherMac == true { throw DaemonError.anotherMac }
         let endpoint = byAccount ? publicBase : base
         if byAccount {
             guard endpoint.scheme?.lowercased() == "https", endpoint.host != nil,
@@ -486,7 +496,7 @@ final class DaemonClient: @unchecked Sendable {
             return DeliveryOutcome.classify(status: response.statusCode, body: data)
         } catch DaemonError.transport(let code, _) {
             return DeliveryOutcome.classify(transport: code)
-        } catch DaemonError.localNetworkDenied {
+        } catch DaemonError.localNetworkDenied, DaemonError.unproven {
             return .notSent(reason: "unreachable")
         } catch {
             return .outcomeUnknown
@@ -644,10 +654,39 @@ final class DaemonClient: @unchecked Sendable {
     func use(_ url: URL?) -> Bool {
         let target = url ?? publicBase
         return routes.withLock { routes in
+            routes.inDoubt = false
             guard routes.active != target else { return false }
             routes.active = target
             return true
         }
+    }
+
+    /// The Mac may no longer be at the LAN address in use: until it proves
+    /// itself again, nothing with the session cookie goes there. Returns
+    /// whether that applies; the paired address without another way in, and a
+    /// tunnel, stay as they are.
+    @discardableResult
+    func doubtRoute() -> Bool {
+        guard !onTunnel else { return false }
+        return routes.withLock { routes in
+            guard routes.lanKey != nil, routes.active.scheme == "http",
+                  routes.active != publicBase || routes.hasTunnel else { return false }
+            routes.inDoubt = true
+            routes.doubts += 1
+            return true
+        }
+    }
+
+    var routeInDoubt: Bool { routes.withLock { $0.inDoubt } }
+
+    /// Whether `request` may go out: a route in doubt has to prove itself first.
+    private func settles(_ request: URLRequest) async -> Bool {
+        let (aimed, key, doubts, inDoubt) = routes.withLock { ($0.active, $0.lanKey, $0.doubts, $0.inDoubt) }
+        guard inDoubt else { return true }
+        guard let key, request.url?.absoluteString.hasPrefix(aimed.absoluteString + "/") == true,
+              await Self.proves(aimed, key: key, session: probeSession) else { return false }
+        routes.withLock { if $0.active == aimed, $0.doubts == doubts { $0.inDoubt = false } }
+        return true
     }
 
     /// `request` aimed at the paired address instead of `from`.
@@ -689,6 +728,10 @@ final class DaemonClient: @unchecked Sendable {
         if let cookie, request.value(forHTTPHeaderField: "Cookie") == nil {
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
+        guard await settles(request) else {
+            onLost?()
+            throw DaemonError.unproven
+        }
         do {
             return try await transmit(request, followRedirects: followRedirects)
         } catch let error as URLError where error.code != .cancelled {
@@ -696,12 +739,14 @@ final class DaemonClient: @unchecked Sendable {
                 $0 != publicBase && request.url?.absoluteString.hasPrefix($0.absoluteString + "/") == true
             }
             guard let lan, lan != publicBase, !onTunnel, !mustProve else {
+                doubtRoute()
                 onLost?()
                 throw Self.wrap(error)
             }
             if routes.withLock({ routes -> Bool in
                 guard routes.active == lan else { return false }
                 routes.active = publicBase
+                routes.inDoubt = false
                 return true
             }) {
                 onFallback?()

@@ -67,6 +67,7 @@ enum ConnectProblem: Equatable, Sendable {
             case .accountRejected: self = .accountRejected
             case let .http(code, _):
                 self = code == 404 || (200..<400).contains(code) ? .notIphoneUse : .server(code)
+            case .unproven: self = .unreachable(.timedOut)
             case .localNetworkDenied: self = .unreachable(.localNetworkDenied)
             case let .transport(code, _): self = .unreachable(Self.reach(code))
             case .unreachable: self = .unreachable(.other)
