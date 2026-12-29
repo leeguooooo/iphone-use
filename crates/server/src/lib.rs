@@ -20,6 +20,7 @@ pub mod guard;
 pub mod h264sps;
 pub mod hid;
 pub mod home_layout;
+pub mod host_grants;
 pub mod http;
 pub mod input_continuation;
 pub mod instance;

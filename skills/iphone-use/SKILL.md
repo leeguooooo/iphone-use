@@ -43,6 +43,8 @@ curl -s -H "$AUTH" "$HOST/agent/status"             # probe first; on failure fo
 1. **Probe.** If the user names a phone or multiple phones are installed, first
    use `phone_instances`, then pass that `instance` on every MCP read/action.
    Omitted instance reports only the configured daemon, never all phones.
+   A name like `macmini/i13` is a phone on another computer; run its recovery
+   commands there, not here.
    `GET /agent/status` / `phone_status`. Screen reads and UI input
    require `drivable:true`; otherwise pause those operations and follow the recovery steps below.
    Paired metadata reads (`phone_home_layout`, `phone_apps`) and cached capability

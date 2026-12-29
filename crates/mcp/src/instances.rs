@@ -79,7 +79,7 @@ pub(crate) fn names_at(home: &Path) -> Result<Vec<String>> {
     names.sort(); names.dedup(); Ok(names)
 }
 
-pub(crate) fn names() -> Result<Vec<String>> {
+pub fn names() -> Result<Vec<String>> {
     let home = std::env::var_os("HOME").context("HOME is not configured")?;
     names_at(Path::new(&home))
 }

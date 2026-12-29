@@ -52,6 +52,7 @@ base64 = "0.23"
 # Registry checksums (flow update verifies every file against index.json)
 sha2 = "0.11"
 hex = "0.4"
+getrandom = "0.4"
 
 # `flow publish` clones the registry into a scratch directory
 tempfile = "3"

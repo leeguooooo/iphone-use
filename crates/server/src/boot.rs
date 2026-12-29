@@ -35,6 +35,7 @@ pub fn app_state(inputs: StateInputs<'_>) -> Arc<AppState> {
         // in http.rs.
         cookie_secure: false,
         base_path: inputs.cfg.base_path.clone(),
+        host_grants: Arc::new(crate::host_grants::HostGrants::new(&crate::instance::current().state_dir)),
         auth_limiter: Arc::new(Mutex::new(http::AuthLimiter::new())),
         agent_token: inputs.cfg.agent_token.clone(),
         device_udid: inputs.cfg.device_udid.clone(),

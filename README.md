@@ -67,6 +67,7 @@ Community bug reports and feature requests remain welcome on GitHub. Please keep
 - **Honest results.** Every action reports whether it was applied, not sent, or unknown, and whether a retry is safe. Taps on covered elements are refused, not passed off as done.
 - **Replayable flows.** A task done once becomes a flow that replays in one call, with no model and no tokens.
 - **Remote control for people, too.** Drive the phone yourself from a browser or another iPhone, on the LAN or from anywhere: a live H.264 screen, mouse and keyboard, and pairing by QR code. Agents and people share one phone without stepping on each other ([details](#remote-control-for-people)).
+- **Phones on other computers.** An agent here can drive a phone connected to another Mac by name, `macmini/i13`, after one `iphone-use hosts add` ([details](docs/guide.md#let-agents-drive-phones-on-another-computer)).
 - **Watch the agent live.** The phone's screen shows in the agent host's side panel (where MCP Apps is supported), in a browser, or in the iOS app.
 - **Nothing on the Mac moves.** It never touches the Mac's screen, cursor or focus.
 

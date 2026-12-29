@@ -55,6 +55,26 @@ impl Target {
         })
     }
 
+    /// An installed instance by its LaunchAgent alone. Unlike [`resolve`],
+    /// `IPHONE_USE_URL` and `IPHONE_USE_TOKEN` cannot point it elsewhere.
+    ///
+    /// [`resolve`]: Target::resolve
+    pub fn installed(name: &str) -> Result<Target> {
+        let home = std::env::var("HOME").context("HOME is not set")?;
+        let instance = Instance::derive(name, home, None).map_err(|e| anyhow!(e))?;
+        let port = plist_env(&instance.daemon_label, "IPHONE_USE_PORT")
+            .and_then(|p| p.trim().parse::<u16>().ok())
+            .with_context(|| format!("{name} is not installed on this computer"))?;
+        let token = plist_env(&instance.daemon_label, "IPHONE_USE_AGENT_TOKEN")
+            .or_else(|| plist_env(&instance.daemon_label, "IPHONE_USE_PASSWORD"));
+        Ok(Target { instance, base: format!("http://127.0.0.1:{port}"), token })
+    }
+
+    /// One request to this instance's daemon: the HTTP status and JSON body.
+    pub fn request(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<(u16, Value)> {
+        Daemon::new(self)?.call(method, path, body)
+    }
+
     fn base(&self) -> String {
         self.base.clone()
     }

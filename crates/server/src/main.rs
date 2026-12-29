@@ -11,6 +11,7 @@
 //! iphone-use login   # one-time browser sign-in + a QR code for the phone
 //! iphone-use login --account [--relay URL] # sign in to an account (no QR for the app)
 //! iphone-use logout / account # sign that account out / show it
+//! iphone-use hosts   # phones on other computers, for agents (invite / add / list)
 //! iphone-use test    # run a test suite (iphone-use-mcp test)
 //! iphone-use schedule # scheduled flows and suites (iphone-use-mcp schedule)
 //! iphone-use simulators # list iOS simulators (preview)
@@ -31,6 +32,7 @@ use server::config::Config;
 use server::http::{self, AppState};
 
 mod account_cli;
+mod hosts_cli;
 mod onboarding;
 mod remote_cli;
 
@@ -404,6 +406,12 @@ enum Command {
         instance: Option<String>,
         #[command(subcommand)]
         action: Option<remote_cli::RemoteAction>,
+    },
+    /// Let agents drive phones on another computer: invite, add, list, check,
+    /// remove.
+    Hosts {
+        #[command(subcommand)]
+        action: Option<hosts_cli::HostsAction>,
     },
     /// Sign the app on the phone in from your own password vault
     /// (bitwarden-use), or enter the verification code it asks for.
@@ -1115,6 +1123,7 @@ fn main() -> Result<()> {
             let target = onboarding::Target::resolve(instance.as_deref())?;
             std::process::exit(remote_cli::run(&target, action)?)
         }
+        Command::Hosts { action } => std::process::exit(hosts_cli::run(action)?),
         Command::Login {
             instance,
             no_open,
