@@ -254,7 +254,9 @@ supervise_installer() {  # supervise_installer <instance> <release tag>
     run_installer "$1" "$2" 9>&- &
     pid=$!
     set +m
-    while kill -0 "$pid" 2>/dev/null; do
+    # The group, not the shell that leads it: were only that one killed, the
+    # installer would run on without the lock.
+    while kill -0 -- "-$pid" 2>/dev/null; do
         if [ "$waited" -ge "$INSTALL_TIMEOUT" ]; then
             stopped=1
             kill -TERM -- "-$pid" 2>/dev/null || true
