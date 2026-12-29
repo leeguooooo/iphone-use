@@ -173,6 +173,8 @@ enum DaemonError: LocalizedError {
     case notIphoneUse
     /// The daemon has no `/pair` (it predates scan-to-connect).
     case daemonTooOld
+    /// The code leads to another Mac than the one saved at its address.
+    case anotherMac
     /// The Mac is not signed in to this account (or refused the token).
     case accountRejected
     /// iOS blocked the request: Local Network access is off for this app.
@@ -198,7 +200,8 @@ enum DaemonError: LocalizedError {
 /// https tunnel) and the Mac's LAN addresses that `/pair` reports. The
 /// session cookie is the daemon's own, so it is valid on both; requests go
 /// to whichever route is active, and a LAN route that stops answering falls
-/// back to the paired address.
+/// back to the paired address. A Mac that offers tailcat has a third one,
+/// taken when no LAN address answers (see `TailcatRoute`).
 final class DaemonClient: @unchecked Sendable {
     /// The owner lease this app takes on every daemon it drives. Each daemon
     /// keeps its own lease, so driving several phones holds one per phone.
@@ -228,7 +231,18 @@ final class DaemonClient: @unchecked Sendable {
     /// Where requests go now.
     var base: URL { routes.withLock { $0.active } }
     /// True while requests go straight to the Mac on the LAN.
-    var onLAN: Bool { base != publicBase }
+    var onLAN: Bool { base != publicBase && !onTunnel }
+    /// True while they go through tailcat, from any network.
+    /// Only a tunnel is on this phone's loopback: a Mac's LAN address never is.
+    var onTunnel: Bool {
+        let active = base
+        return tailcat != nil && active != publicBase && active.host == "127.0.0.1"
+    }
+    /// The Mac's tailcat route; nil for this iPhone's own daemon.
+    let tailcat: TailcatRoute?
+    /// Called (off the main actor) when a request found the route dead and
+    /// there may be another one.
+    var onLost: (@Sendable () -> Void)?
     /// A Cloudflare quick tunnel holds a streamed response until it ends, so
     /// `/agent/h264` and `/agent/mjpeg` never show a frame there; the session
     /// polls stills instead.
@@ -245,6 +259,7 @@ final class DaemonClient: @unchecked Sendable {
          configuration: URLSessionConfiguration? = nil,
          probeConfiguration: URLSessionConfiguration? = nil) {
         self.publicBase = base
+        tailcat = TailcatRoute.of(base)
         routes = LockedState(initialState: Routes(active: base, lan: lanCandidates, lanKey: lanKey))
         let probe = probeConfiguration ?? URLSessionConfiguration.ephemeral
         probe.httpShouldSetCookies = false
@@ -328,7 +343,13 @@ final class DaemonClient: @unchecked Sendable {
     /// Trade a scanned one-time code for a session. Returns the long-lived
     /// device token that renews the session later without the password.
     func pair(code: String) async throws -> String {
-        let (data, response) = try await postPair(["code": code])
+        let (data, response): (Data, HTTPURLResponse)
+        do {
+            (data, response) = try await postPair(["code": code])
+        } catch {
+            if await tailcat?.foundAnotherMac == true { throw DaemonError.anotherMac }
+            throw error
+        }
         try takeSessionCookie(from: response)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let token = json["device_token"] as? String else {
@@ -359,7 +380,9 @@ final class DaemonClient: @unchecked Sendable {
         return (json?["device_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    private func postPair(_ body: [String: String]) async throws -> (Data, HTTPURLResponse) {
+    private func postPair(_ fields: [String: String]) async throws -> (Data, HTTPURLResponse) {
+        var body = fields
+        if let key = await tailcat?.publicKey { body["tailcat_key"] = key }
         let byAccount = body["account_token"] != nil
         if !byAccount { try await prepareAuthenticationRoute() }
         let endpoint = byAccount ? publicBase : base
@@ -382,6 +405,10 @@ final class DaemonClient: @unchecked Sendable {
                     $0.lan = lan
                     $0.lanKey = key
                 }
+            }
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let address = json["tailcat"] as? String {
+                await tailcat?.learn(address)
             }
             return (data, response)
         case 401:
@@ -536,9 +563,37 @@ final class DaemonClient: @unchecked Sendable {
     /// reachable locally. Authenticate on a LAN route only after its nonce
     /// proof succeeds, before sending any saved password or device token.
     private func prepareAuthenticationRoute() async throws {
-        let direct = await probeLAN()
+        let found = await findRoute()
         try Task.checkCancellation()
-        use(direct)
+        use(found)
+    }
+
+    /// The best route now: a LAN address that proves itself, else tailcat,
+    /// else nil for the paired address as it is.
+    func findRoute() async -> URL? {
+        if let lan = await probeLAN() { return lan }
+        guard let tailcat, await tailcat.known, !Task.isCancelled else { return nil }
+        // Before the first pairing there is no key to check with. A code goes
+        // to the address it names, if that one answers.
+        if lanKey == nil, publicBase.scheme == "http",
+           await Self.proves(publicBase, key: nil, session: probeSession) { return publicBase }
+        return await tailcat.open(proof: lanKey)
+    }
+
+    /// Whether the daemon at `url` holds `key` (or, without one, answers like
+    /// a daemon). Carries no credential.
+    static func proves(_ url: URL, key: Data?, session: URLSession) async -> Bool {
+        let nonce = Data((0..<24).map { _ in UInt8.random(in: 0...255) }).base64URL
+        var components = URLComponents(url: url.appendingPathComponent("pair/probe"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "n", value: nonce)]
+        guard let probeURL = components?.url,
+              let answer = try? await session.data(from: probeURL),
+              (answer.1 as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: answer.0) as? [String: Any],
+              let proof = json["proof"] as? String else { return false }
+        guard let key else { return true }
+        let expected = HMAC<SHA256>.authenticationCode(for: Data(nonce.utf8), using: SymmetricKey(data: key))
+        return Data(expected).base64URL == proof
     }
 
     /// The first LAN address that proves, within the probe timeout, that it
@@ -546,25 +601,14 @@ final class DaemonClient: @unchecked Sendable {
     /// credential: whoever else holds that IP on another network learns
     /// nothing, and is never sent the session.
     func probeLAN() async -> URL? {
-        let candidates = lanCandidates.filter { $0 != publicBase }
+        // With another way in, a paired LAN address has to answer to be used.
+        var candidates = lanCandidates.filter { $0 != publicBase }
+        if publicBase.scheme == "http", await tailcat?.known == true { candidates.insert(publicBase, at: 0) }
         guard !candidates.isEmpty, let lanKey else { return nil }
         let session = probeSession
         return await withTaskGroup(of: URL?.self) { group in
             for url in candidates {
-                group.addTask {
-                    let nonce = Data((0..<24).map { _ in UInt8.random(in: 0...255) }).base64URL
-                    var components = URLComponents(url: url.appendingPathComponent( "pair/probe"),
-                                                   resolvingAgainstBaseURL: false)
-                    components?.queryItems = [URLQueryItem(name: "n", value: nonce)]
-                    guard let probeURL = components?.url,
-                          let answer = try? await session.data(from: probeURL),
-                          (answer.1 as? HTTPURLResponse)?.statusCode == 200,
-                          let json = try? JSONSerialization.jsonObject(with: answer.0) as? [String: Any],
-                          let proof = json["proof"] as? String else { return nil }
-                    let expected = HMAC<SHA256>.authenticationCode(
-                        for: Data(nonce.utf8), using: SymmetricKey(data: lanKey))
-                    return Data(expected).base64URL == proof ? url : nil
-                }
+                group.addTask { await Self.proves(url, key: lanKey, session: session) ? url : nil }
             }
             for await hit in group {
                 if let hit {
@@ -633,7 +677,8 @@ final class DaemonClient: @unchecked Sendable {
             let lan = ([base] + lanCandidates).first {
                 $0 != publicBase && request.url?.absoluteString.hasPrefix($0.absoluteString + "/") == true
             }
-            guard let lan, lan != publicBase else {
+            guard let lan, lan != publicBase, !onTunnel else {
+                onLost?()
                 throw Self.wrap(error)
             }
             if routes.withLock({ routes -> Bool in

@@ -45,6 +45,8 @@ func main() {
 		err = cmdServe(os.Args[2:])
 	case "logout":
 		err = cmdLogout(os.Args[2:])
+	case "tailcat":
+		err = cmdTailcat(os.Args[2:])
 	default:
 		usage()
 	}
@@ -59,6 +61,7 @@ func usage() {
   iphone-use-tailnet serve --state-dir DIR --hostname NAME --upstream URL --status-file PATH
                            [--allow-tailnet-members] [--auth-key-file FILE] [--control-url URL] [--plain-port 44321]
   iphone-use-tailnet logout --state-dir DIR [--control-url URL]
+  iphone-use-tailnet tailcat --dir DIR --upstream URL --status-file PATH [--base-path /PREFIX] [--region-file FILE]
   iphone-use-tailnet --version
 `)
 	os.Exit(2)

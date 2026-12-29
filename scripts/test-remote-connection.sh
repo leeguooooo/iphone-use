@@ -30,6 +30,14 @@ enum CredentialMover {
     static func pairAccount(_ s: String) -> String { "pair:" + s }
     static func lanURLsKey(_ s: String) -> String { "lanURLs:" + s }
 '''
+# The Go library is not linked here: no key, so no Mac is ever offered one.
+(out/'TailcatLibrary.swift').write_text('''import Foundation
+func ipu_tailcat_new_key() -> UnsafeMutablePointer<CChar>? { nil }
+func ipu_tailcat_public_key(_ key: String) -> UnsafeMutablePointer<CChar>? { nil }
+func ipu_tailcat_open(_ address: String, _ key: String, _ timeout: Int32) -> Int32 { 0 }
+func ipu_tailcat_close(_ port: Int32) {}
+func ipu_tailcat_free(_ text: UnsafeMutablePointer<CChar>?) { free(text) }
+''')
 # Execute the production write/migration logic with synthetic Security API
 # functions. It must never open the login Keychain on the developer's Mac.
 (out/'Keychain.swift').write_text('import Foundation\nimport Security\n'+keychain+'\n'+helpers+move+'}\n')
@@ -38,7 +46,7 @@ sources="$root/apps/ios/IPhoneUseRemote/Sources"
 xcrun swiftc -parse-as-library -swift-version 6 -target "$(uname -m)-apple-macosx13.0" \
   "$sources/ConcurrencyCompatibility.swift" "$sources/Devices.swift" \
   "$sources/LockReadiness.swift" "$sources/Connection.swift" "$sources/AppLanguage.swift" \
-  "$sources/DaemonClient.swift" "$check_dir/PairLink.swift" \
+  "$sources/DaemonClient.swift" "$sources/Tailcat.swift" "$check_dir/PairLink.swift" "$check_dir/TailcatLibrary.swift" \
   "$check_dir/BrowserError.swift" "$check_dir/Keychain.swift" \
   "$root/scripts/remote-connection-check.swift" \
   -o "$check_dir/check"

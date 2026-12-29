@@ -337,14 +337,35 @@ depends on the team:
 
 `--no-install` only builds; `--no-pair` skips the USB pairing. From a checkout,
 `IPHONE_USE_APP_SRC=$PWD iphone-use setup-app` builds the checkout's sources (it needs
-`xcodegen`, `scripts/build-browser-session.sh device` and the launcher library built by
+`xcodegen`, `scripts/build-browser-session.sh device`, `scripts/build-tailcat.sh device` (Go) and the launcher library built by
 `experiments/phone-self-host/launcher/build.sh`; see `apps/ios/README.md`).
 
 ## Control from anywhere (Tailscale / Cloudflare Tunnel)
 
 The daemon listens on this Mac. To control the phone from another network (cellular,
-office, a hotel), let the daemon run a tunnel for you. Both keep working across
-reinstalls and upgrades, and both still ask for the daemon's password.
+office, a hotel), let the daemon run a tunnel for you. All three ways keep working across
+reinstalls and upgrades, and none opens the phone to anyone without the daemon's password
+or a pairing.
+
+**Scan and go** (the Phone Use Remote app; no account, no VPN app):
+
+```bash
+iphone-use remote tailcat on
+```
+
+Then scan the QR code as usual (**Scan** on the web page, or `iphone-use remote pair` for
+a phone in another network). The app uses the LAN when the Mac answers there and
+the tunnel everywhere else, and changes over by itself. A phone paired before learns the
+tunnel the next time it signs in on the Mac's network; no new scan.
+
+It is built on [Tailcat](https://github.com/tailscale/tailcat), Tailscale's encrypted data
+plane without the account. The two connect directly where the networks allow it, else
+through Tailscale's public relays, which see only encrypted data, are rate-limited and come
+with no guarantee. To use a relay of your own, save its DERP region as JSON in
+`~/.iphone-use/remote/tailcat-region.json`. The Mac lets in only phones it paired with. A
+new phone reaches nothing but the pairing page, and only while a QR code is valid. `off`
+keeps the phones for the next `on`; `reset` forgets them and gives the Mac a new address.
+Browsers and agents cannot use this way in; for them turn on one of the next two.
 
 **Tailscale** (recommended: private, end-to-end encrypted, full video):
 
@@ -388,14 +409,14 @@ Then:
 
 - `iphone-use remote status` shows what is on and the addresses (`--json` for scripts);
   `/agent/status` carries the same as `remote`.
-- `iphone-use remote pair` prints a one-time QR code and link for that address: scan
+- `iphone-use remote pair` prints a one-time QR code and link for each way that is on: scan
   it with the phone or computer you will control from. The **Scan** button on the web
   page lists the remote address first as well.
 - Agents on another computer: see [below](#let-agents-drive-phones-on-another-computer), or set
   `IPHONE_USE_URL=<address>
   IPHONE_USE_TOKEN=<daemon password or agent token>`.
 - Remote access is refused while the daemon has no password. The helpers' logs are in
-  `~/.iphone-use/remote/` (`tailnet.log`, `cloudflared.log`); the Tailscale helper
+  `~/.iphone-use/remote/` (`tailcat.log`, `tailnet.log`, `cloudflared.log`); the Tailscale helper
   does not upload logs to Tailscale.
 
 ## Let agents drive phones on another computer

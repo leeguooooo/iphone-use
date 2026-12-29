@@ -13,6 +13,7 @@ The Rust daemon spawns and supervises it; it is not meant to be run by hand.
 iphone-use-tailnet serve --state-dir DIR --hostname NAME --upstream http://127.0.0.1:44321 --status-file PATH
                          [--allow-tailnet-members] [--auth-key-file FILE] [--control-url URL] [--plain-port 44321]
 iphone-use-tailnet logout --state-dir DIR [--control-url URL]
+iphone-use-tailnet tailcat --dir DIR --upstream http://127.0.0.1:44321 --status-file PATH [--base-path /PREFIX] [--region-file FILE]
 iphone-use-tailnet --version
 ```
 
@@ -89,3 +90,16 @@ our forwarding headers and an unbuffered stream, another user gets 403, and
 `go.mod` lists test-only modules (vmtest, go-tpm-tools, …) that
 `tstest/integration` pulls in for the end-to-end test. They are not linked into
 the binary; keep them, or `go test -tags integration` stops building.
+
+## tailcat
+
+`tailcat` is the way in for paired phones without a Tailscale account
+(`iphone-use remote tailcat on`). DIR holds `keys.json` (this Mac's identity; the address
+phones keep is made of it, so damaged keys are an error and never replaced), and two files
+the daemon writes: `phones.json`, the keys that may come in, and `open-until`, until when
+an unknown key may reach `/pair` and `/pair/probe`. Requests reach the daemon with
+`X-Iphone-Use-Via: tailcat`.
+
+`phone/` is the other end, a C library for the iPhone app (`scripts/build-tailcat.sh`).
+`phone/build-tags.txt` is tailcat's own list for v0.8.0; take the new one along when raising
+the version. Tailcat promises no stable wire format, so raise it for both ends together.

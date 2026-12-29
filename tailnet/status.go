@@ -155,7 +155,9 @@ func buildStatus(st *ipnstate.Status, allowMembers bool, certReady bool, errMsg 
 }
 
 // writeStatusFile writes the doc atomically (tmp + rename, mode 0600).
-func writeStatusFile(path string, d statusDoc) error {
+func writeStatusFile(path string, d statusDoc) error { return writeJSONFile(path, d) }
+
+func writeJSONFile(path string, d any) error {
 	b, err := json.MarshalIndent(d, "", "  ")
 	if err != nil {
 		return err

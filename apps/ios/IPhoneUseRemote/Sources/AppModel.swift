@@ -258,7 +258,8 @@ final class AppModel: ObservableObject {
     /// instead of adding a twin.
     @discardableResult
     func pair(_ link: PairLink) async -> AddOutcome {
-        await pairing(base: link.base, retryCode: link.code) { client in try await client.pair(code: link.code) }
+        await TailcatRoute.of(link.base)?.offer(link.tailcat)
+        return await pairing(base: link.base, retryCode: link.code) { client in try await client.pair(code: link.code) }
     }
 
     /// Connects a Mac signed in to the same account: no scan, the daemon
@@ -294,7 +295,9 @@ final class AppModel: ObservableObject {
         addError = nil
         defer { adding = false }
         let address = base.absoluteString
-        let client = DaemonClient(base: base)
+        // A Mac paired before has to prove itself where the code leads from
+        // another network (see `TailcatRoute.open`).
+        let client = DaemonClient(base: base, lanKey: DeviceSession.savedLANKey(address))
         let (list, record) = DeviceStore.upsert(address, into: devices)
         let existing = sessions[record.id]
         let session = existing ?? DeviceSession(record: record)

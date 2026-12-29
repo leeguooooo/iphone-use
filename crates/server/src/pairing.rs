@@ -80,6 +80,21 @@ impl Pairing {
         urls
     }
 
+    /// What the app saves this Mac under when it pairs over tailcat: its best
+    /// LAN address, or for a loopback-only daemon its name, which never
+    /// answers, so the app keeps to the tunnel.
+    pub fn app_base(&self, fallback_port: Option<u16>) -> Option<String> {
+        if let Some(url) = self.lan_urls(fallback_port).into_iter().next() {
+            return Some(url);
+        }
+        let port = self.port.or(fallback_port)?;
+        #[cfg(target_os = "macos")]
+        let host = local_hostname().unwrap_or_else(|| "iphone-use.local".into());
+        #[cfg(not(target_os = "macos"))]
+        let host = "iphone-use.local";
+        Some(format!("http://{host}:{port}"))
+    }
+
     /// Mint a fresh single-use code.
     pub fn issue(&self) -> String {
         let mut bytes = [0u8; 16];

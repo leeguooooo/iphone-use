@@ -10,6 +10,8 @@ import UIKit
 struct PairLink: Equatable {
     let base: URL
     let code: String
+    /// Where the Mac is from any other network (`t`), if it offers that.
+    var tailcat: String?
 
     static func parse(_ text: String) -> PairLink? {
         guard let components = URLComponents(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -19,11 +21,12 @@ struct PairLink: Equatable {
             items.first { $0.name == name }?.value.flatMap { $0.isEmpty ? nil : $0 }
         }
         guard let code = value("c") else { return nil }
+        let tailcat = value("t").flatMap { TailcatRoute.isAddress($0) ? $0 : nil }
         switch scheme {
         case "iphoneuse":
             guard components.host == "pair", let u = value("u"),
                   let base = DaemonClient.parse(address: u) else { return nil }
-            return PairLink(base: base, code: code)
+            return PairLink(base: base, code: code, tailcat: tailcat)
         case "http", "https":
             // `/pair`, or `<base path>/pair` for a daemon under a prefix.
             guard components.path == "/pair" || components.path.hasSuffix("/pair"),
@@ -35,7 +38,7 @@ struct PairLink: Equatable {
             guard let rootURL = root.url, let base = DaemonClient.parse(address: rootURL.absoluteString) else {
                 return nil
             }
-            return PairLink(base: base, code: code)
+            return PairLink(base: base, code: code, tailcat: tailcat)
         default:
             return nil
         }
