@@ -356,7 +356,7 @@ fn owner_on(owner: &str, computer: &str, id: &str) -> String {
 /// A client for `phone` at the address that answers now.
 pub async fn connect(phone: &Phone, owner: &str) -> Result<DaemonClient, Unreachable> {
     let url = reach(&phone.urls, phone.key.as_deref()).await?;
-    Ok(DaemonClient::new(url, Some(phone.token.clone())).with_owner(remote_owner(owner)))
+    Ok(DaemonClient::new(url, Some(phone.token.clone())).with_owner(remote_owner(owner)).for_remote_phone())
 }
 
 /// Trade one part of an invite for this computer's own credential.

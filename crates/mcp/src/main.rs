@@ -353,6 +353,7 @@ async fn adopt_remote_instance(name: &str) -> anyhow::Result<()> {
     std::env::set_var("IPHONE_USE_TOKEN", &phone.token);
     let owner = client::set_env("IPHONE_USE_OWNER").unwrap_or_else(|| format!("mcp-{}", std::process::id()));
     std::env::set_var("IPHONE_USE_OWNER", hosts::remote_owner(&owner));
+    client::ADOPTED.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 

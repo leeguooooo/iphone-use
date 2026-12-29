@@ -379,14 +379,17 @@ with tempfile.TemporaryDirectory() as home:
         rc, err = go()
         report("a second run leaves a live one alone", rc == 0 and "another auto-update is running" in err and not log.exists(), err[-300:])
         live.kill(); live.wait()
-        # A command it was in the middle of may hold on for a moment longer.
+        rc, err = go()
+        report("no second installer while a killed run's one is alive",
+               "another auto-update is running" in err and not log.exists(), err[-300:])
+        os.kill(int(Path(f"{log}.busy").read_text()), 9)
+        # Its supervisor notices within a second or so.
         until = time.time() + 20
         while True:
             rc, err = go()
             if "another auto-update is running" not in err or time.time() > until: break
             time.sleep(0.5)
         report("a killed run blocks nothing", rc == 0 and installed_instances(log) == ["default"], f"rc={rc} err={err[-300:]}")
-        os.kill(int(Path(f"{log}.busy").read_text()), 9)
     finally:
         srv.close()
 

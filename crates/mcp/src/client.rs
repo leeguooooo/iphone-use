@@ -35,6 +35,10 @@ pub fn default_remote(env: impl Fn(&str) -> Option<String>) -> Option<String> {
     env("IPHONE_USE_INSTANCE").filter(|name| name.contains('/') && env("IPHONE_USE_URL").is_none())
 }
 
+/// Set once this command's environment was pointed at a phone on another
+/// computer, rather than by the user's own `IPHONE_USE_URL`.
+pub static ADOPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A variable that is set and not blank.
 pub fn set_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|value| !value.trim().is_empty())
@@ -215,6 +219,9 @@ pub struct DaemonClient {
     client: std::sync::Arc<std::sync::OnceLock<Client>>,
     connect_timeout: Duration,
     request_timeout: Duration,
+    /// A phone on another computer: asked for the way [`crate::hosts::reach`]
+    /// chose its address, so a plain http one never through a proxy.
+    remote_phone: bool,
     base_url: String,
     token: Option<String>,
     /// Sent as `X-Phone-Owner` on every control request so the daemon can
@@ -341,7 +348,13 @@ impl DaemonClient {
     /// needs no secret: the installer registers the bare command.
     pub fn from_env() -> Self {
         let (base_url, token) = daemon_target(set_env, instance_env);
-        Self::new(base_url, token)
+        let client = Self::new(base_url, token);
+        if ADOPTED.load(std::sync::atomic::Ordering::Relaxed) { client.for_remote_phone() } else { client }
+    }
+
+    pub(crate) fn for_remote_phone(mut self) -> Self {
+        self.remote_phone = true;
+        self
     }
 
     /// The same session (owner, snapshot baseline, open run) at another
@@ -379,6 +392,7 @@ impl DaemonClient {
             client: std::sync::Arc::default(),
             connect_timeout,
             request_timeout,
+            remote_phone: false,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token,
             owner: std::env::var("IPHONE_USE_OWNER")
@@ -399,7 +413,8 @@ impl DaemonClient {
                 .timeout(self.request_timeout);
             // Installed daemon credentials must stay on this Mac even when
             // the MCP host supplies HTTP_PROXY / ALL_PROXY.
-            let builder = if loopback_daemon_url(&self.base_url).is_some() {
+            let builder = if loopback_daemon_url(&self.base_url).is_some()
+                || (self.remote_phone && self.base_url.starts_with("http://")) {
                 builder.no_proxy()
             } else {
                 builder

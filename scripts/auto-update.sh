@@ -83,6 +83,8 @@ MINUTE="${AUTO_UPDATE_MINUTE:-30}"
 SETTLE_SECS="${AUTO_UPDATE_SETTLE_SECS:-60}"
 case "$SETTLE_SECS" in ''|*[!0-9]*) SETTLE_SECS=60 ;; esac
 # How long one runner prebuild may take before it is stopped.
+INSTALL_TIMEOUT="${AUTO_UPDATE_INSTALL_TIMEOUT:-3600}"
+case "$INSTALL_TIMEOUT" in ''|*[!0-9]*) INSTALL_TIMEOUT=3600 ;; esac
 PREBUILD_TIMEOUT="${AUTO_UPDATE_PREBUILD_TIMEOUT:-1800}"
 case "$PREBUILD_TIMEOUT" in ''|*[!0-9]*) PREBUILD_TIMEOUT=1800 ;; esac
 
@@ -213,43 +215,9 @@ print(f'upgrade current={current} latest={latest}')
 PY
 }
 
-# IPHONE_USE_AUTO_UPDATE_JOB tells install.sh it runs under this job, so it must
-# not reload the job: a bootout would kill the upgrade halfway. Earlier copies of
-# this script passed IPHONE_USE_AUTO_UPDATE=1, which install.sh reads the same way.
-# IPHONE_USE_RELEASE_REF keeps the installer on the release this run decided on.
-# The installer, bounded by INSTALL_TIMEOUT: one that hangs would keep every
-# later night from running. It gets its own process group so TERM reaches all
-# of it; install.sh rolls back on TERM.
-INSTALL_TIMEOUT="${AUTO_UPDATE_INSTALL_TIMEOUT:-3600}"
-INSTALL_TIMED_OUT=0
-bounded_installer() {  # bounded_installer <instance> <release tag>
-    local pid waited=0 rc=0
-    INSTALL_TIMED_OUT=0
-    set -m  # a background job is its own process group
-    # 9 is the run's lock: nothing the installer leaves behind may keep it.
-    run_installer "$1" "$2" </dev/null >>"$LOG" 2>&1 9>&- &
-    pid=$!
-    set +m
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$waited" -ge "$INSTALL_TIMEOUT" ]; then
-            INSTALL_TIMED_OUT=1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            waited=0
-            while kill -0 -- "-$pid" 2>/dev/null && [ "$waited" -lt 60 ]; do
-                sleep 1 9>&-; waited=$((waited + 1))
-            done
-            kill -KILL -- "-$pid" 2>/dev/null || true
-            break
-        fi
-        sleep 1 9>&-; waited=$((waited + 1))
-    done
-    wait "$pid" 2>/dev/null || rc=$?
-    [ "$INSTALL_TIMED_OUT" = 0 ] || rc=124
-    return "$rc"
-}
-
-# One run at a time, by a kernel lock on fd 9: it ends with the process, so a
-# crash or a restart in the middle of a run never leaves it behind.
+# One run at a time, by a kernel lock on fd 9: it ends with the processes that
+# hold it (a run, and the supervisor of its installer), so a crash or a restart
+# in the middle of a run never leaves it behind.
 # 0: held by this run (or no way to lock); 1: another run holds it.
 take_lock() {
     exec 9>"$STATE_DIR/auto-update.flock"
@@ -261,6 +229,10 @@ take_lock() {
     rmdir "$STATE_DIR/auto-update.lock" 2>/dev/null || true
 }
 
+# IPHONE_USE_AUTO_UPDATE_JOB tells install.sh it runs under this job, so it must
+# not reload the job: a bootout would kill the upgrade halfway. Earlier copies of
+# this script passed IPHONE_USE_AUTO_UPDATE=1, which install.sh reads the same way.
+# IPHONE_USE_RELEASE_REF keeps the installer on the release this run decided on.
 run_installer() {  # run_installer <instance> <release tag>
     if [ -n "${AUTO_UPDATE_INSTALLER_CMD:-}" ]; then
         AUTO_UPDATE_INSTANCE="$1" IPHONE_USE_AUTO_UPDATE_JOB=1 bash -c "$AUTO_UPDATE_INSTALLER_CMD"
@@ -270,6 +242,47 @@ run_installer() {  # run_installer <instance> <release tag>
         curl -fsSL -m 120 "$INSTALLER_URL" \
             | IPHONE_USE_AUTO_UPDATE_JOB=1 IPHONE_USE_RELEASE_REF="$2" sh -s -- --instance "$1"
     fi
+}
+
+# The installer, bounded by INSTALL_TIMEOUT: one that hangs would keep every
+# later night from running. It gets its own process group so TERM reaches all
+# of it; install.sh rolls back on TERM. Exit 124: stopped at the limit.
+supervise_installer() {  # supervise_installer <instance> <release tag>
+    local pid waited=0 rc=0 stopped=0
+    set -m  # a background job is its own process group
+    # Nothing the installer leaves behind may keep the lock.
+    run_installer "$1" "$2" 9>&- &
+    pid=$!
+    set +m
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$INSTALL_TIMEOUT" ]; then
+            stopped=1
+            kill -TERM -- "-$pid" 2>/dev/null || true
+            waited=0
+            while kill -0 -- "-$pid" 2>/dev/null && [ "$waited" -lt 60 ]; do
+                sleep 1 9>&-; waited=$((waited + 1))
+            done
+            kill -KILL -- "-$pid" 2>/dev/null || true
+            break
+        fi
+        sleep 1 9>&-; waited=$((waited + 1))
+    done
+    wait "$pid" 2>/dev/null || rc=$?
+    [ "$stopped" = 0 ] || rc=124
+    return "$rc"
+}
+
+# The supervisor is a process (and group) of its own that also holds the lock:
+# if this run is killed, it still ends the installer in time, and no other run
+# starts a second installer meanwhile.
+bounded_installer() {  # bounded_installer <instance> <release tag>
+    local pid rc=0
+    set -m
+    ( supervise_installer "$1" "$2" ) </dev/null >>"$LOG" 2>&1 &
+    pid=$!
+    set +m
+    wait "$pid" || rc=$?
+    return "$rc"
 }
 
 # The installed setup entry point of an instance (setup-runner.sh's own layout).
@@ -475,7 +488,7 @@ cmd_run() {
             log "could not resolve $latest to a commit; the installer comes from main"
         fi
     fi
-    local rc=0 failed=0 upgraded=0 instance plist decision drc before after installer_ok why
+    local rc=0 failed=0 upgraded=0 instance plist decision drc before after irc why
     while read -r instance plist; do
         drc=0
         decision="$(decide "$force" "$reinstall" "$latest" "$instance" "$plist")" || drc=$?
@@ -488,8 +501,8 @@ cmd_run() {
         if [ "$dry" = 1 ]; then log "dry-run: would run the installer now for $instance"; continue; fi
         before="$(status_version "$instance" "$plist")"
         log "upgrading $instance from ${before:-?} to $latest via $INSTALLER_URL"
-        installer_ok=1
-        bounded_installer "$instance" "$latest" || installer_ok=0
+        irc=0
+        bounded_installer "$instance" "$latest" || irc=$?
         after="$(settled_version "$instance" "$plist" "$latest")"
         if [ -n "$after" ] && newer_or_same "$after" "$latest"; then
             upgraded=1
@@ -498,9 +511,9 @@ cmd_run() {
             record "$instance" "$before" "$after" 1 ""
         else
             failed=1
-            if [ "$INSTALL_TIMED_OUT" = 1 ]; then
+            if [ "$irc" = 124 ]; then
                 why="the installer was stopped after ${INSTALL_TIMEOUT}s; see $LOG"
-            elif [ "$installer_ok" = 0 ]; then
+            elif [ "$irc" != 0 ]; then
                 why="the installer failed and rolled back; see $LOG"
             elif [ -n "$after" ]; then
                 why="still $after after the install"
