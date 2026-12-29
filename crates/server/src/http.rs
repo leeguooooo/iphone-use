@@ -2783,9 +2783,12 @@ fn host_grant(state: &AppState, headers: &HeaderMap) -> Option<crate::host_grant
     state.host_grants.check(bearer_credential(headers)?, &key)
 }
 
-/// Whether the caller is another computer rather than this Mac's owner.
+/// Whether the caller presents another computer's credential rather than this
+/// Mac's own. Judged by the token's form, not by reading the grants again: one
+/// revoked (or unreadable) since the request was let in is still not the owner.
 pub(crate) fn is_host_grant(state: &AppState, headers: &HeaderMap) -> bool {
-    !check_master_bearer(state, headers) && host_grant(state, headers).is_some()
+    !check_master_bearer(state, headers)
+        && bearer_credential(headers).is_some_and(|token| token.starts_with(crate::host_grants::TOKEN_PREFIX.as_bytes()))
 }
 
 /// [`agent_auth`] for the routes that hand out or manage credentials: a

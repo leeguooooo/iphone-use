@@ -119,7 +119,7 @@ fn invite(names: &[String], plain: bool) -> Result<i32> {
     }
     ensure!(!phones.is_empty(), "no phone here can be shared yet (see above)");
     let names: Vec<String> = phones.iter().map(|phone| phone.instance.clone()).collect();
-    let text = Invite { computer: hosts::computer_name(), phones }.encode();
+    let text = Invite { computer: hosts::computer_name(), id: hosts::computer_id()?, phones }.encode();
     if plain {
         println!("{text}");
         return Ok(0);
@@ -147,13 +147,13 @@ fn add(invite: &Invite, label: Option<String>) -> Result<i32> {
     let label = label.unwrap_or_else(|| hosts::label_from(&invite.computer));
     // Before a code is spent.
     ensure!(hosts::split_name(&format!("{label}/x")).is_some(), "a label is lowercase letters, digits and '-', starting with a letter");
-    store.check_label(&label, &invite.computer)?;
+    store.check_label(&label, &invite.id)?;
     let mut failed = 0;
     for invited in &invite.phones {
         let name = format!("{label}/{}", invited.instance);
         match block(hosts::redeem(invited))? {
             Ok(phone) => {
-                let old = store.put(&label, &invite.computer, phone)?;
+                let old = store.put(&label, &invite.computer, &invite.id, phone)?;
                 // Saved one by one: the code is spent.
                 hosts::save(&path, &store)?;
                 if let Some(old) = old { let _ = block(hosts::give_up(&old))?; }
@@ -184,10 +184,10 @@ fn add_by_token(url: &str, file: &str, label: &str) -> Result<i32> {
     let name = format!("{label}/{}", phone.instance);
     ensure!(hosts::split_name(&name).is_some(), "a label is lowercase letters, digits and '-', starting with a letter");
     let (path, mut store) = store()?;
-    // The address stands in for the computer's name, which it did not tell.
-    let computer = store.hosts.iter().find(|host| host.label == label).map(|host| host.computer.clone())
-        .unwrap_or_else(|| label.to_string());
-    store.put(label, &computer, phone)?;
+    // Only its address says which computer this is.
+    ensure!(store.phone(&name).is_none_or(|old| old.urls == phone.urls),
+        "{name} is already in use for another address; choose a different label, or run iphone-use hosts remove {label} first");
+    store.put(label, label, "", phone)?;
     hosts::save(&path, &store)?;
     println!("✓ {name}");
     Ok(0)

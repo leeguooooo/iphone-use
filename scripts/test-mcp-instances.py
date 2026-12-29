@@ -346,6 +346,45 @@ try:
             assert 'hosts_error' in call('phone_instances')['result']['structuredContent']
             assert 'error' in call('phone_tap', instance='../i13', x=0.1, y=0.1)
             assert not any(row[0] == 'unexpected-proxy' for row in seen), 'a local daemon request reached the environment proxy'
+            # IPHONE_USE_INSTANCE=mini/i13: the server starts with that phone
+            # offline, never uses the local one, and picks it up when it is back.
+            remote_env = {k: v for k, v in env.items() if k not in ('IPHONE_USE_URL', 'IPHONE_USE_TOKEN')}
+            remote_env['IPHONE_USE_INSTANCE'] = 'mini/i13'
+            def as_default(*messages):
+                lines = [{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-06-18',
+                    'capabilities': {}, 'clientInfo': {'name': 'test', 'version': '1'}}},
+                    {'jsonrpc': '2.0', 'method': 'notifications/initialized'}]
+                child = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env=remote_env, text=True)
+                try:
+                    for line in lines: child.stdin.write(json.dumps(line) + '\n')
+                    child.stdin.flush()
+                    assert 'result' in json.loads(child.stdout.readline())
+                    for number, (before, tool) in enumerate(messages, 2):
+                        before()
+                        child.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': number, 'method': 'tools/call',
+                            'params': {'name': tool, 'arguments': {}}}) + '\n')
+                        child.stdin.flush()
+                        yield json.loads(child.stdout.readline())['result']
+                finally:
+                    child.stdin.close()
+                    child.wait(timeout=15)
+            start = len(seen)
+            offline, online = as_default((lambda: remote(urls=['http://127.0.0.1:1']), 'phone_status'), (remote, 'phone_status'))
+            assert 'host_unreachable' in json.dumps(offline), offline
+            assert online['_meta']['iphone-use/instance'] == 'mini/i13', online
+            assert all(row[0] == 'B' and row[3] in (None, 'Bearer grant-B') for row in seen[start:]), seen[start:]
+            # An offline command does not need the phone; a phone command refuses.
+            remote(urls=['http://127.0.0.1:1'])
+            flow = Path(home) / 'flow.json'
+            flow.write_text(json.dumps({'version': 1, 'name': 'x', 'description': 'x',
+                'steps': [{'kind': 'shortcut', 'name': 'home'}]}))
+            start = len(seen)
+            for action, code in [('validate', 0), ('run', 1)]:
+                done = subprocess.run([binary, 'flow', action, str(flow)], env=remote_env,
+                    capture_output=True, text=True, timeout=30)
+                assert done.returncode == code, (action, done.stdout, done.stderr)
+            assert len(seen) == start, 'a command for an offline remote phone reached a daemon'
             print('MCP instances: discovery, credential isolation, snapshots, fail-closed routing and token rotation passed')
         finally:
             process.stdin.close()

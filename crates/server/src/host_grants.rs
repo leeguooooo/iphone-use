@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 pub const INVITE_TTL: Duration = Duration::from_secs(600);
 const MAX_INVITES: usize = 8;
 const MAX_GRANTS: usize = 64;
-const TOKEN_PREFIX: &str = "iuh_";
+pub(crate) const TOKEN_PREFIX: &str = "iuh_";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {

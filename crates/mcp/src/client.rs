@@ -24,6 +24,22 @@ fn loopback_daemon_url(value: &str) -> Option<reqwest::Url> {
     local.then_some(url)
 }
 
+/// Stands in for a daemon address when `IPHONE_USE_INSTANCE` names a phone on
+/// another computer that has not been resolved: it reaches nothing, where the
+/// default would be this Mac's own phone.
+const UNRESOLVED_URL: &str = "http://unresolved-remote-phone.invalid";
+
+/// `IPHONE_USE_INSTANCE=macmini/i13` with no explicit address: the phone on
+/// another computer this process means when a call names none.
+pub fn default_remote(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    env("IPHONE_USE_INSTANCE").filter(|name| name.contains('/') && env("IPHONE_USE_URL").is_none())
+}
+
+/// A variable that is set and not blank.
+pub fn set_env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|value| !value.trim().is_empty())
+}
+
 /// Daemon URL and bearer token: the environment first, then the installed
 /// daemon's own LaunchAgent. The agent token wins over the password because
 /// a daemon with an agent token refuses the password as a bearer.
@@ -31,6 +47,9 @@ fn daemon_target(
     env: impl Fn(&str) -> Option<String>,
     plist: impl Fn(&str, &str) -> Option<String>,
 ) -> (String, Option<String>) {
+    if default_remote(&env).is_some() {
+        return (UNRESOLVED_URL.to_string(), None);
+    }
     let label = match env("IPHONE_USE_INSTANCE") {
         Some(name)
             if name != "default"
@@ -321,12 +340,7 @@ impl DaemonClient {
     /// (`IPHONE_USE_INSTANCE` picks a named one), so an MCP client config
     /// needs no secret: the installer registers the bare command.
     pub fn from_env() -> Self {
-        let env = |key: &str| {
-            std::env::var(key)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        };
-        let (base_url, token) = daemon_target(env, instance_env);
+        let (base_url, token) = daemon_target(set_env, instance_env);
         Self::new(base_url, token)
     }
 
@@ -2060,6 +2074,12 @@ pub(crate) mod tests {
                 "http://127.0.0.1:45432".to_string(),
                 Some("agent".to_string())
             )
+        );
+        let remote = |key: &str| (key == "IPHONE_USE_INSTANCE").then(|| "mini/i13".to_string());
+        assert_eq!(
+            daemon_target(remote, |_, _| Some("44321".into())),
+            (UNRESOLVED_URL.to_string(), None),
+            "never this Mac's own phone"
         );
         let i13 = |key: &str| (key == "IPHONE_USE_INSTANCE").then(|| "i13".to_string());
         assert_eq!(

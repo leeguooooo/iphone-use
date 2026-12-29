@@ -33,9 +33,12 @@ pub struct Hosts {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
     pub label: String,
-    /// What that computer calls itself; tells two hosts with one label apart.
+    /// What that computer calls itself. Two can share a name; `id` cannot.
     #[serde(default)]
     pub computer: String,
+    /// That computer's [`computer_id`]; empty for one added by address.
+    #[serde(default)]
+    pub id: String,
     pub phones: Vec<Phone>,
 }
 
@@ -73,6 +76,8 @@ pub struct InvitePhone {
 pub struct Invite {
     #[serde(rename = "h")]
     pub computer: String,
+    #[serde(rename = "m")]
+    pub id: String,
     #[serde(rename = "p")]
     pub phones: Vec<InvitePhone>,
 }
@@ -87,7 +92,7 @@ impl Invite {
             .context("not an invite: paste the whole text `iphone-use hosts invite` printed on the other computer")?;
         let bytes = URL_SAFE_NO_PAD.decode(body).context("the invite is damaged or cut short")?;
         let invite: Self = serde_json::from_slice(&bytes).context("the invite is damaged or cut short")?;
-        ensure!(!invite.phones.is_empty(), "the invite names no phone");
+        ensure!(!invite.phones.is_empty() && !invite.id.is_empty(), "the invite names no phone or no computer");
         for phone in &invite.phones {
             ensure!(valid_name(&phone.instance), "the invite holds an invalid phone name");
             check_urls(&phone.urls)?;
@@ -132,6 +137,17 @@ pub fn computer_name() -> String {
     let end = name.iter().position(|byte| *byte == 0).unwrap_or(name.len());
     let name = String::from_utf8_lossy(&name[..end]).into_owned();
     match name.split('.').next().unwrap_or("").trim() { "" => "computer".into(), name => name.to_string() }
+}
+
+/// An id that stays with this Mac and differs from every other one's, even one
+/// with the same name. A hash, so an invite does not carry the hardware UUID.
+#[cfg(target_os = "macos")]
+pub fn computer_id() -> Result<String> {
+    let mut uuid = [0u8; 16];
+    let wait = libc::timespec { tv_sec: 5, tv_nsec: 0 };
+    // SAFETY: gethostuuid writes 16 bytes and only reads `wait`.
+    ensure!(unsafe { libc::gethostuuid(uuid.as_mut_ptr(), &wait) } == 0, "cannot read this Mac's id");
+    Ok(iu_core::auth::sign(&uuid, "iphone-use computer id v1").chars().take(22).collect())
 }
 
 /// `macmini/i13` → (`macmini`, `i13`). `None` for a name on this computer.
@@ -184,15 +200,15 @@ impl Hosts {
     }
 
     /// Add `phone` under `label`; returns the entry it replaces.
-    pub fn put(&mut self, label: &str, computer: &str, phone: Phone) -> Result<Option<Phone>> {
+    pub fn put(&mut self, label: &str, computer: &str, id: &str, phone: Phone) -> Result<Option<Phone>> {
         ensure!(valid_name(label), "a host label is lowercase letters, digits and '-', starting with a letter");
         let index = match self.hosts.iter().position(|host| host.label == label) {
             Some(index) => {
-                self.check_label(label, computer)?;
+                self.check_label(label, id)?;
                 index
             }
             None => {
-                self.hosts.push(Host { label: label.into(), computer: computer.into(), phones: Vec::new() });
+                self.hosts.push(Host { label: label.into(), computer: computer.into(), id: id.into(), phones: Vec::new() });
                 self.hosts.len() - 1
             }
         };
@@ -203,10 +219,11 @@ impl Hosts {
         Ok(old)
     }
 
-    /// Refuse a label another computer already has.
-    pub fn check_label(&self, label: &str, computer: &str) -> Result<()> {
-        if let Some(host) = self.hosts.iter().find(|host| host.label == label && host.computer != computer) {
-            bail!("{label} is already another computer ({}); choose a different label with --as", host.computer);
+    /// Refuse a label another computer already has: its names must never
+    /// start to mean a different phone.
+    pub fn check_label(&self, label: &str, id: &str) -> Result<()> {
+        if let Some(host) = self.hosts.iter().find(|host| host.label == label && host.id != id) {
+            bail!("{label} is already in use for another computer ({}); choose a different label with --as, or run iphone-use hosts remove {label} first", host.computer);
         }
         Ok(())
     }
@@ -291,7 +308,9 @@ pub fn remote_owner(owner: &str) -> String {
     let computer: String = computer_name().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(24).collect();
     let mut name = format!("{owner}@{computer}");
     if iu_core::owner_process::owner_pid(&name).is_some() || !name.is_ascii() || name.len() > 64 {
-        name = format!("remote-{}@{computer}", std::process::id());
+        // Still one name per owner: two sessions must not share a lease.
+        let hash = hex::encode(iu_core::auth::sign(b"iphone-use owner", owner));
+        name = format!("remote-{}@{computer}", &hash[..24]);
     }
     name
 }
@@ -355,7 +374,7 @@ mod tests {
 
     #[test]
     fn an_invite_survives_the_clipboard_and_a_cut_one_is_refused() {
-        let invite = Invite { computer: "mini".into(), phones: vec![InvitePhone {
+        let invite = Invite { computer: "mini".into(), id: "id".into(), phones: vec![InvitePhone {
             instance: "i13".into(), code: "c".into(), key: "a2V5".into(), urls: vec!["https://x.ts.net/ix".into()] }] };
         let text = invite.encode();
         assert_eq!(Invite::decode(&format!("  {text}\n")).unwrap(), invite);
@@ -372,9 +391,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".iphone-use/hosts.json");
         let mut hosts = load(&path).unwrap();
-        assert!(hosts.put("mini", "Mini", phone("i13", "one")).unwrap().is_none());
-        assert_eq!(hosts.put("mini", "Mini", phone("i13", "two")).unwrap().unwrap().token, "one");
-        assert!(hosts.put("mini", "Other", phone("ix", "x")).is_err());
+        assert!(hosts.put("mini", "Mini", "a", phone("i13", "one")).unwrap().is_none());
+        assert_eq!(hosts.put("mini", "Mini", "a", phone("i13", "two")).unwrap().unwrap().token, "one");
+        // Another Mac of the same name, and one added by address.
+        for id in ["b", ""] { assert!(hosts.put("mini", "Mini", id, phone("i13", "x")).is_err()); }
         save(&path, &hosts).unwrap();
         assert_eq!(load(&path).unwrap(), hosts);
         assert_eq!(hosts.phone("mini/i13").unwrap().token, "two");
@@ -382,6 +402,21 @@ mod tests {
         assert!(!format!("{hosts:?}").contains("two"), "a token must not reach a log");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load(&path).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_computer_keeps_its_id() {
+        assert_eq!(computer_id().unwrap(), computer_id().unwrap());
+        assert_eq!(computer_id().unwrap().len(), 22);
+    }
+
+    #[test]
+    fn long_owners_stay_apart_after_shortening() {
+        let long = "a".repeat(60);
+        let (one, two) = (remote_owner(&format!("{long}-1")), remote_owner(&format!("{long}-2")));
+        assert!(one != two && one.len() <= 64, "{one} {two}");
+        assert_eq!(one, remote_owner(&format!("{long}-1")), "a shared owner is one name in every process");
     }
 
     #[test]

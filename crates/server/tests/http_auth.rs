@@ -5491,5 +5491,19 @@ fn another_computer_gets_its_own_revocable_access_and_no_other_credential() {
         assert_eq!(call("GET", "/agent/status", &laptop, none.clone()).await.unwrap().status(), StatusCode::OK);
         assert_eq!(call("POST", "/agent/host-grants/revoke", &laptop, serde_json::json!({"self": true})).await.unwrap().status(), StatusCode::OK);
         assert_eq!(call("GET", "/agent/status", &laptop, none).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        // Ended between the two checks of one request: here a signed-in
+        // browser's cookie lets it in, and it is still not the owner.
+        let login = app.clone().oneshot(Request::builder().method("POST").uri("/login")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("password=hunter2")).unwrap()).await.unwrap();
+        let cookie = login.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let pair = |bearer: Option<String>| {
+            let mut request = Request::builder().method("POST").uri("/agent/phone-daemon/pair")
+                .header(header::COOKIE, cookie.clone()).header("x-phone-control", "1");
+            if let Some(bearer) = bearer { request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}")); }
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        assert_eq!(pair(Some(mini)).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_ne!(pair(None).await.unwrap().status(), StatusCode::FORBIDDEN);
     });
 }

@@ -325,27 +325,38 @@ fn main() -> anyhow::Result<()> {
     runtime.enable_all().build()?.block_on(run(cli))
 }
 
-/// `IPHONE_USE_INSTANCE=macmini/i13`: point this process at that phone on
+/// Whether a command drives the phone (`Some(true)`), can use it when it is
+/// there (`Some(false)`), or never contacts it. The MCP server resolves its
+/// phone per call instead.
+fn uses_phone(command: &Command) -> Option<bool> {
+    match command {
+        Command::Test { validate: true, .. } => None,
+        Command::Flow { command } => match command {
+            FlowCommand::Validate { .. } | FlowCommand::Update | FlowCommand::Info { .. } | FlowCommand::Add { .. }
+            | FlowCommand::Remove { .. } | FlowCommand::Sources | FlowCommand::Publish { .. } => None,
+            FlowCommand::List { .. } | FlowCommand::Report { .. } => Some(false),
+            FlowCommand::Draft { .. } | FlowCommand::Run { .. } | FlowCommand::Verify { .. } | FlowCommand::Apps { .. } => Some(true),
+        },
+        Command::Test { .. } | Command::Schedule { .. } | Command::Jev { .. } => Some(true),
+    }
+}
+
+/// `IPHONE_USE_INSTANCE=macmini/i13`: point this command at that phone on
 /// another computer. Fails rather than fall back to a phone on this one.
-async fn adopt_remote_instance() -> anyhow::Result<()> {
-    let set = |key: &str| std::env::var(key).ok().filter(|value| !value.trim().is_empty());
-    let Some(name) = set("IPHONE_USE_INSTANCE").filter(|name| name.contains('/')) else { return Ok(()) };
-    if set("IPHONE_USE_URL").is_some() { return Ok(()); }
+async fn adopt_remote_instance(name: &str) -> anyhow::Result<()> {
     let store = hosts::load(&hosts::store_path()?)?;
-    let phone = store.phone(&name)
+    let phone = store.phone(name)
         .ok_or_else(|| anyhow::anyhow!("no phone named {name}; iphone-use hosts list shows the ones you added"))?;
     let url = hosts::reach(&phone.urls, phone.key.as_deref(), None).await
         .map_err(|why| anyhow::anyhow!("{name}: {why}"))?;
     std::env::set_var("IPHONE_USE_URL", url);
     std::env::set_var("IPHONE_USE_TOKEN", &phone.token);
-    if set("IPHONE_USE_OWNER").is_none() {
-        std::env::set_var("IPHONE_USE_OWNER", hosts::remote_owner(&format!("mcp-{}", std::process::id())));
-    }
+    let owner = client::set_env("IPHONE_USE_OWNER").unwrap_or_else(|| format!("mcp-{}", std::process::id()));
+    std::env::set_var("IPHONE_USE_OWNER", hosts::remote_owner(&owner));
     Ok(())
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
-
     // Log to stderr so it does not interfere with the MCP stdio protocol on
     // stdout/stdin.  MCP clients typically capture stderr for diagnostics.
     tracing_subscriber::registry()
@@ -355,8 +366,23 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         )
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
-    adopt_remote_instance().await?;
+    let own_name = client::set_env("IPHONE_USE_OWNER").is_none();
+    let mut adopted = false;
+    if let (Some(name), Some(needed)) = (client::default_remote(client::set_env), cli.command.as_ref().and_then(uses_phone)) {
+        match adopt_remote_instance(&name).await {
+            Err(error) if needed => return Err(error),
+            result => adopted = result.is_ok(),
+        }
+    }
+    let result = dispatch(cli).await;
+    if adopted && own_name {
+        // The other daemon cannot see this process end, as a local one does.
+        server::release_if_owned(&client::DaemonClient::from_env()).await;
+    }
+    result
+}
 
+async fn dispatch(cli: Cli) -> anyhow::Result<()> {
     if let Some(Command::Jev { command: JevCommand::Run { goal, app, max_steps } }) = &cli.command {
         let report = jev::run(
             &client::DaemonClient::from_env(),

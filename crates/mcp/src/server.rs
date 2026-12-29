@@ -1510,6 +1510,20 @@ pub struct AppNotesParams {
     pub text: Option<String>,
 }
 
+/// Give back the phone if `client`'s own session holds it.
+pub async fn release_if_owned(client: &DaemonClient) {
+    let release = async {
+        let status = client.status().await.ok()?;
+        if status.owner.as_deref() != Some(client.owner()) {
+            return None;
+        }
+        client.release_owner().await.ok()
+    };
+    if let Ok(Some(_)) = tokio::time::timeout(std::time::Duration::from_secs(5), release).await {
+        tracing::info!("released this session's phone lease on exit ({})", client.owner());
+    }
+}
+
 impl PhoneHandler {
     pub fn new(daemon: DaemonClient) -> Self {
         Self::with_shared_profile(daemon, std::sync::Arc::new(ToolProfile::from_env()))
@@ -1524,21 +1538,15 @@ impl PhoneHandler {
         if observer() || std::env::var("IPHONE_USE_OWNER").is_ok_and(|v| !v.trim().is_empty()) {
             return;
         }
-        let mut clients = vec![self.daemon.clone()];
+        let mut clients = Vec::new();
+        if crate::client::default_remote(crate::client::set_env).is_none() {
+            clients.push(self.daemon.clone());
+        }
         if let Ok(instances) = self.instances.lock() {
             clients.extend(instances.values().map(|h| h.daemon.clone()));
         }
-        for client in clients {
-            let release = async {
-                let status = client.status().await.ok()?;
-                if status.owner.as_deref() != Some(client.owner()) {
-                    return None;
-                }
-                client.release_owner().await.ok()
-            };
-            if let Ok(Some(_)) = tokio::time::timeout(std::time::Duration::from_secs(5), release).await {
-                tracing::info!("released this session's phone lease on exit ({})", client.owner());
-            }
+        for client in &clients {
+            release_if_owned(client).await;
         }
     }
 
@@ -1895,7 +1903,7 @@ impl PhoneHandler {
                     "device":status.extra.get("device"),"human_handoff":status.extra.get("human_handoff")});
             }
         }
-        let mut body = serde_json::json!({"instances":rows,"selection":"per_call","implicit_target":"configured_daemon","scope":"installed_daemon_instances",
+        let mut body = serde_json::json!({"instances":rows,"selection":"per_call","implicit_target":crate::client::default_remote(crate::client::set_env).unwrap_or_else(|| "configured_daemon".into()),"scope":"installed_daemon_instances",
             "paired_device_discovery_command":"xcrun devicectl list devices"});
         if let Some(error) = hosts_error { body["hosts_error"] = error.into(); }
         let mut result = CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
@@ -4471,6 +4479,9 @@ impl ServerHandler for PhoneHandler {
         if let Some(refusal) = self.profile.refusal(&name) {
             return Ok(refusal.into());
         }
+        // Routed like a named one, so it also survives a change of address.
+        let instance = instance.or_else(|| crate::client::default_remote(crate::client::set_env)
+            .filter(|_| name != "phone_instances"));
         let codex_client = context
             .peer
             .peer_info()
