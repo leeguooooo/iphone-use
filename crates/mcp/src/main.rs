@@ -347,7 +347,7 @@ async fn adopt_remote_instance(name: &str) -> anyhow::Result<()> {
     let store = hosts::load(&hosts::store_path()?)?;
     let phone = store.phone(name)
         .ok_or_else(|| anyhow::anyhow!("no phone named {name}; iphone-use hosts list shows the ones you added"))?;
-    let url = hosts::reach(&phone.urls, phone.key.as_deref(), None).await
+    let url = hosts::reach(&phone.urls, phone.key.as_deref()).await
         .map_err(|why| anyhow::anyhow!("{name}: {why}"))?;
     std::env::set_var("IPHONE_USE_URL", url);
     std::env::set_var("IPHONE_USE_TOKEN", &phone.token);

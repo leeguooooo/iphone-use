@@ -217,7 +217,7 @@ iphone-use hosts check                # 看哪些手机能连上，走的是哪�
 
 之后 `phone_instances` 会列出 `macmini/default`、`macmini/i13`，所有 `phone_*` 工具都认这个名字，例如 `phone_status({"instance":"macmini/i13"})`。MCP 配置不用改，也不用重启。`iphone-use-mcp flow` 和 `test` 用环境变量 `IPHONE_USE_INSTANCE=macmini/i13` 选手机。
 
-- **地址**：邀请里带着那台 daemon 的全部地址，包括局域网、Tailscale、Cloudflare named tunnel 和中继。哪个先答应就用哪个，断了再换。要在局域网外使用，先开好上面任意一种远程方式再生成邀请，之后新增的地址要重新邀请一次。那台 daemon 只监听 127.0.0.1 又没开远程时，无法邀请。
+- **地址**：邀请里带着那台 daemon 的全部地址，包括局域网、Tailscale、Cloudflare named tunnel 和中继。局域网能通就走局域网，中继排最后，断了会自动换。要在局域网外使用，先开好上面任意一种远程方式再生成邀请，之后新增的地址要重新邀请一次。那台 daemon 只监听 127.0.0.1 又没开远程时，无法邀请。
 - **权限**：每台电脑拿到自己的凭据，拿不到密码。凭据能对这些手机做 agent 能做的所有操作，但不能生成登录链接，也不能再邀请别人。在连着手机的 Mac 上，`iphone-use hosts allowed` 列出哪些电脑有权限，`iphone-use hosts revoke ID` 立即收回一台，改密码会全部收回。在 agent 这边，`iphone-use hosts remove macmini` 删掉记录并交还权限。对方连不上时记录会留着，可以稍后重试，或者加 `--force` 只删本机记录。
 - **不会连错手机**：发送凭据之前，对方 daemon 要先证明自己就是发邀请的那台。连不上就报错，不会换成别的手机。局域网的 `http://` 地址本身不加密，和平时在局域网里使用 daemon 一样；Tailscale 和 https 地址是加密的。
 - **对方版本太旧**：没有 `hosts invite` 的版本可以按地址添加：`iphone-use hosts add --url http://192.168.1.50:44321 --token-file token.txt --as macmini`。
