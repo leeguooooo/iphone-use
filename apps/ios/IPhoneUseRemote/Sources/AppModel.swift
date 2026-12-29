@@ -549,8 +549,10 @@ final class AppModel: ObservableObject {
 
     func becameActive() {
         for session in sessions.values {
-            session.suspended = false
+            // First: the network may have changed meanwhile, and leaving
+            // `suspended` opens the stream at once.
             session.becameActive()
+            session.suspended = false
             // A device whose session died while away is retried on return.
             Task { await session.retryIfWaiting() }
         }

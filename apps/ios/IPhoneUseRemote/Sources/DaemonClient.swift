@@ -685,8 +685,12 @@ final class DaemonClient: @unchecked Sendable {
         guard inDoubt else { return true }
         guard let key, request.url?.absoluteString.hasPrefix(aimed.absoluteString + "/") == true,
               await Self.proves(aimed, key: key, session: probeSession) else { return false }
-        routes.withLock { if $0.active == aimed, $0.doubts == doubts { $0.inDoubt = false } }
-        return true
+        // Another network change while it answered makes this proof worthless.
+        return routes.withLock { routes in
+            guard routes.active == aimed, routes.doubts == doubts else { return false }
+            routes.inDoubt = false
+            return true
+        }
     }
 
     /// `request` aimed at the paired address instead of `from`.

@@ -196,8 +196,10 @@ private struct Checks {
             let moving = DaemonClient(base: lanURL, lanKey: proofKey, configuration: normal, probeConfiguration: probe)
             await moving.tailcat!.learn("tc" + String(repeating: "a", count: 40))
             let home = LockedState<Bool>(initialState: true)
+            let changesAgain = LockedState<Bool>(initialState: false)
             FixtureProtocol.handler.withLock { handler in handler = { request in
                 if request.url!.path == "/pair/probe" {
+                    if changesAgain.withLock({ let was = $0; $0 = false; return was }) { moving.doubtRoute() }
                     return home.withLock { $0 } ? proof(request) : .http(200, "{\"proof\":\"invalid\"}")
                 }
                 precondition(home.withLock { $0 }, "the session went to a computer that proved nothing")
@@ -212,6 +214,10 @@ private struct Checks {
             guard case .notSent = await moving.deliver(.home) else { fatalError("a held gesture was not sent") }
             precondition(moving.routeInDoubt)
             home.withLock { $0 = true }
+            // The network changes once more while the address is answering.
+            changesAgain.withLock { $0 = true }
+            do { _ = try await moving.status(); fatalError("must fail") } catch DaemonError.unproven {}
+            precondition(moving.routeInDoubt)
             _ = try await moving.status()
             precondition(!moving.routeInDoubt)
         }
