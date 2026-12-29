@@ -222,6 +222,8 @@ final class DaemonClient: @unchecked Sendable {
         var active: URL
         var lan: [URL]
         var lanKey: Data?
+        /// There is a tunnel to this Mac (as of the last look for a route).
+        var hasTunnel = false
     }
     private let routes: LockedState<Routes>
     /// Short-fused session for route probes: a LAN address that does not
@@ -315,8 +317,9 @@ final class DaemonClient: @unchecked Sendable {
         return components.url
     }
 
-    func login(password: String) async throws {
-        try await prepareAuthenticationRoute()
+    /// `saved`: nobody typed it just now, so it goes only to a proven Mac.
+    func login(password: String, saved: Bool = false) async throws {
+        try await prepareAuthenticationRoute(saved: saved)
         var request = URLRequest(url: base.appendingPathComponent( "login"))
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -384,7 +387,7 @@ final class DaemonClient: @unchecked Sendable {
         var body = fields
         if let key = await tailcat?.publicKey { body["tailcat_key"] = key }
         let byAccount = body["account_token"] != nil
-        if !byAccount { try await prepareAuthenticationRoute() }
+        if !byAccount { try await prepareAuthenticationRoute(saved: body["device_token"] != nil) }
         let endpoint = byAccount ? publicBase : base
         if byAccount {
             guard endpoint.scheme?.lowercased() == "https", endpoint.host != nil,
@@ -562,10 +565,23 @@ final class DaemonClient: @unchecked Sendable {
     /// Saved public tunnel URLs can disappear while the same Mac is still
     /// reachable locally. Authenticate on a LAN route only after its nonce
     /// proof succeeds, before sending any saved password or device token.
-    private func prepareAuthenticationRoute() async throws {
+    /// `saved`: what is about to be sent comes from the Keychain.
+    private func prepareAuthenticationRoute(saved: Bool) async throws {
         let found = await findRoute()
         try Task.checkCancellation()
+        if found == nil, saved, mustProve {
+            // A daemon that answers there with another key: the password
+            // changed, or it is another Mac. Either way the person decides.
+            if await Self.proves(publicBase, key: nil, session: probeSession) { throw DaemonError.sessionExpired }
+            throw DaemonError.transport(.timedOut, "the Mac did not prove itself")
+        }
         use(found)
+    }
+
+    /// Away from home anything may hold the Mac's LAN address. With a tunnel as
+    /// the other way in, nothing saved goes there before it proved itself.
+    var mustProve: Bool {
+        publicBase.scheme == "http" && routes.withLock { $0.hasTunnel && $0.lanKey != nil }
     }
 
     /// The best route now: a LAN address that proves itself, else tailcat,
@@ -603,7 +619,9 @@ final class DaemonClient: @unchecked Sendable {
     func probeLAN() async -> URL? {
         // With another way in, a paired LAN address has to answer to be used.
         var candidates = lanCandidates.filter { $0 != publicBase }
-        if publicBase.scheme == "http", await tailcat?.known == true { candidates.insert(publicBase, at: 0) }
+        let hasTunnel = await tailcat?.known == true
+        routes.withLock { $0.hasTunnel = hasTunnel }
+        if publicBase.scheme == "http", hasTunnel { candidates.insert(publicBase, at: 0) }
         guard !candidates.isEmpty, let lanKey else { return nil }
         let session = probeSession
         return await withTaskGroup(of: URL?.self) { group in
@@ -677,7 +695,7 @@ final class DaemonClient: @unchecked Sendable {
             let lan = ([base] + lanCandidates).first {
                 $0 != publicBase && request.url?.absoluteString.hasPrefix($0.absoluteString + "/") == true
             }
-            guard let lan, lan != publicBase, !onTunnel else {
+            guard let lan, lan != publicBase, !onTunnel, !mustProve else {
                 onLost?()
                 throw Self.wrap(error)
             }

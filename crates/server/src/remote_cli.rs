@@ -106,7 +106,7 @@ pub enum CloudflareAction {
 }
 
 pub fn run(target: &Target, action: Option<RemoteAction>) -> Result<i32> {
-    let state_dir = target.instance.state_dir.clone();
+    let state_dir = target.daemon_state_dir();
     match action.unwrap_or(RemoteAction::Status { json: false }) {
         RemoteAction::Status { json } => {
             let st = remote::status(&state_dir, target.has_password(), target.port());

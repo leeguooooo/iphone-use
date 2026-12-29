@@ -139,6 +139,25 @@ private struct Checks {
         catch { precondition(!events.withLock { $0.contains("POST 192.0.2.4/pair") }) }
         print("PASS: an unproven LAN endpoint never receives the saved credential")
 
+        // A Mac paired at a plain LAN address that also has a tunnel (down here).
+        for answer in ["{\"proof\":\"invalid\"}", "<html>a router</html>"] {
+            keys.withLock { $0 = KeyState() }
+            let normal = URLSessionConfiguration.ephemeral, probe = URLSessionConfiguration.ephemeral
+            normal.protocolClasses = [FixtureProtocol.self]
+            probe.protocolClasses = [FixtureProtocol.self]
+            let away = DaemonClient(base: lanURL, lanKey: proofKey, configuration: normal, probeConfiguration: probe)
+            await away.tailcat!.learn("tc" + String(repeating: "a", count: 40))
+            FixtureProtocol.handler.withLock { handler in handler = { request in
+                precondition(request.url!.path == "/pair/probe" && request.httpBody == nil)
+                return .http(200, answer)
+            } }
+            do { try await away.renew(deviceToken: "synthetic-device-token"); fatalError("must fail") }
+            catch DaemonError.sessionExpired { precondition(answer.contains("proof")) }
+            catch DaemonError.transport(.timedOut, _) { precondition(answer.contains("router")) }
+            do { try await away.login(password: "synthetic-password", saved: true); fatalError("must fail") } catch {}
+        }
+        print("PASS: with a tunnel, a LAN address that proves nothing never receives a saved credential")
+
         FixtureProtocol.handler.withLock { handler in handler = { request in
             precondition(request.url!.host == publicURL.host, "a missing proof key must not use LAN")
             return .http(200, "{\"ok\":true}", cookie)

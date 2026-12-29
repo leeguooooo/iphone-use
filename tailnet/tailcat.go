@@ -65,6 +65,10 @@ const (
 	paired
 )
 
+// expelled: a phone taken off the list goes even while the door is open for a
+// new one; the new one stays.
+func expelled(was, now guest) bool { return now == stranger || now < was }
+
 // door answers who may come in, from the files the daemon writes. They are
 // read for every question: phones come and go rarely, and an old answer would
 // keep a removed phone in.
@@ -237,14 +241,19 @@ func cmdTailcat(args []string) error {
 	}
 	d := door{*dir}
 	var mu sync.Mutex
-	connected := map[string]key.NodePublic{}
+	type caller struct {
+		key key.NodePublic
+		was guest
+	}
+	connected := map[string]caller{}
 	srv := &tailcat.Server{Key: node, PresharedKey: shared, Region: region, Logf: func(string, ...any) {}}
 	srv.AllowClient = func(n key.NodePublic) bool {
-		if d.admits(n.String()) == stranger {
+		now := d.admits(n.String())
+		if now == stranger {
 			return false
 		}
 		mu.Lock()
-		connected[n.String()] = n
+		connected[n.String()] = caller{n, max(now, connected[n.String()].was)}
 		mu.Unlock()
 		return true
 	}
@@ -295,10 +304,13 @@ func cmdTailcat(args []string) error {
 		case <-tick.C:
 			// A phone that was removed keeps nothing open, streams included.
 			mu.Lock()
-			for k, n := range connected {
-				if d.admits(k) == stranger {
-					srv.DisconnectClient(n)
+			for k, c := range connected {
+				now := d.admits(k)
+				if expelled(c.was, now) {
+					srv.DisconnectClient(c.key)
 					delete(connected, k)
+				} else {
+					connected[k] = caller{c.key, now}
 				}
 			}
 			mu.Unlock()

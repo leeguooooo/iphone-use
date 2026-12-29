@@ -383,7 +383,7 @@ final class DeviceSession: ObservableObject, Identifiable {
                 Keychain.save(password: token, for: Self.deviceAccount(address))
                 pendingPair = nil
             } else if let password {
-                try await client.login(password: password)
+                try await client.login(password: password, saved: typed == nil)
                 guard mine == generation else { return }
                 Keychain.save(password: password, for: address)
             }
@@ -503,6 +503,7 @@ final class DeviceSession: ObservableObject, Identifiable {
             self.probeTask = nil
             self.lastProbe = Date()
             guard self.client === client else { return }
+            if hit == nil, client.mustProve { return }
             if client.use(hit) { self.routeChanged() }
         }
     }
@@ -952,10 +953,10 @@ final class DeviceSession: ObservableObject, Identifiable {
                     } catch DaemonError.pairingRevoked where password != nil {
                         // The pairing died (password changed?); the saved password may still work.
                         Keychain.delete(for: Self.deviceAccount(self.address))
-                        try await client.login(password: password!)
+                        try await client.login(password: password!, saved: true)
                     }
                 } else if let password {
-                    try await client.login(password: password)
+                    try await client.login(password: password, saved: true)
                 }
                 Self.saveLANRoutes(of: client, for: self.address)
                 // The stream still carries the old cookie: restart it.

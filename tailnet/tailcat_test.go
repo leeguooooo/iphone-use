@@ -92,3 +92,15 @@ func TestDamagedKeysAreNotReplaced(t *testing.T) {
 		t.Fatal("damaged keys were taken for none")
 	}
 }
+
+func TestARemovedPhoneGoesEvenWhileTheDoorIsOpen(t *testing.T) {
+	for _, c := range []struct {
+		was, now guest
+		want     bool
+	}{{paired, pairing, true}, {paired, stranger, true}, {pairing, stranger, true},
+		{pairing, pairing, false}, {pairing, paired, false}, {paired, paired, false}} {
+		if got := expelled(c.was, c.now); got != c.want {
+			t.Errorf("%v → %v: %v", c.was, c.now, got)
+		}
+	}
+}

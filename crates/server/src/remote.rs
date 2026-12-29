@@ -318,8 +318,19 @@ pub struct TailcatPhones {
 
 /// Phones kept at once; the one that signed in longest ago makes room.
 const TAILCAT_PHONES_MAX: usize = 32;
-/// Serializes the read-change-write of the list within the daemon.
-static TAILCAT_PHONES: Mutex<()> = Mutex::new(());
+
+/// Held while the list changes: the daemon adds phones, `reset` in another
+/// process forgets them. Released when the file drops.
+fn tailcat_lock(state_dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir(state_dir))?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(dir(state_dir).join("tailcat.lock"))?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
 
 pub fn tailcat_phones(state_dir: &Path) -> TailcatPhones {
     read_json(&tailcat_dir(state_dir).join("phones.json")).map(|(list, _)| list).unwrap_or_default()
@@ -337,7 +348,11 @@ pub fn tailcat_admit(state_dir: &Path, key: &str, now: u64) -> std::io::Result<(
     if !tailcat_key_ok(key) {
         return Err(std::io::Error::other("not a tailcat key"));
     }
-    let _guard = TAILCAT_PHONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = tailcat_lock(state_dir)?;
+    // A sign-in that began before a `reset` must not bring its phone back.
+    if !load(state_dir).tailcat.enabled {
+        return Err(std::io::Error::other("tailcat is off"));
+    }
     let mut list = tailcat_phones(state_dir);
     list.phones.retain(|phone| phone.key != key);
     list.phones.push(TailcatPhone { key: key.into(), seen_at: now });
@@ -355,6 +370,7 @@ pub fn tailcat_open(state_dir: &Path, until: u64) -> std::io::Result<()> {
 
 /// Forget every phone and this Mac's address: all of them pair again.
 pub fn tailcat_reset(state_dir: &Path) -> std::io::Result<()> {
+    let _lock = tailcat_lock(state_dir)?;
     for path in [tailcat_dir(state_dir).join("phones.json"), tailcat_dir(state_dir).join("open-until"),
         tailcat_dir(state_dir).join("keys.json"), tailcat_status_path(state_dir)] {
         match std::fs::remove_file(path) {
@@ -1028,6 +1044,8 @@ mod tests {
     fn a_phone_is_let_in_once_and_the_oldest_makes_room() {
         let tmp = tempfile::tempdir().unwrap();
         let key = |n: usize| format!("nodekey:{n:064x}");
+        let switch = |enabled| save(tmp.path(), &RemoteConfig { tailcat: TailcatConfig { enabled }, ..Default::default() }).unwrap();
+        switch(true);
         assert!(tailcat_admit(tmp.path(), "nodekey:zz", 1).is_err());
         assert!(!tailcat_key_ok(&key(1).to_uppercase()));
         for n in 0..TAILCAT_PHONES_MAX {
@@ -1040,6 +1058,11 @@ mod tests {
         assert_eq!(list.len(), TAILCAT_PHONES_MAX);
         assert!(!list.iter().any(|p| p.key == key(1)), "the oldest went");
         assert_eq!(list.iter().filter(|p| p.key == key(0)).count(), 1);
+        // After a reset, a sign-in still under way adds nobody.
+        switch(false);
+        tailcat_reset(tmp.path()).unwrap();
+        assert!(tailcat_admit(tmp.path(), &key(2), 101).is_err());
+        assert!(tailcat_phones(tmp.path()).phones.is_empty());
     }
 
     #[test]
