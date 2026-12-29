@@ -92,6 +92,13 @@ fn store() -> Result<(std::path::PathBuf, Hosts)> {
     Ok((path, store))
 }
 
+/// The store to change, and the lock to keep until it is saved.
+fn store_to_change() -> Result<(std::fs::File, std::path::PathBuf, Hosts)> {
+    let lock = hosts::lock(&hosts::store_path()?)?;
+    let (path, store) = store()?;
+    Ok((lock, path, store))
+}
+
 /// The installed instances, or the ones asked for.
 fn targets(names: &[String]) -> Result<Vec<Target>> {
     let names = if names.is_empty() { iphone_use_mcp::installed_instances()? } else { names.to_vec() };
@@ -143,7 +150,7 @@ fn invite_over_ssh(host: &str) -> Result<String> {
 }
 
 fn add(invite: &Invite, label: Option<String>) -> Result<i32> {
-    let (path, mut store) = store()?;
+    let (_lock, path, mut store) = store_to_change()?;
     let label = label.unwrap_or_else(|| hosts::label_from(&invite.computer));
     // Before a code is spent.
     ensure!(hosts::split_name(&format!("{label}/x")).is_some(), "a label is lowercase letters, digits and '-', starting with a letter");
@@ -183,7 +190,7 @@ fn add_by_token(url: &str, file: &str, label: &str) -> Result<i32> {
     if let Some(name) = status.extra.get("instance").and_then(Value::as_str) { phone.instance = name.into(); }
     let name = format!("{label}/{}", phone.instance);
     ensure!(hosts::split_name(&name).is_some(), "a label is lowercase letters, digits and '-', starting with a letter");
-    let (path, mut store) = store()?;
+    let (_lock, path, mut store) = store_to_change()?;
     // Only its address says which computer this is.
     ensure!(store.phone(&name).is_none_or(|old| old.urls == phone.urls),
         "{name} is already in use for another address; choose a different label, or run iphone-use hosts remove {label} first");
@@ -230,7 +237,7 @@ fn check() -> Result<i32> {
 }
 
 fn remove(label: &str) -> Result<i32> {
-    let (path, mut store) = store()?;
+    let (_lock, path, mut store) = store_to_change()?;
     let index = store.hosts.iter().position(|host| host.label == label).with_context(|| format!("no computer named {label}"))?;
     let host = store.hosts.remove(index);
     hosts::save(&path, &store)?;

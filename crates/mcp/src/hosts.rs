@@ -150,6 +150,11 @@ pub fn computer_id() -> Result<String> {
     Ok(iu_core::auth::sign(&uuid, "iphone-use computer id v1").chars().take(22).collect())
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn computer_id() -> Result<String> {
+    bail!("this system has no computer id")
+}
+
 /// `macmini/i13` → (`macmini`, `i13`). `None` for a name on this computer.
 pub fn split_name(name: &str) -> Option<(&str, &str)> {
     name.split_once('/').filter(|(host, phone)| valid_name(host) && valid_name(phone))
@@ -174,6 +179,16 @@ pub fn load(path: &Path) -> Result<Hosts> {
     file.read_to_string(&mut text)?;
     // Not the parser's own message: it can quote the file, which holds tokens.
     serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("{} is damaged", path.display()))
+}
+
+/// Held from `load` to `save`, so two commands do not undo each other.
+pub fn lock(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::create_dir_all(path.parent().context("no directory")?)?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW).open(path.with_extension("lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 pub fn save(path: &Path, hosts: &Hosts) -> Result<()> {
@@ -305,12 +320,19 @@ pub async fn reach(urls: &[String], key: Option<&str>, preferred: Option<&str>) 
 /// computers can both run an `mcp-123`; the name keeps their leases apart, and
 /// the other daemon never takes the pid for one of its own processes.
 pub fn remote_owner(owner: &str) -> String {
-    let computer: String = computer_name().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(24).collect();
+    // Without an id, one name per process: never one shared with another Mac.
+    let id = computer_id().unwrap_or_else(|_| format!("p{}", std::process::id()));
+    owner_on(owner, &computer_name(), &id)
+}
+
+fn owner_on(owner: &str, computer: &str, id: &str) -> String {
+    let computer: String = computer.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(20).collect();
+    let computer = format!("{computer}-{}", id.chars().take(10).collect::<String>());
     let mut name = format!("{owner}@{computer}");
     if iu_core::owner_process::owner_pid(&name).is_some() || !name.is_ascii() || name.len() > 64 {
         // Still one name per owner: two sessions must not share a lease.
         let hash = hex::encode(iu_core::auth::sign(b"iphone-use owner", owner));
-        name = format!("remote-{}@{computer}", &hash[..24]);
+        name = format!("remote-{}@{computer}", &hash[..16]);
     }
     name
 }
@@ -416,6 +438,9 @@ mod tests {
         let long = "a".repeat(60);
         let (one, two) = (remote_owner(&format!("{long}-1")), remote_owner(&format!("{long}-2")));
         assert!(one != two && one.len() <= 64, "{one} {two}");
+        for owner in ["claude", &long] {
+            assert_ne!(owner_on(owner, "MacBook-Pro", "aaaa"), owner_on(owner, "MacBook-Pro", "bbbb"), "two Macs of one name");
+        }
         assert_eq!(one, remote_owner(&format!("{long}-1")), "a shared owner is one name in every process");
     }
 
