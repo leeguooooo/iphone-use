@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 
-use iphone_use_mcp::{client, compat, contrib, flow, http, jev, registry, schedule, server, suite};
+use iphone_use_mcp::{client, compat, contrib, flow, hosts, http, jev, registry, schedule, server, suite};
 
 const JEV_MODEL_ENV: &str = "Model environment:\n  TYPESAFE_API_KEY     Jev provider/gateway key (or ~/.config/typesafe/key)\n  TYPESAFE_BASE_URL    Versioned Jev-compatible base, default https://api.typesafe.ai/v1\n                      Include /v1 or your gateway prefix; /systemone is appended.\n                      Whitespace/trailing slashes are trimmed; empty uses the default.\n  TYPESAFE_MODEL       Jev model name, default jev-latest\n  TEXT_MODEL_API_KEY   Separate text-generation key (or ~/.config/openrouter/key)\n  TEXT_MODEL_BASE_URL  Separate text-generation base\n  TEXT_MODEL           Text-generation model name";
 
@@ -325,6 +325,25 @@ fn main() -> anyhow::Result<()> {
     runtime.enable_all().build()?.block_on(run(cli))
 }
 
+/// `IPHONE_USE_INSTANCE=macmini/i13`: point this process at that phone on
+/// another computer. Fails rather than fall back to a phone on this one.
+async fn adopt_remote_instance() -> anyhow::Result<()> {
+    let set = |key: &str| std::env::var(key).ok().filter(|value| !value.trim().is_empty());
+    let Some(name) = set("IPHONE_USE_INSTANCE").filter(|name| name.contains('/')) else { return Ok(()) };
+    if set("IPHONE_USE_URL").is_some() { return Ok(()); }
+    let store = hosts::load(&hosts::store_path()?)?;
+    let phone = store.phone(&name)
+        .ok_or_else(|| anyhow::anyhow!("no phone named {name}; iphone-use hosts list shows the ones you added"))?;
+    let url = hosts::reach(&phone.urls, phone.key.as_deref(), None).await
+        .map_err(|why| anyhow::anyhow!("{name}: {why}"))?;
+    std::env::set_var("IPHONE_USE_URL", url);
+    std::env::set_var("IPHONE_USE_TOKEN", &phone.token);
+    if set("IPHONE_USE_OWNER").is_none() {
+        std::env::set_var("IPHONE_USE_OWNER", hosts::remote_owner(&format!("mcp-{}", std::process::id())));
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> anyhow::Result<()> {
 
     // Log to stderr so it does not interfere with the MCP stdio protocol on
@@ -336,6 +355,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         )
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
+    adopt_remote_instance().await?;
 
     if let Some(Command::Jev { command: JevCommand::Run { goal, app, max_steps } }) = &cli.command {
         let report = jev::run(

@@ -391,11 +391,53 @@ Then:
 - `iphone-use remote pair` prints a one-time QR code and link for that address: scan
   it with the phone or computer you will control from. The **Scan** button on the web
   page lists the remote address first as well.
-- Agents and MCP clients on another computer: `IPHONE_USE_URL=<address>
+- Agents on another computer: see [below](#let-agents-drive-phones-on-another-computer), or set
+  `IPHONE_USE_URL=<address>
   IPHONE_USE_TOKEN=<daemon password or agent token>`.
 - Remote access is refused while the daemon has no password. The helpers' logs are in
   `~/.iphone-use/remote/` (`tailnet.log`, `cloudflared.log`); the Tailscale helper
   does not upload logs to Tailscale.
+
+## Let agents drive phones on another computer
+
+An agent on one computer can use the phones connected to another, by name. On the Mac with
+the phones:
+
+```bash
+iphone-use hosts invite               # prints one command to run on the other computer
+```
+
+On the computer with the agent, run what it printed within 10 minutes:
+
+```bash
+iphone-use hosts add iuhosts1_… --as macmini
+iphone-use hosts check                # which phones answer, and through which address
+```
+
+Or do both from the agent's computer when it can ssh there: `iphone-use hosts add --ssh leo@macmini.local`.
+
+`phone_instances` then lists those phones as `macmini/default`, `macmini/i13`, and every
+`phone_*` tool takes that name: `phone_status({"instance":"macmini/i13"})`. No MCP
+configuration changes and no restart. For `iphone-use-mcp flow` and `test`, set
+`IPHONE_USE_INSTANCE=macmini/i13`.
+
+- **Addresses.** The invite carries every address that daemon has: LAN, Tailscale, Cloudflare
+  named tunnel, relay. The one that answers first is used, and another is tried when it stops
+  answering. For use outside the LAN, turn on one of the options above *before* making the
+  invite; an address added later needs a new invite. The other computer must run a daemon that
+  listens beyond 127.0.0.1 or has remote access on.
+- **Access.** Each computer gets a credential of its own, never the password. It allows
+  everything an agent can do with those phones, but cannot create sign-in links or further
+  invites. On the Mac with the phones, `iphone-use hosts allowed` lists the computers and
+  `iphone-use hosts revoke ID` ends one's access at once; changing the password ends all of
+  them. `iphone-use hosts remove macmini` forgets the phones on the agent's side and gives the
+  access up.
+- **Which phone.** Before the credential is sent, the daemon has to prove it is the one that
+  made the invite. A phone that cannot be reached is an error; another one is never used instead.
+  Over a plain `http://` LAN address the traffic itself is not encrypted, as with any LAN use of
+  the daemon; Tailscale and https addresses are.
+- **Older iphone-use there.** One without `hosts invite` can be added by address:
+  `iphone-use hosts add --url http://192.168.1.50:44321 --token-file token.txt --as macmini`.
 
 ## Sign in to an account (the app finds this Mac without a QR code)
 

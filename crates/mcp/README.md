@@ -519,6 +519,15 @@ the current stage (for example an Xcode build after an update).
   verbose output.  Stderr is forwarded to the MCP client's diagnostics view
   and never mixed with the stdio protocol stream.
 
+### Phones on another computer
+
+After `iphone-use hosts add` (see [the guide](../../docs/guide.md#let-agents-drive-phones-on-another-computer)),
+`phone_instances` also lists `macmini/i13` and every `phone_*` tool accepts that
+name as `instance`. A call that cannot reach it is `not_sent` with
+`host_unreachable`, `host_not_paired` or `unknown_remote_phone`; no other phone
+is used. The addresses and credentials are in `~/.iphone-use/hosts.json` (0600),
+read on every call.
+
 ### Selecting an installed instance per call
 
 Call `phone_instances` to list local installed daemons. Every other `phone_*`

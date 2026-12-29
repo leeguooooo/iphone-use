@@ -10,11 +10,14 @@ pub mod contrib;
 pub mod device;
 pub mod flow;
 pub mod hints;
+pub mod hosts;
 pub mod http;
 pub mod jev;
 mod instances;
 /// A client for a named installed daemon instance (`default`, `i13`, …).
 pub use instances::client as instance_client;
+/// The names of the daemon instances installed on this Mac.
+pub use instances::names as installed_instances;
 pub mod outputs;
 pub mod registry;
 pub mod schedule;

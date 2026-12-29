@@ -5431,3 +5431,65 @@ fn a_read_only_batch_on_a_released_managed_phone_never_bootstraps_automation() {
         assert!(state.released.load(Ordering::Acquire));
     });
 }
+
+#[test]
+fn another_computer_gets_its_own_revocable_access_and_no_other_credential() {
+    block(async {
+        let app = http::router(build_state(Some("hunter2")));
+        let call = |method: &str, path: &str, bearer: &str, body: serde_json::Value| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:45432")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header("x-phone-control", "1")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        let none = serde_json::json!({});
+        assert_eq!(call("POST", "/agent/host-invite", "wrong", none.clone()).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let grant = |name: &'static str| {
+            let call = &call;
+            async move {
+                let invite = body_json(call("POST", "/agent/host-invite", "hunter2", serde_json::json!({})).await.unwrap()).await;
+                assert!(!invite.to_string().contains("hunter2"));
+                let spend = serde_json::json!({"code": invite["code"], "name": name});
+                let resp = call("POST", "/pair/host", "", spend.clone()).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let answer = body_json(resp).await;
+                // Once only.
+                assert_eq!(call("POST", "/pair/host", "", spend).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+                (answer["id"].as_str().unwrap().to_string(), answer["token"].as_str().unwrap().to_string())
+            }
+        };
+        let (mini_id, mini) = grant("mini").await;
+        let (_, laptop) = grant("laptop").await;
+        // An invite is not a browser or app pairing code, and the reverse.
+        let invite = body_json(call("POST", "/agent/host-invite", "hunter2", none.clone()).await.unwrap()).await;
+        let resp = app.clone().oneshot(Request::builder().method("POST").uri("/pair")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({"code": invite["code"]}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        assert_eq!(call("GET", "/agent/status", &mini, none.clone()).await.unwrap().status(), StatusCode::OK);
+        // The agent API is open to it, the routes that hand out access are not.
+        for (method, path) in [("POST", "/agent/login-link"), ("POST", "/agent/host-invite"), ("GET", "/agent/host-grants"),
+            ("GET", "/agent/account"), ("POST", "/agent/account/logout"), ("POST", "/agent/host-grants/revoke")] {
+            let resp = call(method, path, &mini, serde_json::json!({"id": mini_id})).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+        assert_eq!(call("POST", "/agent/phone-daemon/pair", &mini, none.clone()).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        let list = body_json(call("GET", "/agent/host-grants", "hunter2", none.clone()).await.unwrap()).await;
+        assert_eq!(list["computers"].as_array().unwrap().len(), 2);
+        assert!(!list.to_string().contains(&mini) && !list.to_string().contains("hash"));
+
+        // Revoked by the owner; the other computer keeps its access until it gives it up itself.
+        assert_eq!(call("POST", "/agent/host-grants/revoke", "hunter2", serde_json::json!({"id": mini_id})).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(call("GET", "/agent/status", &mini, none.clone()).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call("GET", "/agent/status", &laptop, none.clone()).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(call("POST", "/agent/host-grants/revoke", &laptop, serde_json::json!({"self": true})).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(call("GET", "/agent/status", &laptop, none).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    });
+}

@@ -330,6 +330,20 @@ impl DaemonClient {
         Self::new(base_url, token)
     }
 
+    /// The same session (owner, snapshot baseline, open run) at another
+    /// address of the same daemon.
+    pub(crate) fn at(&self, base_url: &str) -> Self {
+        Self {
+            client: std::sync::Arc::default(),
+            base_url: base_url.to_string(),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn has_token(&self, token: &str) -> bool {
+        self.token.as_deref() == Some(token)
+    }
+
     /// The same client acting for another owner (a scheduled run, a task).
     pub fn with_owner(mut self, owner: impl Into<String>) -> Self {
         self.owner = owner.into();

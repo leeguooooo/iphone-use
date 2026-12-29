@@ -195,8 +195,32 @@ iphone-use remote cloudflare on --token-file token.txt --url https://phone.examp
 
 - `iphone-use remote status` 显示开了哪些、地址是什么（脚本用 `--json`）；`/agent/status` 的 `remote` 字段内容相同。
 - `iphone-use remote pair` 打印这个地址的一次性二维码和链接，用你要拿来远程控制的手机或电脑扫。网页上的「扫码」也会把远程地址排在最前面。
-- 别的电脑上的 agent 和 MCP 客户端：`IPHONE_USE_URL=<地址> IPHONE_USE_TOKEN=<daemon 密码或 agent token>`。
+- 别的电脑上的 agent：见下面[让 agent 操作别的电脑上的手机](#让-agent-操作别的电脑上的手机)，也可以直接设 `IPHONE_USE_URL=<地址> IPHONE_USE_TOKEN=<daemon 密码或 agent token>`。
 - daemon 没设密码时拒绝开启远程访问。两个小程序的日志在 `~/.iphone-use/remote/`（`tailnet.log`、`cloudflared.log`）；Tailscale 小程序不向 Tailscale 上传日志。
+
+## 让 agent 操作别的电脑上的手机
+
+一台电脑上的 agent 可以按名字使用另一台电脑连着的手机。先在连着手机的 Mac 上运行：
+
+```bash
+iphone-use hosts invite               # 打印一条命令，拿到另一台电脑上运行
+```
+
+10 分钟内，在跑 agent 的电脑上运行它打印的命令：
+
+```bash
+iphone-use hosts add iuhosts1_… --as macmini
+iphone-use hosts check                # 看哪些手机能连上，走的是哪个地址
+```
+
+能 ssh 到那台 Mac 时，一条命令就够：`iphone-use hosts add --ssh leo@macmini.local`。
+
+之后 `phone_instances` 会列出 `macmini/default`、`macmini/i13`，所有 `phone_*` 工具都认这个名字，例如 `phone_status({"instance":"macmini/i13"})`。MCP 配置不用改，也不用重启。`iphone-use-mcp flow` 和 `test` 用环境变量 `IPHONE_USE_INSTANCE=macmini/i13` 选手机。
+
+- **地址**：邀请里带着那台 daemon 的全部地址，包括局域网、Tailscale、Cloudflare named tunnel 和中继。哪个先答应就用哪个，断了再换。要在局域网外使用，先开好上面任意一种远程方式再生成邀请，之后新增的地址要重新邀请一次。那台 daemon 只监听 127.0.0.1 又没开远程时，无法邀请。
+- **权限**：每台电脑拿到自己的凭据，拿不到密码。凭据能对这些手机做 agent 能做的所有操作，但不能生成登录链接，也不能再邀请别人。在连着手机的 Mac 上，`iphone-use hosts allowed` 列出哪些电脑有权限，`iphone-use hosts revoke ID` 立即收回一台，改密码会全部收回。在 agent 这边，`iphone-use hosts remove macmini` 删掉记录并交还权限。
+- **不会连错手机**：发送凭据之前，对方 daemon 要先证明自己就是发邀请的那台。连不上就报错，不会换成别的手机。局域网的 `http://` 地址本身不加密，和平时在局域网里使用 daemon 一样；Tailscale 和 https 地址是加密的。
+- **对方版本太旧**：没有 `hosts invite` 的版本可以按地址添加：`iphone-use hosts add --url http://192.168.1.50:44321 --token-file token.txt --as macmini`。
 
 ## 登录账号（App 不用扫码就能找到这台 Mac）
 

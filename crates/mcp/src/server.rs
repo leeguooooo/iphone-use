@@ -1001,7 +1001,12 @@ pub struct PhoneHandler {
     /// recently for the idle release, and this session's own task end
     /// clears it.
     usable_seen: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// For a phone on another computer: when its address last answered.
+    route_seen: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
+
+/// How long a remote phone's address is used without asking it again.
+const ROUTE_FRESH: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Parameters for [`PhoneHandler::phone_login`].
 #[derive(Debug, Default, serde::Deserialize, JsonSchema)]
@@ -1551,7 +1556,57 @@ impl PhoneHandler {
             profile,
             instances: std::sync::Arc::default(),
             usable_seen: std::sync::Arc::default(),
+            route_seen: std::sync::Arc::default(),
         }
+    }
+
+    fn note_route(&self, good: bool) {
+        if let Ok(mut seen) = self.route_seen.lock() {
+            *seen = good.then(std::time::Instant::now);
+        }
+    }
+
+    /// The handler for `name`: an installed instance (`i13`), or a phone on
+    /// another computer (`macmini/i13`). Never falls back to another phone.
+    async fn select(&self, name: &str) -> Result<Self, SelectError> {
+        if crate::hosts::split_name(name).is_none() {
+            return self.for_instance(name).map_err(|_| SelectError::Local);
+        }
+        let hosts = crate::hosts::store_path().and_then(|path| crate::hosts::load(&path))
+            .map_err(|error| SelectError::Remote("hosts_unavailable", format!("{error:#}")))?;
+        let phone = hosts.phone(name).ok_or_else(|| SelectError::Remote("unknown_remote_phone",
+            format!("{name} is not among the phones added with iphone-use hosts add; phone_instances lists them")))?;
+        self.for_remote(name, phone).await
+    }
+
+    async fn for_remote(&self, name: &str, phone: &crate::hosts::Phone) -> Result<Self, SelectError> {
+        let known = self.instances.lock().ok().and_then(|instances| instances.get(name).cloned())
+            .filter(|handler| handler.daemon.has_token(&phone.token)
+                && phone.urls.iter().any(|url| url == handler.daemon.base_url()));
+        if let Some(handler) = &known {
+            let fresh = handler.route_seen.lock().ok().and_then(|seen| *seen)
+                .is_some_and(|at| at.elapsed() < ROUTE_FRESH);
+            if fresh { return Ok(handler.clone()); }
+        }
+        let unreachable = |why: crate::hosts::Unreachable| SelectError::Remote(match why {
+            crate::hosts::Unreachable::Offline => "host_unreachable",
+            crate::hosts::Unreachable::NotPaired => "host_not_paired",
+        }, format!("{name}: {why}"));
+        let handler = match known {
+            Some(mut handler) => {
+                let now = handler.daemon.base_url().to_string();
+                let url = crate::hosts::reach(&phone.urls, phone.key.as_deref(), Some(&now)).await.map_err(unreachable)?;
+                // Another route to the same daemon keeps the session.
+                if url != now { handler.daemon = handler.daemon.at(&url); }
+                handler
+            }
+            None => Self::with_shared_profile(
+                crate::hosts::connect(phone, self.daemon.owner(), None).await.map_err(unreachable)?,
+                self.profile.clone()),
+        };
+        handler.note_route(true);
+        self.instances.lock().map_err(|_| SelectError::Local)?.insert(name.to_string(), handler.clone());
+        Ok(handler)
     }
 
     fn note_usable(&self, usable: bool) {
@@ -1776,13 +1831,19 @@ impl PhoneHandler {
 impl PhoneHandler {
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "List installed local daemons, read-only. Does not claim or reconnect. Choose by device and pass instance on each other call. Omission uses the configured daemon. For unconfigured targets check devicectl and iphone-use doctor on the host."
+        description = "List installed local daemons and phones on added computers (host/instance), read-only. Does not claim or reconnect. Choose by device and pass instance on each other call. Omission uses the configured daemon. For unconfigured targets check devicectl and iphone-use doctor on the host."
     )]
     async fn phone_instances(&self) -> CallToolResult {
-        let names = match crate::instances::names() {
+        let mut names = match crate::instances::names() {
             Ok(names) => names,
             Err(_) => return CallToolResult::error(vec![ContentBlock::text("installed-instance discovery failed")]),
         };
+        // A damaged hosts file is reported, and hides no local phone.
+        let (hosts, hosts_error) = match crate::hosts::store_path().and_then(|path| crate::hosts::load(&path)) {
+            Ok(hosts) => (hosts, None),
+            Err(error) => (Default::default(), Some(format!("{error:#}"))),
+        };
+        names.extend(hosts.phones().map(|(name, _)| name));
         // Keep discovery order even when a slow daemon replies last. Dropping
         // the JoinSet cancels outstanding GETs if the MCP request goes away.
         use std::time::Duration;
@@ -1796,19 +1857,37 @@ impl PhoneHandler {
         loop {
             while pending.len() < 4 && Instant::now() < deadline {
                 let Some((index, name)) = queue.next() else { break };
+                rows[index]["error"] = "status_unavailable".into();
+                if crate::hosts::split_name(&name).is_some() {
+                    let this = self.clone();
+                    pending.spawn(async move {
+                        let until = deadline.min(Instant::now() + Duration::from_secs(6));
+                        let status = timeout_at(until, async {
+                            let handler = this.select(&name).await.map_err(|error| error.code())?;
+                            handler.daemon.status().await.map_err(|error| {
+                                handler.note_route(false);
+                                if format!("{error:#}").contains("401") { "access_revoked" } else { "status_unavailable" }
+                            })
+                        }).await.unwrap_or(Err("host_unreachable"));
+                        (index, name, status)
+                    });
+                    continue;
+                }
                 let Ok(handler) = self.for_instance(&name) else {
                     rows[index]["error"] = "invalid_or_unavailable_configuration".into();
                     continue;
                 };
-                rows[index]["error"] = "status_unavailable".into();
                 pending.spawn(async move {
                     let until = deadline.min(Instant::now() + Duration::from_secs(2));
                     let status = timeout_at(until, handler.daemon.status()).await;
-                    (index, name, status)
+                    (index, name, status.ok().and_then(Result::ok).ok_or("status_unavailable"))
                 });
             }
             let Some(reply) = pending.join_next().await else { break };
-            if let Ok((index, name, Ok(Ok(status)))) = reply {
+            if let Ok((index, _, Err(error))) = &reply {
+                rows[*index]["error"] = (*error).into();
+            }
+            if let Ok((index, name, Ok(status))) = reply {
                 rows[index] = serde_json::json!({"instance":name,"available":true,
                     "drivable":status.drivable,"released":status.released,"owner":status.owner,
                     "target_configured":status.target_configured,"recovery_owner":status.recovery_owner,
@@ -1816,8 +1895,9 @@ impl PhoneHandler {
                     "device":status.extra.get("device"),"human_handoff":status.extra.get("human_handoff")});
             }
         }
-        let body = serde_json::json!({"instances":rows,"selection":"per_call","implicit_target":"configured_daemon","scope":"installed_daemon_instances",
+        let mut body = serde_json::json!({"instances":rows,"selection":"per_call","implicit_target":"configured_daemon","scope":"installed_daemon_instances",
             "paired_device_discovery_command":"xcrun devicectl list devices"});
+        if let Some(error) = hosts_error { body["hosts_error"] = error.into(); }
         let mut result = CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
         result.structured_content = Some(body);
         result
@@ -4376,7 +4456,8 @@ impl ServerHandler for PhoneHandler {
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         let instance = request.arguments.as_mut().and_then(|args| args.remove("instance"));
         let instance = match instance {
-            Some(serde_json::Value::String(name)) if crate::instances::valid_name(&name) => Some(name),
+            Some(serde_json::Value::String(name)) if crate::instances::valid_name(&name)
+                || crate::hosts::split_name(&name).is_some() => Some(name),
             Some(_) => return Err(rmcp::ErrorData::invalid_params("instance must be a valid installed-instance name", None)),
             None => None,
         };
@@ -4395,8 +4476,13 @@ impl ServerHandler for PhoneHandler {
             .peer_info()
             .is_some_and(|info| is_codex_client(&info.client_info.name));
         let selected = match instance.as_deref() {
-            Some(name) => Some(self.for_instance(name).map_err(|_| rmcp::ErrorData::invalid_params(
-                "installed instance unavailable or unsafe; no action sent and no other phone selected", None))?),
+            Some(name) => Some(match self.select(name).await {
+                Ok(handler) => handler,
+                Err(SelectError::Local) => return Err(rmcp::ErrorData::invalid_params(
+                    "installed instance unavailable or unsafe; no action sent and no other phone selected", None)),
+                Err(SelectError::Remote(reason, detail)) => return Ok(not_sent_result(reason,
+                    format!("{detail}. No action was sent and no other phone was selected.")).into()),
+            }),
             None => None,
         };
         let handler = selected.as_ref().unwrap_or(self);
@@ -4435,6 +4521,14 @@ impl ServerHandler for PhoneHandler {
         // Last, so a result whose text is the JSON body still starts with it.
         if let Some(note) = reconnected {
             result.content.push(ContentBlock::text(note));
+        }
+        // A failed call may mean the address stopped working: ask again next time.
+        if result.is_error == Some(true) {
+            handler.note_route(false);
+            if instance.as_deref().is_some_and(|name| crate::hosts::split_name(name).is_some())
+                && result.content.iter().any(|block| block.as_text().is_some_and(|text| text.text.contains("401 Unauthorized"))) {
+                result.content.push(ContentBlock::text(crate::hosts::ACCESS_ENDED));
+            }
         }
         if name == "phone_release_owner" || refused_as_released(&result) {
             // The task ended, or the phone was released under this session
@@ -4520,7 +4614,7 @@ impl ServerHandler for PhoneHandler {
                  e.g. await tools['mcp__iphone-use__phone_instances']({}). Hyphens in dot notation mean subtraction. \
                  Native MCP clients call the listed tool directly. The loop:\n\
                  1. If the user names a phone or there are multiple installed phones, use phone_instances \
-                 and pass the chosen instance (an installed daemon instance name such as i13 or default) on every \
+                 and pass the chosen instance (an installed daemon instance name such as i13 or default, or macmini/i13 for a phone on another computer) on every \
                  phone_* call. Omitted instance describes only the configured daemon, \
                  never all phones. Explicit unavailable instances fail without fallback. \
                  phone_status — act only when drivable=true, with one exception: released=true (freed after the last task) is \
@@ -5338,6 +5432,22 @@ fn unknown_action_result(reason: &str, detail: String) -> CallToolResult {
 
 /// A mutation this process refused before anything left it. Here — and only
 /// here — re-sending is known to be safe, because nothing was sent.
+/// Why [`PhoneHandler::select`] found no phone.
+enum SelectError {
+    Local,
+    /// A phone on another computer: the reason code and what to do.
+    Remote(&'static str, String),
+}
+
+impl SelectError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Local => "invalid_or_unavailable_configuration",
+            Self::Remote(code, _) => code,
+        }
+    }
+}
+
 fn not_sent_result(reason: &str, detail: String) -> CallToolResult {
     let mut result = CallToolResult::error(vec![ContentBlock::text(detail)]);
     result.structured_content = Some(serde_json::json!({

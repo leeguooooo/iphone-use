@@ -1,0 +1,395 @@
+//! Phones on other computers: `~/.iphone-use/hosts.json` maps `<host>/<instance>`
+//! (`macmini/i13`) to a daemon elsewhere, its addresses and this computer's
+//! own credential for it. `iphone-use hosts add` writes it from an invite.
+//!
+//! A daemon has several addresses (LAN, tailnet, tunnel, relay). [`reach`]
+//! asks them all and takes the first that proves it is the paired daemon,
+//! before any credential is sent there.
+
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Context as _, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::client::DaemonClient;
+use crate::instances::valid_name;
+
+const INVITE_PREFIX: &str = "iuhosts1_";
+/// A tunnel or relay on a slow link still answers within this.
+const REACH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_FILE: u64 = 262_144;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hosts {
+    #[serde(default)]
+    pub hosts: Vec<Host>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Host {
+    pub label: String,
+    /// What that computer calls itself; tells two hosts with one label apart.
+    #[serde(default)]
+    pub computer: String,
+    pub phones: Vec<Phone>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Phone {
+    pub instance: String,
+    pub urls: Vec<String>,
+    pub token: String,
+    /// The daemon's probe key (base64url). Absent for one added by address
+    /// and token, which then only has its address to identify it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+impl std::fmt::Debug for Phone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Phone").field("instance", &self.instance).field("urls", &self.urls).finish_non_exhaustive()
+    }
+}
+
+/// One daemon's part of an invite.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitePhone {
+    #[serde(rename = "i")]
+    pub instance: String,
+    #[serde(rename = "c")]
+    pub code: String,
+    #[serde(rename = "k")]
+    pub key: String,
+    #[serde(rename = "u")]
+    pub urls: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invite {
+    #[serde(rename = "h")]
+    pub computer: String,
+    #[serde(rename = "p")]
+    pub phones: Vec<InvitePhone>,
+}
+
+impl Invite {
+    pub fn encode(&self) -> String {
+        format!("{INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).expect("plain data")))
+    }
+
+    pub fn decode(text: &str) -> Result<Self> {
+        let body = text.trim().strip_prefix(INVITE_PREFIX)
+            .context("not an invite: paste the whole text `iphone-use hosts invite` printed on the other computer")?;
+        let bytes = URL_SAFE_NO_PAD.decode(body).context("the invite is damaged or cut short")?;
+        let invite: Self = serde_json::from_slice(&bytes).context("the invite is damaged or cut short")?;
+        ensure!(!invite.phones.is_empty(), "the invite names no phone");
+        for phone in &invite.phones {
+            ensure!(valid_name(&phone.instance), "the invite holds an invalid phone name");
+            check_urls(&phone.urls)?;
+        }
+        Ok(invite)
+    }
+}
+
+fn check_urls(urls: &[String]) -> Result<()> {
+    ensure!(!urls.is_empty() && urls.len() <= 32, "no usable address");
+    for url in urls {
+        let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid address {url}"))?;
+        ensure!(matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+            && parsed.username().is_empty() && parsed.password().is_none()
+            && parsed.query().is_none() && parsed.fragment().is_none(),
+            "an address must be a plain http(s) URL");
+    }
+    Ok(())
+}
+
+/// A host label from a computer's name: "Leo's Mac mini" becomes "leo-s-mac-mini".
+pub fn label_from(name: &str) -> String {
+    let mut label = String::new();
+    for c in name.trim_end_matches(".local").chars() {
+        if c.is_ascii_alphanumeric() { label.push(c.to_ascii_lowercase()); }
+        else if !label.is_empty() && !label.ends_with('-') { label.push('-'); }
+    }
+    label.truncate(32);
+    let label = label.trim_matches('-').to_string();
+    if valid_name(&label) { label } else {
+        let label: String = format!("mac-{label}").chars().take(32).collect();
+        label.trim_matches('-').to_string()
+    }
+}
+
+/// This computer's name, as the other side lists it and as the phone's owner
+/// name shows it.
+pub fn computer_name() -> String {
+    let mut name = [0u8; 256];
+    // SAFETY: gethostname writes at most the supplied buffer length.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 { return "computer".into(); }
+    let end = name.iter().position(|byte| *byte == 0).unwrap_or(name.len());
+    let name = String::from_utf8_lossy(&name[..end]).into_owned();
+    match name.split('.').next().unwrap_or("").trim() { "" => "computer".into(), name => name.to_string() }
+}
+
+/// `macmini/i13` → (`macmini`, `i13`). `None` for a name on this computer.
+pub fn split_name(name: &str) -> Option<(&str, &str)> {
+    name.split_once('/').filter(|(host, phone)| valid_name(host) && valid_name(phone))
+}
+
+pub fn store_path() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".iphone-use/hosts.json"))
+}
+
+pub fn load(path: &Path) -> Result<Hosts> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let mut file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Hosts::default()),
+        Err(error) => return Err(error).with_context(|| format!("cannot open {}", path.display())),
+    };
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file() && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.mode() & 0o077 == 0 && metadata.len() <= MAX_FILE,
+        "{} must be a private regular file owned by you (chmod 600)", path.display());
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    // Not the parser's own message: it can quote the file, which holds tokens.
+    serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("{} is damaged", path.display()))
+}
+
+pub fn save(path: &Path, hosts: &Hosts) -> Result<()> {
+    let dir = path.parent().context("no directory")?;
+    std::fs::create_dir_all(dir)?;
+    // Created 0600, then renamed over the old file.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(&serde_json::to_vec_pretty(hosts)?)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+impl Hosts {
+    pub fn phone(&self, name: &str) -> Option<&Phone> {
+        let (label, instance) = split_name(name)?;
+        self.hosts.iter().find(|host| host.label == label)?.phones.iter().find(|phone| phone.instance == instance)
+    }
+
+    /// Every phone as (`host/instance`, phone).
+    pub fn phones(&self) -> impl Iterator<Item = (String, &Phone)> {
+        self.hosts.iter().flat_map(|host| host.phones.iter()
+            .map(move |phone| (format!("{}/{}", host.label, phone.instance), phone)))
+    }
+
+    /// Add `phone` under `label`; returns the entry it replaces.
+    pub fn put(&mut self, label: &str, computer: &str, phone: Phone) -> Result<Option<Phone>> {
+        ensure!(valid_name(label), "a host label is lowercase letters, digits and '-', starting with a letter");
+        let index = match self.hosts.iter().position(|host| host.label == label) {
+            Some(index) => {
+                self.check_label(label, computer)?;
+                index
+            }
+            None => {
+                self.hosts.push(Host { label: label.into(), computer: computer.into(), phones: Vec::new() });
+                self.hosts.len() - 1
+            }
+        };
+        let phones = &mut self.hosts[index].phones;
+        let old = phones.iter().position(|old| old.instance == phone.instance).map(|at| phones.remove(at));
+        phones.push(phone);
+        phones.sort_by(|a, b| a.instance.cmp(&b.instance));
+        Ok(old)
+    }
+
+    /// Refuse a label another computer already has.
+    pub fn check_label(&self, label: &str, computer: &str) -> Result<()> {
+        if let Some(host) = self.hosts.iter().find(|host| host.label == label && host.computer != computer) {
+            bail!("{label} is already another computer ({}); choose a different label with --as", host.computer);
+        }
+        Ok(())
+    }
+}
+
+/// What a 401 from another computer's daemon means.
+pub const ACCESS_ENDED: &str = "that computer ended this one's access, or its password changed; run iphone-use hosts invite there and add it again";
+
+/// Why no address of a phone could be used.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unreachable {
+    /// Nothing answered.
+    Offline,
+    /// A daemon answered, but not with the paired one's proof.
+    NotPaired,
+}
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Offline => "no saved address answers; check that the other computer is awake and iphone-use runs on it, and that this network reaches it",
+            Self::NotPaired => "a daemon answers, but it is not the one that was added or its password changed; run iphone-use hosts invite there and add it again",
+        })
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+fn http(url: &str) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .connect_timeout(REACH_TIMEOUT)
+        .timeout(REACH_TIMEOUT)
+        // A credential must not follow a redirect to another place.
+        .redirect(reqwest::redirect::Policy::none());
+    // LAN and tailnet addresses are not reachable through a web proxy.
+    Ok(if url.starts_with("http://") { builder.no_proxy() } else { builder }.build()?)
+}
+
+async fn probe(url: &str, key: Option<&str>) -> Result<(), Unreachable> {
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| Unreachable::Offline)?;
+    let nonce = hex::encode(nonce);
+    let offline = |_| Unreachable::Offline;
+    let answer: Value = http(url).map_err(|_| Unreachable::Offline)?
+        .get(format!("{url}/pair/probe?n={nonce}")).send().await.map_err(offline)?
+        .json().await.map_err(offline)?;
+    let proof = answer["proof"].as_str().ok_or(Unreachable::Offline)?;
+    let Some(key) = key else { return Ok(()) };
+    let key = URL_SAFE_NO_PAD.decode(key).map_err(|_| Unreachable::NotPaired)?;
+    let expected = iu_core::auth::sign(&key, &nonce);
+    let same = proof.len() == expected.len()
+        && proof.bytes().zip(expected.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    if same { Ok(()) } else { Err(Unreachable::NotPaired) }
+}
+
+/// The address to use now: `preferred` while it still answers, so a session
+/// stays on one route, else the first of `urls` that proves itself.
+pub async fn reach(urls: &[String], key: Option<&str>, preferred: Option<&str>) -> Result<String, Unreachable> {
+    if let Some(url) = preferred.filter(|url| urls.iter().any(|known| known == url)) {
+        if probe(url, key).await.is_ok() { return Ok(url.to_string()); }
+    }
+    let mut probes = tokio::task::JoinSet::new();
+    for url in urls {
+        let (url, key) = (url.trim_end_matches('/').to_string(), key.map(str::to_string));
+        probes.spawn(async move { probe(&url, key.as_deref()).await.map(|()| url) });
+    }
+    let mut why = Unreachable::Offline;
+    while let Some(done) = probes.join_next().await {
+        match done {
+            Ok(Ok(url)) => return Ok(url),
+            Ok(Err(Unreachable::NotPaired)) => why = Unreachable::NotPaired,
+            _ => {}
+        }
+    }
+    Err(why)
+}
+
+/// The owner name a session here uses on another computer's phone. Two
+/// computers can both run an `mcp-123`; the name keeps their leases apart, and
+/// the other daemon never takes the pid for one of its own processes.
+pub fn remote_owner(owner: &str) -> String {
+    let computer: String = computer_name().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(24).collect();
+    let mut name = format!("{owner}@{computer}");
+    if iu_core::owner_process::owner_pid(&name).is_some() || !name.is_ascii() || name.len() > 64 {
+        name = format!("remote-{}@{computer}", std::process::id());
+    }
+    name
+}
+
+/// A client for `phone` at the address that answers now.
+pub async fn connect(phone: &Phone, owner: &str, preferred: Option<&str>) -> Result<DaemonClient, Unreachable> {
+    let url = reach(&phone.urls, phone.key.as_deref(), preferred).await?;
+    Ok(DaemonClient::new(url, Some(phone.token.clone())).with_owner(remote_owner(owner)))
+}
+
+/// Trade one part of an invite for this computer's own credential.
+pub async fn redeem(invited: &InvitePhone) -> Result<Phone> {
+    let url = reach(&invited.urls, Some(&invited.key), None).await?;
+    let response = http(&url)?.post(format!("{url}/pair/host"))
+        .json(&serde_json::json!({"code": invited.code, "name": computer_name()}))
+        .send().await.map_err(|error| error.without_url())?;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or_default();
+    let Some(token) = body["token"].as_str().filter(|_| status.is_success()) else {
+        bail!("{}", body["hint"].as_str().map(str::to_string).unwrap_or_else(|| format!("the other computer refused (HTTP {status})")));
+    };
+    Ok(Phone {
+        instance: invited.instance.clone(),
+        urls: invited.urls.iter().map(|url| url.trim_end_matches('/').to_string()).collect(),
+        token: token.to_string(),
+        key: Some(invited.key.clone()),
+    })
+}
+
+/// Ask the other computer to forget this one's credential.
+pub async fn give_up(phone: &Phone) -> Result<()> {
+    let url = reach(&phone.urls, phone.key.as_deref(), None).await?;
+    let response = http(&url)?.post(format!("{url}/agent/host-grants/revoke"))
+        .bearer_auth(&phone.token).header("X-Phone-Control", "1")
+        .json(&serde_json::json!({"self": true}))
+        .send().await.map_err(|error| error.without_url())?;
+    // 401: it was revoked there already.
+    ensure!(response.status().is_success() || response.status() == 401, "HTTP {}", response.status());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn phone(instance: &str, token: &str) -> Phone {
+        Phone { instance: instance.into(), urls: vec!["http://10.0.0.2:44321".into()], token: token.into(), key: None }
+    }
+
+    #[test]
+    fn names_are_host_slash_instance_and_nothing_else() {
+        assert_eq!(split_name("macmini/i13"), Some(("macmini", "i13")));
+        assert_eq!(split_name("macmini/default"), Some(("macmini", "default")));
+        for bad in ["i13", "../i13", "a/../b", "/i13", "macmini/", "Mac/i13", "a/b/c"] {
+            assert_eq!(split_name(bad), None, "{bad}");
+        }
+        assert_eq!(label_from("Leos-Mac-mini.local"), "leos-mac-mini");
+        assert_eq!(label_from("192"), "mac-192");
+        assert!(valid_name(&label_from("电脑")));
+    }
+
+    #[test]
+    fn an_invite_survives_the_clipboard_and_a_cut_one_is_refused() {
+        let invite = Invite { computer: "mini".into(), phones: vec![InvitePhone {
+            instance: "i13".into(), code: "c".into(), key: "a2V5".into(), urls: vec!["https://x.ts.net/ix".into()] }] };
+        let text = invite.encode();
+        assert_eq!(Invite::decode(&format!("  {text}\n")).unwrap(), invite);
+        assert!(Invite::decode(&text[..text.len() - 5]).is_err());
+        assert!(Invite::decode("http://x/pair?c=1").is_err());
+        let mut bad = invite;
+        bad.phones[0].urls = vec!["https://user@x/".into()];
+        assert!(Invite::decode(&bad.encode()).is_err());
+    }
+
+    #[test]
+    fn the_store_is_private_and_a_label_stays_one_computer() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".iphone-use/hosts.json");
+        let mut hosts = load(&path).unwrap();
+        assert!(hosts.put("mini", "Mini", phone("i13", "one")).unwrap().is_none());
+        assert_eq!(hosts.put("mini", "Mini", phone("i13", "two")).unwrap().unwrap().token, "one");
+        assert!(hosts.put("mini", "Other", phone("ix", "x")).is_err());
+        save(&path, &hosts).unwrap();
+        assert_eq!(load(&path).unwrap(), hosts);
+        assert_eq!(hosts.phone("mini/i13").unwrap().token, "two");
+        assert!(hosts.phone("mini/ix").is_none());
+        assert!(!format!("{hosts:?}").contains("two"), "a token must not reach a log");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn a_remote_owner_is_never_a_local_pid() {
+        for owner in ["mcp-123", "mcp-123-4", "手机", "nightly"] {
+            let name = remote_owner(owner);
+            assert!(iu_core::owner_process::owner_pid(&name).is_none(), "{name}");
+            assert!(name.is_ascii() && name.len() <= 64, "{name}");
+        }
+    }
+}

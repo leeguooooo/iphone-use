@@ -302,6 +302,10 @@ pub async fn pair(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
     if let Err(response) = authorize_extension(&state, &headers, true) {
         return response;
     }
+    // The code opens a daemon this Mac cannot revoke access to.
+    if crate::http::is_host_grant(&state, &headers) {
+        return refusal(StatusCode::FORBIDDEN, "owner_only", "ask on the Mac this phone belongs to");
+    }
     let Some(runner) = state.runner.clone() else {
         return refusal(
             StatusCode::SERVICE_UNAVAILABLE,

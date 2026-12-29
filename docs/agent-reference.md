@@ -2176,6 +2176,14 @@ and Home; a host that does not deliver tool input/result leaves the panel
 waiting, rather than guessing another target. This selects an installed daemon;
 it never changes a daemon's phone configuration or bypasses handoff/privacy/owner gates.
 
+A name with a slash, `instance:"macmini/i13"`, is a phone on another computer the
+user added with `iphone-use hosts add`; `phone_instances` lists these too.
+`host_unreachable` means nothing was sent: that computer is asleep, off, or not
+reachable from this network. `host_not_paired` or a 401 needs a new invite from
+the user (`iphone-use hosts invite` there). Recovery commands (`doctor`,
+`setup`, `upgrade`) for such a phone run on that computer, never here, and a
+path a tool returns from its daemon is a path there.
+
 
 All observing batches retain the privacy generation from request entry. A private
 on/off transition cancels that observation and later steps; queued response

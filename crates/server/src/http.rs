@@ -423,6 +423,8 @@ pub struct AppState {
     /// Path prefix the daemon is also served under (`IPHONE_USE_BASE_PATH`):
     /// `""` or e.g. `"/ix"`. Pages, redirects and the session cookie use it.
     pub base_path: String,
+    /// Other computers whose agents may drive this phone.
+    pub host_grants: Arc<crate::host_grants::HostGrants>,
     /// Rate limiter for login and agent bearer auth failures.
     /// After 5 consecutive failures requests are rejected with 429 for 30 s.
     pub auth_limiter: Arc<Mutex<AuthLimiter>>,
@@ -1577,6 +1579,11 @@ fn api_routes() -> Router<Arc<AppState>> {
         // (the `/pair` page itself is in `router`'s pages).
         .route("/pair/new", post(pair_new))
         .route("/pair/probe", get(pair_probe))
+        // Another computer's agents: an invite, traded for a grant of its own.
+        .route("/pair/host", post(pair_host))
+        .route("/agent/host-invite", post(agent_host_invite))
+        .route("/agent/host-grants", get(agent_host_grants))
+        .route("/agent/host-grants/revoke", post(agent_host_grant_revoke))
         .route("/browser/chrome", post(browser_chrome))
         // Browser control: one HTTP request per gesture, each with an explicit
         // ACK, alongside the MJPEG view.
@@ -2195,7 +2202,7 @@ async fn pair_new(
 /// The account routes take the agent bearer only (as `/agent/login-link`),
 /// not a paired app's session: `Some(response)` when the request may not go on.
 fn account_route_refusal(state: &AppState, headers: &HeaderMap) -> Option<Response> {
-    match agent_auth(state, headers) {
+    match master_auth(state, headers) {
         AgentAuth::Locked => Some(with_security_headers(
             (StatusCode::TOO_MANY_REQUESTS, "too many attempts").into_response(),
         )),
@@ -2231,6 +2238,126 @@ async fn agent_account_logout(State(state): State<Arc<AppState>>, headers: Heade
     pair_json(StatusCode::OK, state.account.logout().await)
 }
 
+/// `POST /agent/host-invite` — a one-time code another computer trades at
+/// `POST /pair/host`, with every address it could reach this daemon at.
+async fn agent_host_invite(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(refusal) = account_route_refusal(&state, &headers) {
+        return refusal;
+    }
+    if !has_phone_control_header(&headers) {
+        return missing_phone_control_header_response();
+    }
+    if state.password.is_none() && state.agent_token.is_none() {
+        return pair_json(StatusCode::CONFLICT, serde_json::json!({
+            "ok": false, "error": "no_password",
+            "hint": "this iphone-use has no password, so there is nothing to grant; re-run install.sh (it sets one)"}));
+    }
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let mut urls = state.pairing.lan_urls(crate::pairing::split_host(host).1);
+    urls.extend(state.remote_urls());
+    for url in &mut urls {
+        *url = format!("{}{}", url.trim_end_matches('/'), state.base_path);
+    }
+    let public = std::env::var("IPHONE_USE_PUBLIC_URL").ok()
+        .map(|url| url.trim().trim_end_matches('/').to_string()).filter(|url| !url.is_empty());
+    let relay = match crate::account::relay_env() {
+        crate::account::RelayEnv::Off => None,
+        crate::account::RelayEnv::Url(url) => Some(url),
+        crate::account::RelayEnv::Unset => state.account.relay(),
+    }
+    // The relay, like every tunnel, runs only for a daemon with a password.
+    .filter(|_| state.password.is_some())
+    .and_then(|relay| crate::relay_client::public_url(&relay, &crate::instance::current().state_dir));
+    urls.extend(public.into_iter().chain(relay));
+    let mut seen = std::collections::HashSet::new();
+    urls.retain(|url| seen.insert(url.clone()));
+    if urls.is_empty() {
+        return pair_json(StatusCode::CONFLICT, serde_json::json!({
+            "ok": false, "error": "loopback_only",
+            "hint": "this daemon only listens on 127.0.0.1; turn on iphone-use remote tailscale on, or allow LAN access (IPHONE_USE_HOST=0.0.0.0)"}));
+    }
+    pair_json(StatusCode::OK, serde_json::json!({
+        "ok": true,
+        "instance": crate::instance::current().name,
+        "code": state.host_grants.invite(),
+        "key": base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            crate::pairing::lan_key(&device_key(&state))),
+        "urls": urls,
+        "expires_in_secs": crate::host_grants::INVITE_TTL.as_secs(),
+    }))
+}
+
+#[derive(Default, Deserialize)]
+struct PairHost {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    name: String,
+}
+
+/// `POST /pair/host {"code","name"}` — spend an invite for a grant.
+async fn pair_host(State(state): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+    if recover(state.auth_limiter.lock()).is_locked() {
+        return pair_json(StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({"ok": false, "error": "locked_out", "retry_after_secs": 30, "hint": "too many attempts; try again in 30 seconds"}));
+    }
+    let request: PairHost = serde_json::from_str(&body).unwrap_or_default();
+    let key = crate::host_grants::grant_key(&state.secret, state.password.as_deref());
+    match state.host_grants.redeem(&request.code, &request.name, &key, now_secs()) {
+        None => {
+            record_auth_failure(&state, &headers, "pair_host");
+            pair_json(StatusCode::UNAUTHORIZED, serde_json::json!({"ok": false, "error": "invite_invalid",
+                "hint": "the invite was already used or is older than 10 minutes; run iphone-use hosts invite again"}))
+        }
+        Some(Err(error)) => {
+            tracing::warn!("host grant not saved: {error}");
+            pair_json(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"ok": false, "error": "grant_not_saved",
+                "hint": format!("the other computer could not save the access: {error}")}))
+        }
+        Some(Ok((grant, token))) => {
+            recover(state.auth_limiter.lock()).record_success();
+            tracing::info!(id = %grant.id, name = %grant.name, "another computer was given access");
+            pair_json(StatusCode::OK, serde_json::json!({"ok": true, "id": grant.id, "token": token}))
+        }
+    }
+}
+
+/// `GET /agent/host-grants` — which computers have access. Never a token.
+async fn agent_host_grants(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(refusal) = account_route_refusal(&state, &headers) {
+        return refusal;
+    }
+    match state.host_grants.list() {
+        Ok(grants) => pair_json(StatusCode::OK, serde_json::json!({"ok": true, "computers": grants.iter()
+            .map(|grant| serde_json::json!({"id": grant.id, "name": grant.name, "created_at": grant.created_at}))
+            .collect::<Vec<_>>()})),
+        Err(error) => pair_json(StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"ok": false, "error": "grants_unreadable", "hint": error.to_string()})),
+    }
+}
+
+/// `POST /agent/host-grants/revoke` — `{"id"}` from this Mac, or
+/// `{"self":true}` from the computer giving its own access up.
+async fn agent_host_grant_revoke(State(state): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+    let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let own = host_grant(&state, &headers).filter(|_| request["self"] == true);
+    if own.is_none() {
+        if let Some(refusal) = account_route_refusal(&state, &headers) {
+            return refusal;
+        }
+    }
+    if !has_phone_control_header(&headers) {
+        return missing_phone_control_header_response();
+    }
+    let id = own.map(|grant| grant.id).or_else(|| request["id"].as_str().map(str::to_string)).unwrap_or_default();
+    match state.host_grants.revoke(&id) {
+        Ok(true) => pair_json(StatusCode::OK, serde_json::json!({"ok": true, "id": id})),
+        Ok(false) => pair_json(StatusCode::NOT_FOUND, serde_json::json!({"ok": false, "error": "unknown_computer"})),
+        Err(error) => pair_json(StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"ok": false, "error": "grant_not_revoked", "hint": error.to_string()})),
+    }
+}
+
 /// `POST /agent/login-link` — one-time sign-in links for the installer and
 /// `iphone-use login`, so nobody copies the password: `url` signs this Mac's
 /// browser in (loopback, opened locally), `lan_url` is the same scan-to-connect
@@ -2240,7 +2367,7 @@ async fn agent_account_logout(State(state): State<Arc<AppState>>, headers: Heade
 ///
 /// [`CODE_TTL`]: crate::pairing::CODE_TTL
 async fn agent_login_link(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    match agent_auth(&state, &headers) {
+    match master_auth(&state, &headers) {
         AgentAuth::Locked => {
             return with_security_headers(
                 (StatusCode::TOO_MANY_REQUESTS, "too many attempts").into_response(),
@@ -2642,7 +2769,35 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// Does NOT touch the rate limiter — callers must check / record against the
 /// shared `auth_limiter` themselves so the limiter covers both login and agent
 /// paths with a unified counter.
+///
+/// 4. A computer added with `iphone-use hosts add` presents its own grant
+///    (see `host_grants`), which the credential routes refuse
+///    ([`master_auth`]).
 fn check_bearer(state: &AppState, headers: &HeaderMap) -> bool {
+    check_master_bearer(state, headers) || host_grant(state, headers).is_some()
+}
+
+/// The grant another computer presented, if it is a live one.
+fn host_grant(state: &AppState, headers: &HeaderMap) -> Option<crate::host_grants::Grant> {
+    let key = crate::host_grants::grant_key(&state.secret, state.password.as_deref());
+    state.host_grants.check(bearer_credential(headers)?, &key)
+}
+
+/// Whether the caller is another computer rather than this Mac's owner.
+pub(crate) fn is_host_grant(state: &AppState, headers: &HeaderMap) -> bool {
+    !check_master_bearer(state, headers) && host_grant(state, headers).is_some()
+}
+
+/// [`agent_auth`] for the routes that hand out or manage credentials: a
+/// revoked computer must not have left itself another way in.
+fn master_auth(state: &AppState, headers: &HeaderMap) -> AgentAuth {
+    if is_host_grant(state, headers) {
+        return AgentAuth::Denied;
+    }
+    agent_auth(state, headers)
+}
+
+fn check_master_bearer(state: &AppState, headers: &HeaderMap) -> bool {
     // Determine which secret governs bearer auth.
     let expected: &str = match (&state.agent_token, &state.password) {
         // Dedicated agent token takes precedence; password is NOT accepted.

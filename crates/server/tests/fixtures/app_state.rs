@@ -25,6 +25,10 @@ fn fixture_app_state(password: Option<&str>) -> Arc<AppState> {
         session_ttl_secs: 3600,
         cookie_secure: false,
         base_path: String::new(),
+        // Its own directory: a test must never touch the installed daemon's.
+        host_grants: Arc::new(srv::host_grants::HostGrants::new(
+            &tempfile::tempdir().expect("temp dir").keep(),
+        )),
         auth_limiter: Arc::new(Mutex::new(srv::http::AuthLimiter::new())),
         agent_token: None,
         device_udid: None,

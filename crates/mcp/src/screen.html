@@ -137,7 +137,7 @@
   homeButton.disabled = true;
   statusText.textContent = t("waiting for the selected phone");
   function bindInstance(value) {
-    if (value !== null && (typeof value !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(value))) return;
+    if (value !== null && (typeof value !== "string" || !/^[a-z][a-z0-9-]{0,31}(\/[a-z][a-z0-9-]{0,31})?$/.test(value))) return;
     const selected = value;
     if (bindingReady && routingInstance !== selected) return;
     routingInstance = selected;

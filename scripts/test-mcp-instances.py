@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Real stdio MCP routing against two isolated mock daemons; never opens a phone."""
+import base64
+import hashlib
+import hmac
 import http.server
 import json
 import os
@@ -23,6 +26,7 @@ ax_failure = None
 blocked = False
 inventory_gate = threading.Barrier(2, timeout=1.5)
 inventory_active = threading.Event()
+probe_key = {'A': b'key-A', 'B': b'key-B'}
 
 class Daemon(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -46,7 +50,11 @@ class Daemon(http.server.BaseHTTPRequestHandler):
                 self.send_error(503, 'inventory probes did not overlap')
                 return
         code = 200
-        if self.path.startswith('/agent/elements') and ax_failure:
+        if self.path.startswith('/pair/probe'):
+            nonce = parse_qs(urlsplit(self.path).query)['n'][0]
+            proof = hmac.new(probe_key[self.server.name], nonce.encode(), hashlib.sha256).digest()
+            value = {'ok': True, 'proof': base64.urlsafe_b64encode(proof).rstrip(b'=').decode()}
+        elif self.path.startswith('/agent/elements') and ax_failure:
             code, value = ax_failure
         elif self.path.startswith('/agent/metrics'):
             owner = parse_qs(urlsplit(self.path).query).get('owner', [''])[0]
@@ -300,6 +308,43 @@ try:
             config('i13', servers[1], 'rotated-B')
             assert 'result' in call('phone_status', instance='i13')
             assert seen[-1][0] == 'B' and seen[-1][3] == 'Bearer rotated-B'
+            # Phones on another computer: host/instance, from the private hosts file.
+            store = Path(home) / '.iphone-use/hosts.json'
+            store.parent.mkdir(exist_ok=True)
+            address = f'http://127.0.0.1:{servers[1].server_port}'
+            def remote(key=b'key-B', urls=None, token='grant-B', mode=0o600):
+                store.write_text(json.dumps({'hosts': [{'label': 'mini', 'computer': 'Mini', 'phones': [{
+                    'instance': 'i13', 'urls': urls or ['http://127.0.0.1:1', address], 'token': token,
+                    'key': base64.urlsafe_b64encode(key).rstrip(b'=').decode()}]}]}))
+                store.chmod(mode)
+            remote()
+            rows = call('phone_instances')['result']['structuredContent']['instances']
+            assert [r['instance'] for r in rows] == ['default', 'i13', 'mini/i13'], rows
+            assert rows[2]['available'] and rows[2]['device']['name'] == 'B', rows
+            result = call('phone_status', instance='mini/i13')['result']
+            assert result['_meta']['iphone-use/instance'] == 'mini/i13'
+            assert seen[-1][0] == 'B' and seen[-1][3] == 'Bearer grant-B'
+            assert 'result' in call('phone_elements', instance='mini/i13')
+            call('phone_tap', instance='mini/i13', x=0.5, y=0.5, observe=True)
+            post = [r for r in seen if r[1] == 'POST'][-1]
+            assert post[0] == 'B' and post[3] == 'Bearer grant-B'
+            assert parse_qs(urlsplit(post[2]).query).get('since') == ['B'], 'a remote phone keeps its own baseline'
+            def refused(reason, name='mini/i13'):
+                start = len(seen)
+                reply = call('phone_tap', instance=name, x=0.1, y=0.1)['result']
+                assert reply['isError'], reply
+                assert reason in json.dumps(reply), reply
+                assert not any(r[1] == 'POST' or r[3] for r in seen[start:]), 'a refused call reached a daemon'
+            refused('unknown_remote_phone', 'mini/ix')
+            remote(urls=['http://127.0.0.1:1'])
+            refused('host_unreachable')
+            # Another daemon at the saved address never sees the credential.
+            remote(key=b'someone-else', token='grant-new')
+            refused('host_not_paired')
+            remote(mode=0o644)
+            refused('hosts_unavailable')
+            assert 'hosts_error' in call('phone_instances')['result']['structuredContent']
+            assert 'error' in call('phone_tap', instance='../i13', x=0.1, y=0.1)
             assert not any(row[0] == 'unexpected-proxy' for row in seen), 'a local daemon request reached the environment proxy'
             print('MCP instances: discovery, credential isolation, snapshots, fail-closed routing and token rotation passed')
         finally:
