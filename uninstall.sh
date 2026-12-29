@@ -1530,7 +1530,8 @@ state_unknown_entries() {
             runner-xcode-compat.xcconfig.new.*|runner-setup-status.json.?*|\
             .lsof-error.*|.runner-mjpeg-probe.*|\
             auto-update.sh|auto-update.sh.*|auto-update.disabled|\
-            auto-update-last.json|.auto-update-last.*)
+            auto-update-last.json|.auto-update-last.*|auto-update.flock|\
+            hosts.json|hosts.lock|host-grants.json)
                 if [ -L "$entry" ] || [ ! -f "$entry" ]; then
                     printf '%s\n' "$entry"
                 fi
@@ -1819,7 +1820,7 @@ if [ "$INSTANCE_NAME" = default ]; then
     # A job we did not remove still runs the script: leave its files with it.
     if [ "$STATE_SAFE" = "1" ] && [ -d "$STATE_DIR" ] \
         && { [ ! -e "$AUTO_UPDATE_PLIST" ] || [ "$DRY_RUN" = "1" ]; }; then
-        for AUTO_UPDATE_FILE in auto-update.sh auto-update.disabled auto-update-last.json; do
+        for AUTO_UPDATE_FILE in auto-update.sh auto-update.disabled auto-update-last.json auto-update.flock; do
             [ ! -f "$STATE_DIR/$AUTO_UPDATE_FILE" ] \
                 || remove_file "$STATE_DIR/$AUTO_UPDATE_FILE" "$STATE_DIR/$AUTO_UPDATE_FILE"
         done
@@ -1964,6 +1965,9 @@ if [ "$FAILED" = "0" ] \
         runner-agent.log \
         runner-setup-status.json \
         runner-checkout-owner.v1 \
+        hosts.json \
+        hosts.lock \
+        host-grants.json \
         setup-runner.rollback.sh \
         runner-supervisor.rollback.plist \
         setup-runner.sh

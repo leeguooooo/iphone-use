@@ -294,26 +294,42 @@ async fn probe(url: &str, key: Option<&str>) -> Result<(), Unreachable> {
     if same { Ok(()) } else { Err(Unreachable::NotPaired) }
 }
 
-/// The address to use now: `preferred` while it still answers, so a session
-/// stays on one route, else the first of `urls` that proves itself.
-pub async fn reach(urls: &[String], key: Option<&str>, preferred: Option<&str>) -> Result<String, Unreachable> {
-    if let Some(url) = preferred.filter(|url| urls.iter().any(|known| known == url)) {
-        if probe(url, key).await.is_ok() { return Ok(url.to_string()); }
-    }
+/// How long an earlier address may still answer after a later one has.
+const EARLIER_GRACE: Duration = Duration::from_millis(300);
+
+/// The address to use now: of those that prove themselves, the earliest in
+/// `urls`, which lists the LAN first and the relay last. All are asked at
+/// once, so an address that is not reachable from here costs only the grace.
+pub async fn reach(urls: &[String], key: Option<&str>) -> Result<String, Unreachable> {
     let mut probes = tokio::task::JoinSet::new();
-    for url in urls {
+    for (index, url) in urls.iter().enumerate() {
         let (url, key) = (url.trim_end_matches('/').to_string(), key.map(str::to_string));
-        probes.spawn(async move { probe(&url, key.as_deref()).await.map(|()| url) });
+        probes.spawn(async move { (index, probe(&url, key.as_deref()).await.map(|()| url)) });
     }
     let mut why = Unreachable::Offline;
-    while let Some(done) = probes.join_next().await {
-        match done {
-            Ok(Ok(url)) => return Ok(url),
-            Ok(Err(Unreachable::NotPaired)) => why = Unreachable::NotPaired,
+    let mut waiting = vec![true; urls.len()];
+    let mut best: Option<(usize, String)> = None;
+    let mut until = None;
+    loop {
+        if let Some((index, url)) = &best {
+            if !waiting[..*index].contains(&true) { return Ok(url.clone()); }
+        }
+        let next = match until {
+            Some(until) => tokio::time::timeout_at(until, probes.join_next()).await.unwrap_or(None),
+            None => probes.join_next().await,
+        };
+        let Some(done) = next else { return best.map(|(_, url)| url).ok_or(why) };
+        let Ok((index, answer)) = done else { continue };
+        waiting[index] = false;
+        match answer {
+            Ok(url) if best.as_ref().is_none_or(|(known, _)| index < *known) => {
+                best = Some((index, url));
+                until.get_or_insert_with(|| tokio::time::Instant::now() + EARLIER_GRACE);
+            }
+            Err(Unreachable::NotPaired) => why = Unreachable::NotPaired,
             _ => {}
         }
     }
-    Err(why)
 }
 
 /// The owner name a session here uses on another computer's phone. Two
@@ -338,14 +354,14 @@ fn owner_on(owner: &str, computer: &str, id: &str) -> String {
 }
 
 /// A client for `phone` at the address that answers now.
-pub async fn connect(phone: &Phone, owner: &str, preferred: Option<&str>) -> Result<DaemonClient, Unreachable> {
-    let url = reach(&phone.urls, phone.key.as_deref(), preferred).await?;
-    Ok(DaemonClient::new(url, Some(phone.token.clone())).with_owner(remote_owner(owner)))
+pub async fn connect(phone: &Phone, owner: &str) -> Result<DaemonClient, Unreachable> {
+    let url = reach(&phone.urls, phone.key.as_deref()).await?;
+    Ok(DaemonClient::new(url, Some(phone.token.clone())).with_owner(remote_owner(owner)).for_remote_phone())
 }
 
 /// Trade one part of an invite for this computer's own credential.
 pub async fn redeem(invited: &InvitePhone) -> Result<Phone> {
-    let url = reach(&invited.urls, Some(&invited.key), None).await?;
+    let url = reach(&invited.urls, Some(&invited.key)).await?;
     let response = http(&url)?.post(format!("{url}/pair/host"))
         .json(&serde_json::json!({"code": invited.code, "name": computer_name()}))
         .send().await.map_err(|error| error.without_url())?;
@@ -364,7 +380,7 @@ pub async fn redeem(invited: &InvitePhone) -> Result<Phone> {
 
 /// Ask the other computer to forget this one's credential.
 pub async fn give_up(phone: &Phone) -> Result<()> {
-    let url = reach(&phone.urls, phone.key.as_deref(), None).await?;
+    let url = reach(&phone.urls, phone.key.as_deref()).await?;
     let response = http(&url)?.post(format!("{url}/agent/host-grants/revoke"))
         .bearer_auth(&phone.token).header("X-Phone-Control", "1")
         .json(&serde_json::json!({"self": true}))
@@ -431,6 +447,35 @@ mod tests {
     fn a_computer_keeps_its_id() {
         assert_eq!(computer_id().unwrap(), computer_id().unwrap());
         assert_eq!(computer_id().unwrap().len(), 22);
+    }
+
+    /// A daemon that proves nothing and answers after `delay` ms.
+    async fn answers_after(delay: u64) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = stream.read(&mut [0u8; 2048]).await;
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let body = r#"{"proof":"x"}"#;
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn the_lan_is_taken_over_a_relay_that_answers_a_little_sooner() {
+        let (lan, relay, never) = (answers_after(80).await, answers_after(0).await, answers_after(60_000).await);
+        assert_eq!(reach(&[lan.clone(), relay.clone()], None).await.unwrap(), lan);
+        let started = std::time::Instant::now();
+        assert_eq!(reach(&[never, relay.clone()], None).await.unwrap(), relay);
+        assert!(started.elapsed() < Duration::from_secs(4), "an address that never answers costs only the grace");
+        assert_eq!(reach(&["http://127.0.0.1:1".into(), relay.clone()], None).await.unwrap(), relay);
+        assert_eq!(reach(&["http://127.0.0.1:1".into()], None).await, Err(Unreachable::Offline));
     }
 
     #[test]

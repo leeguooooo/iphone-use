@@ -351,6 +351,48 @@ with tempfile.TemporaryDirectory() as home:
 
 # After an upgrade the installed copy of this script refreshes itself from the
 # new tag, so a fixed idle gate reaches the machine it runs on.
+# The lock ends with the run that held it.
+with tempfile.TemporaryDirectory() as home:
+    log = Path(home) / "installed"
+    srv = StatusServer(base, marker=f"{log}.default", after_version="0.6.0")
+    write_plist(home, "com.leeguoo.iphone-use", srv.port)
+    state = Path(home) / "state"
+    (state / "auto-update.lock").mkdir(parents=True)  # left by an interrupted run of 0.40.0 or older
+    go = lambda **extra: run("v0.6.0", home=home, installed_log=log, extra_env=extra, status_url=srv.url)
+    try:
+        # A hung installer (with a child of its own) is stopped and reported.
+        hung = f"echo x >> '{log}.hung'; (sleep 300 & echo $! > '{log}.child'; wait)"
+        started = time.time()
+        rc, err = go(AUTO_UPDATE_INSTALLER_CMD=hung, AUTO_UPDATE_INSTALL_TIMEOUT="1")
+        child = int(Path(f"{log}.child").read_text())
+        try: os.kill(child, 0); alive = True
+        except ProcessLookupError: alive = False
+        report("an old lock directory does not block, a hung installer is stopped",
+               rc == 1 and "stopped after 1s" in err and not alive and time.time() - started < 30
+               and not (state / "auto-update.lock").exists(), f"rc={rc} alive={alive} err={err[-300:]}")
+        # A live run is respected; once killed outright, the next one goes on.
+        env = dict(os.environ, HOME=home, IPHONE_USE_STATE_DIR=str(state), AUTO_UPDATE_LATEST_TAG="v0.6.0",
+                   AUTO_UPDATE_INSTALLER_CMD=f"echo $$ > '{log}.pid' && mv '{log}.pid' '{log}.busy'; exec sleep 300", AUTO_UPDATE_STATUS_URL=srv.url, AUTO_UPDATE_TOKEN="t")
+        live = subprocess.Popen(["bash", str(SCRIPT), "run"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        until = time.time() + 20
+        while not Path(f"{log}.busy").exists() and time.time() < until: time.sleep(0.1)
+        rc, err = go()
+        report("a second run leaves a live one alone", rc == 0 and "another auto-update is running" in err and not log.exists(), err[-300:])
+        live.kill(); live.wait()
+        rc, err = go()
+        report("no second installer while a killed run's one is alive",
+               "another auto-update is running" in err and not log.exists(), err[-300:])
+        os.kill(int(Path(f"{log}.busy").read_text()), 9)
+        # Its supervisor notices within a second or so.
+        until = time.time() + 20
+        while True:
+            rc, err = go()
+            if "another auto-update is running" not in err or time.time() > until: break
+            time.sleep(0.5)
+        report("a killed run blocks nothing", rc == 0 and installed_instances(log) == ["default"], f"rc={rc} err={err[-300:]}")
+    finally:
+        srv.close()
+
 def self_refresh_case(name, new_body, expect_body_is_new):
     with tempfile.TemporaryDirectory() as home:
         state = Path(home) / "state"; state.mkdir()
