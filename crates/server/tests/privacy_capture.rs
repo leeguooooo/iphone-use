@@ -127,6 +127,20 @@ fn a_private_transition_invalidates_the_settled_frame_cache() {
             ))
         });
         let state = build_state_with_runner(runner.url());
+        let thumbnail = || {
+            let app = server::http::router(state.clone());
+            async move {
+                let response = app.oneshot(Request::builder().uri("/agent/thumbnail")
+                    .body(Body::empty()).unwrap()).await.unwrap();
+                let status = response.status();
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+            }
+        };
+        let (status, cold) = thumbnail().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cold["available"], true);
+        assert!(cold["frame"].is_null() && cold["owner"].is_null());
         state
             .runner
             .as_ref()
@@ -136,8 +150,18 @@ fn a_private_transition_invalidates_the_settled_frame_cache() {
             .remember_settled_frame(server::runner::Capture::full_png(
                 include_bytes!("fixtures/privacy-old.png").to_vec(),
             ));
+        let (status, preview) = thumbnail().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(preview["source"], "settled-after-action");
+        let frame = &preview["frame"];
+        assert!(frame["captured_at_ms"].is_u64());
+        let bytes = base64::engine::general_purpose::STANDARD.decode(frame["data"].as_str().unwrap()).unwrap();
+        let image = server::redaction::decode_png(&bytes).unwrap();
+        assert!(image.width.max(image.height) <= 192);
         hold(state.clone(), true).await;
+        assert_eq!(thumbnail().await.0, StatusCode::LOCKED);
         hold(state.clone(), false).await;
+        assert!(thumbnail().await.1["frame"].is_null());
         let response = server::http::router(state)
             .oneshot(
                 Request::builder()

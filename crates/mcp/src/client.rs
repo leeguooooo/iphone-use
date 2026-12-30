@@ -669,6 +669,41 @@ impl DaemonClient {
         read_response(req.send().await?).await
     }
 
+    /// Never retry against /agent/screenshot: older daemons would capture
+    /// the screen on a cache miss, even with fresh=false.
+    pub async fn thumbnail(&self) -> Result<serde_json::Value, &'static str> {
+        let mut response = self.auth(self.http().get(self.url("/agent/thumbnail")))
+            .send().await.map_err(|_| "preview_unavailable")?;
+        match response.status().as_u16() {
+            200 => {}
+            401 | 403 => return Err("access_denied"),
+            404 => return Err("preview_unsupported"),
+            423 => return Err("private_screen"),
+            _ => return Err("preview_unavailable"),
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "preview_unavailable")? {
+            if bytes.len() + chunk.len() > 256 * 1024 { return Err("invalid_preview"); }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_preview")?;
+        let frame = &body["frame"];
+        let valid_png = |data: &str| {
+            use base64::Engine as _;
+            let Ok(png) = base64::engine::general_purpose::STANDARD.decode(data) else { return false };
+            png.len() >= 33 && png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+                && png[16..24].chunks_exact(4).all(|n| (1..=192).contains(&u32::from_be_bytes([n[0],n[1],n[2],n[3]])))
+        };
+        if body["available"] != true || body.get("frame").is_none()
+            || !(frame.is_null() || (frame["mime_type"] == "image/png"
+                && frame["captured_at_ms"].is_u64() && frame["data"].as_str()
+                    .is_some_and(valid_png)))
+        {
+            return Err("invalid_preview");
+        }
+        Ok(body)
+    }
+
     pub async fn status(&self) -> anyhow::Result<StatusResponse> {
         let req = self.auth(self.http().get(self.url("/agent/status")));
         let resp = req.send().await?;

@@ -2883,10 +2883,14 @@ impl RunnerClient {
     /// The settled screen, when it is younger than `max_age` and nothing that
     /// changes the screen was sent since it was captured.
     pub fn settled_frame(&self, max_age: Duration) -> Option<std::sync::Arc<Capture>> {
-        if !self.observation_scope_current() { return None; }
+        self.settled_frame_at(max_age, self.settled_frame_generation).map(|(frame, _)| frame)
+    }
+
+    pub(crate) fn settled_frame_at(&self, max_age: Duration, generation: u64) -> Option<(std::sync::Arc<Capture>, std::time::Instant)> {
+        if generation != self.settled_frame_generation || !self.observation_scope_current() { return None; }
         let (frame, at) = self.settled_frame.as_ref()?;
         let untouched = self.posted_at.is_none_or(|posted| posted < *at);
-        (untouched && at.elapsed() < max_age).then(|| frame.clone())
+        (untouched && at.elapsed() < max_age).then(|| (frame.clone(), *at))
     }
 
     /// Drop the reusable tree so the next snapshot-bound action reads afresh.

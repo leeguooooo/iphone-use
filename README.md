@@ -161,6 +161,9 @@ MCP calls can choose an installed local instance with `instance:"i13"` (includin
 Omit it to keep the configured daemon. Missing instances fail without selecting a
 different phone. See [per-call instance routing](crates/mcp/README.md#selecting-an-installed-instance-per-call).
 
+For a multi-phone preview, use `phone_thumbnails {"instances":["default","macmini/i13"]}`.
+It only returns cached frames. A phone with no recent image stays blank and asleep.
+
 To save a screenshot on the phone for use in another app, call
 `phone_shortcut {"name":"save_screenshot"}`. It requests an iOS system capture
 in Photos; check the new image before claiming it saved. `phone_screenshot`

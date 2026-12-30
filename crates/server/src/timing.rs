@@ -432,7 +432,9 @@ fn query_keys(request: &Request) -> Vec<String> {
 /// axum middleware: time `/agent/*` requests and attach the breakdown.
 pub async fn layer(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
-    if (!path.starts_with("/agent/") && path != "/control") || is_stream(&path) {
+    // Passive dashboard polls are not task work. Avoid parsing and re-encoding
+    // each base64 image to attach timing data, or writing a log per preview.
+    if (!path.starts_with("/agent/") && path != "/control") || is_stream(&path) || path == "/agent/thumbnail" {
         return next.run(request).await;
     }
     let started = Instant::now();

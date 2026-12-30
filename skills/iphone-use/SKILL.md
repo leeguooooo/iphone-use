@@ -42,6 +42,9 @@ curl -s -H "$AUTH" "$HOST/agent/status"             # probe first; on failure fo
 
 1. **Probe.** If the user names a phone or multiple phones are installed, first
    use `phone_instances`, then pass that `instance` on every MCP read/action.
+   For an explicit multi-phone preview, use `phone_thumbnails {"instances":["default","macmini/i13"]}`.
+   It only reads cached frames. Clear missing images and check the target's current UI
+   separately before acting. Do not reconnect to fill a blank tile.
    Omitted instance reports only the configured daemon, never all phones.
    A name like `macmini/i13` is a phone on another computer; run its recovery
    commands there, not here.

@@ -458,6 +458,10 @@ impl VideoHub {
     /// `None` while nobody watches, and for a blank picture, which the
     /// screenshot path has to look at itself.
     pub fn live_frame(&self, not_before: Option<std::time::Instant>) -> Option<Bytes> {
+        self.live_frame_at(not_before).map(|(frame, _)| frame)
+    }
+
+    pub(crate) fn live_frame_at(&self, not_before: Option<std::time::Instant>) -> Option<(Bytes, std::time::Instant)> {
         const STREAM_LAG: Duration = Duration::from_millis(300);
         const MAX_AGE: Duration = Duration::from_millis(500);
         if !*self.running.lock().unwrap_or_else(|e| e.into_inner())
@@ -470,7 +474,7 @@ impl VideoHub {
         let latest = self.latest_jpeg.lock().unwrap_or_else(|e| e.into_inner());
         let (jpeg, at) = latest.as_ref()?;
         let after_action = not_before.is_none_or(|sent| *at > sent + STREAM_LAG);
-        (at.elapsed() < MAX_AGE && after_action).then(|| jpeg.clone())
+        (at.elapsed() < MAX_AGE && after_action).then(|| (jpeg.clone(), *at))
     }
 
     /// Whether this build can serve H.264. The Mac can always (it transcodes
