@@ -83,6 +83,8 @@ https://github.com/user-attachments/assets/6192e8a6-ab2d-4dfc-b2e9-2c971f527d55
 
 agent 可以直接按名字打开 App（`launch_app {"app": "健康"}`），一次输入最长 2 万字，跨页读完整个列表，并说明有没有读到底。
 
+**读一条消息用 iphone-use，整晚替你回消息是另一回事。** iphone-use 是你说一件、它做一件。人不在的时候想有人回消息，可以看看[式神](https://github.com/leeguooooo/shikigami/blob/main/README.zh-CN.md)：它跑在 Mac 上，不占手机，用你自己的账号回飞书和微信，钉钉、Slack、Telegram 和 WhatsApp 还在试用。微信可能处置自动回复的账号，重要的号别用。
+
 ## 工作原理
 
 ![助手通过 Mac 连接真实 iPhone](assets/connection.zh-CN.svg)

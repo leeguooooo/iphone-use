@@ -83,6 +83,8 @@ Run my app's login test on the real phone and tell me which step fails.
 
 The agent finds an app by its name (`launch_app {"app": "Health"}`) and types long text (up to 20,000 characters) in one step. It can read a list across pages and say whether it reached the end.
 
+**Reading a message is one thing, answering for you all evening is another.** iphone-use acts when you ask. To have chats answered while you are away, look at [Shikigami](https://github.com/leeguooooo/shikigami): it runs on the Mac, needs no phone, and answers Lark and WeChat from your own account, with DingTalk, Slack, Telegram and WhatsApp on trial. WeChat may penalise accounts that reply automatically, so keep an important one out of it.
+
 ## How it works
 
 ![An agent controls an iPhone through the Mac](assets/connection.svg)
