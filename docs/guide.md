@@ -443,8 +443,8 @@ configuration changes and no restart. For `iphone-use-mcp flow` and `test`, set
 `IPHONE_USE_INSTANCE=macmini/i13`.
 
 - **Addresses.** The invite carries every address that daemon has: LAN, Tailscale, Cloudflare
-  named tunnel, relay. The one that answers first is used, and another is tried when it stops
-  answering. For use outside the LAN, turn on one of the options above *before* making the
+  named tunnel, relay. The LAN is used when it answers, the relay last, and another one is
+  taken when an address stops answering. For use outside the LAN, turn on one of the options above *before* making the
   invite; an address added later needs a new invite. The other computer must run a daemon that
   listens beyond 127.0.0.1 or has remote access on.
 - **Access.** Each computer gets a credential of its own, never the password. It allows

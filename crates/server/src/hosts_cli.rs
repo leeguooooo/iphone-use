@@ -190,7 +190,7 @@ fn add_by_token(url: &str, file: &str, label: &str) -> Result<i32> {
     let url = url.trim_end_matches('/').to_string();
     ensure!(url.starts_with("http://") || url.starts_with("https://"), "the address must start with http:// or https://");
     let mut phone = Phone { instance: "default".into(), urls: vec![url.clone()], token, key: None };
-    let status = block(async { hosts::connect(&phone, "hosts", None).await.map_err(anyhow::Error::from)?.status().await })?
+    let status = block(async { hosts::connect(&phone, "hosts").await.map_err(anyhow::Error::from)?.status().await })?
         .context("that daemon did not accept the address and token")?;
     if let Some(name) = status.extra.get("instance").and_then(Value::as_str) { phone.instance = name.into(); }
     let name = format!("{label}/{}", phone.instance);
@@ -223,7 +223,7 @@ fn check() -> Result<i32> {
     let mut failed = false;
     for (name, phone) in store.phones() {
         let result = block(async {
-            let client = hosts::connect(phone, "hosts", None).await.map_err(anyhow::Error::from)?;
+            let client = hosts::connect(phone, "hosts").await.map_err(anyhow::Error::from)?;
             let status = client.status().await?;
             anyhow::Ok((client.base_url().to_string(), status))
         })?;

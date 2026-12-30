@@ -1603,13 +1603,13 @@ impl PhoneHandler {
         let handler = match known {
             Some(mut handler) => {
                 let now = handler.daemon.base_url().to_string();
-                let url = crate::hosts::reach(&phone.urls, phone.key.as_deref(), Some(&now)).await.map_err(unreachable)?;
+                let url = crate::hosts::reach(&phone.urls, phone.key.as_deref()).await.map_err(unreachable)?;
                 // Another route to the same daemon keeps the session.
                 if url != now { handler.daemon = handler.daemon.at(&url); }
                 handler
             }
             None => Self::with_shared_profile(
-                crate::hosts::connect(phone, self.daemon.owner(), None).await.map_err(unreachable)?,
+                crate::hosts::connect(phone, self.daemon.owner()).await.map_err(unreachable)?,
                 self.profile.clone()),
         };
         handler.note_route(true);

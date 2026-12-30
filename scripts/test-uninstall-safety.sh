@@ -478,7 +478,8 @@ runner_state_fixture() {
     printf '{}\n' > "$state/runner/IPhoneUseRunner/IPhoneUseRunner.xcodeproj/project.pbxproj"
     for name in runner-installed-v1 IPhoneUseRunner_wifi.xctestrun runner-product.json runner-product-build.log \
         runner-product-build.repair.log runner-retry-state.v1 \
-        runner-xcode-compat.xcconfig runner-setup-status.json runner-setup-status.json.lock; do
+        runner-xcode-compat.xcconfig runner-setup-status.json runner-setup-status.json.lock \
+        auto-update.flock hosts.json hosts.lock host-grants.json; do
         printf 'x\n' > "$state/$name"
         chmod 600 "$state/$name"
     done

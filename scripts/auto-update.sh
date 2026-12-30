@@ -83,6 +83,8 @@ MINUTE="${AUTO_UPDATE_MINUTE:-30}"
 SETTLE_SECS="${AUTO_UPDATE_SETTLE_SECS:-60}"
 case "$SETTLE_SECS" in ''|*[!0-9]*) SETTLE_SECS=60 ;; esac
 # How long one runner prebuild may take before it is stopped.
+INSTALL_TIMEOUT="${AUTO_UPDATE_INSTALL_TIMEOUT:-3600}"
+case "$INSTALL_TIMEOUT" in ''|*[!0-9]*) INSTALL_TIMEOUT=3600 ;; esac
 PREBUILD_TIMEOUT="${AUTO_UPDATE_PREBUILD_TIMEOUT:-1800}"
 case "$PREBUILD_TIMEOUT" in ''|*[!0-9]*) PREBUILD_TIMEOUT=1800 ;; esac
 
@@ -213,6 +215,20 @@ print(f'upgrade current={current} latest={latest}')
 PY
 }
 
+# One run at a time, by a kernel lock on fd 9: it ends with the processes that
+# hold it (a run, and the supervisor of its installer), so a crash or a restart
+# in the middle of a run never leaves it behind.
+# 0: held by this run (or no way to lock); 1: another run holds it.
+take_lock() {
+    exec 9>"$STATE_DIR/auto-update.flock"
+    local rc=0
+    perl -e 'use Fcntl ":flock"; open(my $f, ">&=", 9) or exit 2; flock($f, LOCK_EX | LOCK_NB) or exit($!{EWOULDBLOCK} ? 9 : 2)' || rc=$?
+    [ "$rc" != 9 ] || return 1
+    [ "$rc" = 0 ] || log "could not lock (exit $rc); going on without"
+    # Versions up to 0.40.0 used a directory, which an interrupted run left.
+    rmdir "$STATE_DIR/auto-update.lock" 2>/dev/null || true
+}
+
 # IPHONE_USE_AUTO_UPDATE_JOB tells install.sh it runs under this job, so it must
 # not reload the job: a bootout would kill the upgrade halfway. Earlier copies of
 # this script passed IPHONE_USE_AUTO_UPDATE=1, which install.sh reads the same way.
@@ -226,6 +242,49 @@ run_installer() {  # run_installer <instance> <release tag>
         curl -fsSL -m 120 "$INSTALLER_URL" \
             | IPHONE_USE_AUTO_UPDATE_JOB=1 IPHONE_USE_RELEASE_REF="$2" sh -s -- --instance "$1"
     fi
+}
+
+# The installer, bounded by INSTALL_TIMEOUT: one that hangs would keep every
+# later night from running. It gets its own process group so TERM reaches all
+# of it; install.sh rolls back on TERM. Exit 124: stopped at the limit.
+supervise_installer() {  # supervise_installer <instance> <release tag>
+    local pid waited=0 rc=0 stopped=0
+    set -m  # a background job is its own process group
+    # Nothing the installer leaves behind may keep the lock.
+    run_installer "$1" "$2" 9>&- &
+    pid=$!
+    set +m
+    # The group, not the shell that leads it: were only that one killed, the
+    # installer would run on without the lock.
+    while kill -0 -- "-$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$INSTALL_TIMEOUT" ]; then
+            stopped=1
+            kill -TERM -- "-$pid" 2>/dev/null || true
+            waited=0
+            while kill -0 -- "-$pid" 2>/dev/null && [ "$waited" -lt 60 ]; do
+                sleep 1 9>&-; waited=$((waited + 1))
+            done
+            kill -KILL -- "-$pid" 2>/dev/null || true
+            break
+        fi
+        sleep 1 9>&-; waited=$((waited + 1))
+    done
+    wait "$pid" 2>/dev/null || rc=$?
+    [ "$stopped" = 0 ] || rc=124
+    return "$rc"
+}
+
+# The supervisor is a process (and group) of its own that also holds the lock:
+# if this run is killed, it still ends the installer in time, and no other run
+# starts a second installer meanwhile.
+bounded_installer() {  # bounded_installer <instance> <release tag>
+    local pid rc=0
+    set -m
+    ( supervise_installer "$1" "$2" ) </dev/null >>"$LOG" 2>&1 &
+    pid=$!
+    set +m
+    wait "$pid" || rc=$?
+    return "$rc"
 }
 
 # The installed setup entry point of an instance (setup-runner.sh's own layout).
@@ -269,13 +328,13 @@ prebuild_runner() {  # prebuild_runner <instance>
     fi
     local script pid waited=0 rc=0
     if [ -n "${AUTO_UPDATE_PREBUILD_CMD:-}" ]; then
-        AUTO_UPDATE_INSTANCE="$1" bash -c "$AUTO_UPDATE_PREBUILD_CMD" </dev/null >>"$LOG" 2>&1 &
+        AUTO_UPDATE_INSTANCE="$1" bash -c "$AUTO_UPDATE_PREBUILD_CMD" </dev/null >>"$LOG" 2>&1 9>&- &
     else
         script="$(setup_script "$1")"
         if [ ! -f "$script" ]; then
             log "prebuild[$1]: skipped, $script is missing"; return 0
         fi
-        IPHONE_USE_INSTANCE="$1" /bin/bash "$script" prebuild </dev/null >>"$LOG" 2>&1 &
+        IPHONE_USE_INSTANCE="$1" /bin/bash "$script" prebuild </dev/null >>"$LOG" 2>&1 9>&- &
     fi
     pid=$!
     log "prebuild[$1]: building the runner product for the next connect (pid $pid)"
@@ -283,7 +342,7 @@ prebuild_runner() {  # prebuild_runner <instance>
         if [ "$waited" -ge "$PREBUILD_TIMEOUT" ]; then
             kill -TERM "$pid" 2>/dev/null || true
             log "prebuild[$1]: stopped after ${PREBUILD_TIMEOUT}s; the next connect builds"
-            # TERM is a request; the run holds auto-update.lock, so do not
+            # TERM is a request; the run holds the lock, so do not
             # wait on a build that ignores it.
             waited=0
             while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 30 ]; do
@@ -416,12 +475,7 @@ cmd_run() {
     if [ -n "${USE_NO_AUTOUPDATE:-}" ] && [ "$force" = 0 ]; then
         log "skip: USE_NO_AUTOUPDATE is set"; return 0
     fi
-    local lock="$STATE_DIR/auto-update.lock"
-    if ! mkdir "$lock" 2>/dev/null; then
-        log "skip: another auto-update is running (lock $lock)"; return 0
-    fi
-    # shellcheck disable=SC2064  # expand now: the local is gone by EXIT time
-    trap "rmdir '$lock' 2>/dev/null" EXIT
+    take_lock || { log "skip: another auto-update is running"; return 0; }
     local latest list
     latest="$(latest_tag)" || { log "decision: skip:latest_unresolved"; return 2; }
     list="$(instances)"
@@ -436,7 +490,7 @@ cmd_run() {
             log "could not resolve $latest to a commit; the installer comes from main"
         fi
     fi
-    local rc=0 failed=0 upgraded=0 instance plist decision drc before after installer_ok why
+    local rc=0 failed=0 upgraded=0 instance plist decision drc before after irc why
     while read -r instance plist; do
         drc=0
         decision="$(decide "$force" "$reinstall" "$latest" "$instance" "$plist")" || drc=$?
@@ -449,8 +503,8 @@ cmd_run() {
         if [ "$dry" = 1 ]; then log "dry-run: would run the installer now for $instance"; continue; fi
         before="$(status_version "$instance" "$plist")"
         log "upgrading $instance from ${before:-?} to $latest via $INSTALLER_URL"
-        installer_ok=1
-        run_installer "$instance" "$latest" </dev/null >>"$LOG" 2>&1 || installer_ok=0
+        irc=0
+        bounded_installer "$instance" "$latest" || irc=$?
         after="$(settled_version "$instance" "$plist" "$latest")"
         if [ -n "$after" ] && newer_or_same "$after" "$latest"; then
             upgraded=1
@@ -459,7 +513,9 @@ cmd_run() {
             record "$instance" "$before" "$after" 1 ""
         else
             failed=1
-            if [ "$installer_ok" = 0 ]; then
+            if [ "$irc" = 124 ]; then
+                why="the installer was stopped after ${INSTALL_TIMEOUT}s; see $LOG"
+            elif [ "$irc" != 0 ]; then
                 why="the installer failed and rolled back; see $LOG"
             elif [ -n "$after" ]; then
                 why="still $after after the install"
