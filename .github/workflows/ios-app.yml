@@ -89,6 +89,9 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: tailnet/go.mod
+          # Match tailnet.yml. Restoring a multi-GB shared Go cache can hang
+          # setup-go after the download expires on the build Mac.
+          cache: ${{ github.ref == 'refs/heads/main' }}
           cache-dependency-path: tailnet/go.sum
 
       - name: Build the tailcat library for the simulator
