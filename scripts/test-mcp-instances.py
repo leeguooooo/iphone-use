@@ -71,6 +71,13 @@ class Daemon(http.server.BaseHTTPRequestHandler):
                 'limit_utf16': 8192, 'complete': True, 'truncated': False}
         elif self.path.startswith('/agent/ocr'):
             value = {'ok':True, 'source':'vision', 'rows':[{'text':'Fixture', 'x':0.25, 'y':0.4}]}
+        elif self.path == '/agent/thumbnail':
+            if self.server.name == 'B':
+                code, value = 423, {'error': 'private_screen'}
+            else:
+                value = {'available': True, 'drivable': False, 'owner': 'another',
+                         'human_handoff': False, 'released': False, 'source': 'live-frame',
+                         'frame': {'data': base64.b64encode((Path(__file__).resolve().parents[1] / 'crates/server/tests/fixtures/privacy-old.png').read_bytes()).decode(), 'mime_type': 'image/png', 'captured_at_ms': 123}}
         elif self.path.startswith('/agent/screenshot'):
             data = b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x20'
             self.send_response(200)
@@ -167,7 +174,7 @@ try:
             expected = json.loads((Path(__file__).resolve().parent / 'fixtures/mcp-tools.json').read_text())
             assert sorted(t['name'] for t in tools) == expected
             assert all('instance' in t['inputSchema'].get('properties', {})
-                       for t in tools if t['name'] != 'phone_instances')
+                       for t in tools if t['name'] not in ('phone_instances', 'phone_thumbnails'))
             inventory_active.set()
             inventory = call('phone_instances')['result']['structuredContent']
             inventory_active.clear()
@@ -321,6 +328,23 @@ try:
             rows = call('phone_instances')['result']['structuredContent']['instances']
             assert [r['instance'] for r in rows] == ['default', 'i13', 'mini/i13'], rows
             assert rows[2]['available'] and rows[2]['device']['name'] == 'B', rows
+            before = len(seen)
+            for names in ([], ['i13', 'i13'], [str(i) for i in range(17)]):
+                assert call('phone_thumbnails', instances=names)['result']['isError']
+            assert 'error' in call('phone_thumbnails', instances=['default'], instance='i13')
+            assert len(seen) == before
+            names = ['mini/i13', 'missing', 'default']
+            result = call('phone_thumbnails', instances=names)['result']
+            rows = result['structuredContent']['instances']
+            assert [r['instance'] for r in rows] == names
+            assert rows[0]['error'] == 'private_screen' and rows[0]['image_index'] is None
+            assert not rows[1]['available'] and rows[1]['image_index'] is None
+            assert rows[2]['image_index'] == 0 and rows[2]['captured_at_ms'] == 123
+            assert not rows[2]['drivable'] and rows[2]['owner'] == 'another'
+            assert [c['type'] for c in result['content']] == ['text', 'image']
+            assert sorted((r[0], r[1], r[2], r[3]) for r in seen[before:] if not r[2].startswith('/pair/probe')) == [
+                ('A', 'GET', '/agent/thumbnail', 'Bearer token-A'),
+                ('B', 'GET', '/agent/thumbnail', 'Bearer grant-B')]
             result = call('phone_status', instance='mini/i13')['result']
             assert result['_meta']['iphone-use/instance'] == 'mini/i13'
             assert seen[-1][0] == 'B' and seen[-1][3] == 'Bearer grant-B'

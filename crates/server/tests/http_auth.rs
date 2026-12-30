@@ -2761,18 +2761,13 @@ fn agent_open_mode_allows_without_bearer() {
 #[test]
 fn agent_screenshot_unauthed_is_401() {
     block(async {
-        // Auth still required before any screenshot attempt.
         let app = http::router(build_state(Some("hunter2")));
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/agent/screenshot")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        for uri in ["/agent/screenshot", "/agent/thumbnail"] {
+            let resp = app.clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
     });
 }
 

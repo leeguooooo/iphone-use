@@ -44,7 +44,7 @@ fn observer() -> bool {
 
 fn observer_read(name: &str) -> bool {
     matches!(name, "phone_status" | "phone_elements" | "phone_screenshot" | "phone_screen" |
-        "phone_screen_frame" | "phone_capabilities" | "phone_instances" | "phone_ocr")
+        "phone_screen_frame" | "phone_capabilities" | "phone_instances" | "phone_thumbnails" | "phone_ocr")
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -375,6 +375,14 @@ pub struct ScreenshotParams {
     /// the image, to match what you see with the rows you can tap.
     #[serde(default)]
     pub overlay: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThumbnailParams {
+    /// Distinct local or host/instance names from phone_instances, in display order.
+    #[schemars(length(min = 1, max = 16))]
+    pub instances: Vec<String>,
 }
 
 /// Parameters for [`phone_screen_frame`] (called by the screen panel only).
@@ -1839,6 +1847,73 @@ impl PhoneHandler {
 impl PhoneHandler {
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
+        description = "Preview cached frames from 1–16 explicit phone_instances names in order. No capture, wake, reconnect or lease. image_index is zero-based among image blocks. Clear missing previews. Never use a thumbnail as proof of current UI."
+    )]
+    async fn phone_thumbnails(
+        &self,
+        Parameters(ThumbnailParams { instances }): Parameters<ThumbnailParams>,
+    ) -> CallToolResult {
+        use tokio::time::{timeout_at, Duration, Instant};
+        let mut unique = std::collections::HashSet::new();
+        if !(1..=16).contains(&instances.len())
+            || instances.iter().any(|n| n.trim().is_empty() || !unique.insert(n))
+        {
+            return CallToolResult::error(vec![ContentBlock::text("Choose 1–16 distinct names from phone_instances")]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut results: Vec<_> = instances.iter().map(|_| Err("preview_timeout")).collect();
+        let mut pending = tokio::task::JoinSet::new();
+        let mut queue = instances.iter().cloned().enumerate();
+        loop {
+            while pending.len() < 4 && Instant::now() < deadline {
+                let Some((index, name)) = queue.next() else { break };
+                let this = self.clone();
+                pending.spawn(async move {
+                    let until = deadline.min(Instant::now() + Duration::from_secs(4));
+                    let result = timeout_at(until, async {
+                        let handler = this.select(&name).await.map_err(|err| err.code())?;
+                        handler.daemon.thumbnail().await
+                    }).await.unwrap_or(Err("preview_timeout"));
+                    (index, result)
+                });
+            }
+            let Some(reply) = pending.join_next().await else { break };
+            if let Ok((index, result)) = reply { results[index] = result; }
+        }
+        let mut images = Vec::new();
+        let mut rows = Vec::new();
+        for (instance, result) in instances.into_iter().zip(results) {
+            let mut row = serde_json::json!({
+                "instance":instance, "available":false, "drivable":null, "owner":null,
+                "human_handoff":null, "released":null, "image_index":null,
+                "captured_at_ms":null, "source":null
+            });
+            match result {
+                Err(code) => row["error"] = code.into(),
+                Ok(preview) => {
+                    row["available"] = true.into();
+                    for key in ["drivable", "owner", "human_handoff", "released"] {
+                        row[key] = preview[key].clone();
+                    }
+                    if let Some(data) = preview["frame"]["data"].as_str() {
+                        row["image_index"] = images.len().into();
+                        row["source"] = preview["source"].clone();
+                        row["captured_at_ms"] = preview["frame"]["captured_at_ms"].clone();
+                        images.push(ContentBlock::image(data.to_owned(), "image/png"));
+                    }
+                }
+            }
+            rows.push(row);
+        }
+        let body = serde_json::json!({"instances":rows});
+        images.insert(0, ContentBlock::text(body.to_string()));
+        let mut result = CallToolResult::success(images);
+        result.structured_content = Some(body);
+        result
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "List installed local daemons and phones on added computers (host/instance), read-only. Does not claim or reconnect. Choose by device and pass instance on each other call. Omission uses the configured daemon. For unconfigured targets check devicectl and iphone-use doctor on the host."
     )]
     async fn phone_instances(&self) -> CallToolResult {
@@ -1858,7 +1933,8 @@ impl PhoneHandler {
         use tokio::time::{timeout_at, Instant};
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut rows: Vec<_> = names.iter().map(|name| serde_json::json!({
-            "instance":name,"available":false,"error":"status_not_checked_budget"
+            "instance":name,"available":false,"error":"status_not_checked_budget",
+            "drivable":null,"owner":null,"human_handoff":null,"released":null
         })).collect();
         let mut pending = tokio::task::JoinSet::new();
         let mut queue = names.into_iter().enumerate();
@@ -4139,7 +4215,7 @@ fn listed_tools(profile: &ToolProfile) -> Vec<rmcp::model::Tool> {
                 }
                 tool.input_schema = std::sync::Arc::new(schema);
             }
-            if tool.name != "phone_instances" {
+            if !matches!(tool.name.as_ref(), "phone_instances" | "phone_thumbnails") {
                 let mut schema = (*tool.input_schema).clone();
                 let properties = schema.entry("properties").or_insert_with(|| serde_json::json!({}));
                 if let Some(properties) = properties.as_object_mut() {
@@ -4473,15 +4549,16 @@ impl ServerHandler for PhoneHandler {
         if observer() && !observer_read(&name) {
             return Ok(not_sent_result("observer_not_controller", "Read-only MCP session".into()).into());
         }
-        if name == "phone_instances" && instance.is_some() {
-            return Err(rmcp::ErrorData::invalid_params("phone_instances lists all installed instances and takes no instance argument", None));
+        let fleet_read = matches!(name.as_ref(), "phone_instances" | "phone_thumbnails");
+        if fleet_read && instance.is_some() {
+            return Err(rmcp::ErrorData::invalid_params("fleet reads take no singular instance argument", None));
         }
         if let Some(refusal) = self.profile.refusal(&name) {
             return Ok(refusal.into());
         }
         // Routed like a named one, so it also survives a change of address.
         let instance = instance.or_else(|| crate::client::default_remote(crate::client::set_env)
-            .filter(|_| name != "phone_instances"));
+            .filter(|_| !fleet_read));
         let codex_client = context
             .peer
             .peer_info()
@@ -6783,7 +6860,7 @@ mod tests {
 
     /// The tools that only read: no phone input, no outward-facing writes.
     /// `IPHONE_USE_MCP_TOOLS=readonly` exposes exactly these.
-    const READ_ONLY_TOOLS: [&str; 18] = [
+    const READ_ONLY_TOOLS: [&str; 19] = [
         "phone_apps",
         "phone_capabilities",
         "phone_crashes",
@@ -6802,6 +6879,7 @@ mod tests {
         "phone_screenshot",
         "phone_status",
         "phone_subtree",
+        "phone_thumbnails",
     ];
 
     /// Every tool states read_only_hint and open_world_hint explicitly (the

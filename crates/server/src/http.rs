@@ -1074,6 +1074,10 @@ fn owner_status_versioned(state: &AppState) -> (Option<String>, u64, u64) {
     // Housekeeping only: expire proven dead local owners without taking
     // control, reconnecting, or clearing a human/private hold.
     state.reap_abandoned_mcp_owner();
+    cached_owner_status(state)
+}
+
+fn cached_owner_status(state: &AppState) -> (Option<String>, u64, u64) {
     let lease = std::time::Duration::from_secs(state.owner_lease_secs);
     let now = Instant::now();
     let slot = recover(state.owner.lock());
@@ -1607,6 +1611,7 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/agent/input", post(agent_input))
         .route("/agent/actions", post(agent_actions))
         .route("/agent/screenshot", get(agent_screenshot))
+        .route("/agent/thumbnail", get(agent_thumbnail))
         .route("/agent/ocr", get(agent_screen_text))
         .route("/agent/mjpeg", get(agent_mjpeg))
         .route("/agent/h264", get(agent_h264))
@@ -22671,6 +22676,63 @@ async fn redacted_capture_wireframe(
     })
     .await
     .ok()
+}
+
+/// A dashboard must never turn an empty cache into a screenshot, launch
+/// a stream or keep the runner awake. Even the status fields use only
+/// daemon state; /agent/status can initiate readiness probes.
+async fn agent_thumbnail(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(refused) = auth_refusal(agent_auth(&state, &headers)) {
+        return refused;
+    }
+    let generation = state.privacy_epoch.load(std::sync::atomic::Ordering::Acquire);
+    if let Some(refused) = private_read_refusal(&state, generation) {
+        return refused;
+    }
+    let availability = capability_availability(&state, &headers);
+    let detail = &availability["detail"];
+    let mut body = serde_json::json!({
+        "available": true, "drivable": availability["ok"], "owner": cached_owner_status(&state).0,
+        "released": detail["released"], "human_handoff": detail["human_handoff"],
+        "source": null, "frame": null
+    });
+    if !state.managed_runner_pending && detail["released"] == false
+        && detail["runner_locked"] != true && transition_refusal(&state).is_none()
+    {
+        if let Some((source, frame)) = cached_thumbnail(&state, generation).await {
+            body["source"] = source.into();
+            body["frame"] = frame;
+        }
+    }
+    let response = with_security_headers(axum::Json(body).into_response());
+    finish_private_read(&state, generation, response)
+}
+
+async fn cached_thumbnail(state: &AppState, generation: u64) -> Option<(&'static str, serde_json::Value)> {
+    // Do not queue behind input. Copy only references under the runner lock.
+    let (live, settled) = {
+        let runner = state.runner.as_ref()?.try_lock().ok()?;
+        let live = state.video.as_ref().and_then(|hub| hub.live_frame_at(runner.last_post()));
+        (live, runner.settled_frame_at(SETTLED_FRAME_MAX_AGE, generation))
+    };
+    if live.is_none() && settled.is_none() { return None; }
+    tokio::task::spawn_blocking(move || {
+        let (source, image, at) = if let Some((jpeg, at)) = live {
+            let image = crate::redaction::decode_jpeg(&jpeg)?;
+            if crate::redaction::content_band_is_blank(&image) { return None; }
+            ("live-frame", image, at)
+        } else {
+            let (frame, at) = settled?;
+            ("settled-after-action", decode_capture(&frame.bytes)?, at)
+        };
+        let png = crate::redaction::encode_png(&crate::redaction::fit_within(image, 192))?;
+        let captured_at_ms = std::time::SystemTime::now().checked_sub(at.elapsed())?
+            .duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+        Some((source, serde_json::json!({
+            "mime_type":"image/png", "captured_at_ms":captured_at_ms,
+            "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png)
+        })))
+    }).await.ok().flatten()
 }
 
 async fn agent_screenshot_capture(

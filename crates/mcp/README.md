@@ -330,6 +330,7 @@ carries a `registry.hint` to save it as a flow, and a failed `phone_flow_run` na
 | `phone_login` | `item?`, `user?`, `submit?`, `code_via?`, `code_from?` | Sign the app on screen in from the user's own vault entry (bitwarden-use), inside the daemon; the password never reaches the model |
 | `phone_ocr` | — | Read normalized Vision text boxes from a fresh screenshot, without requesting an accessibility tree or returning an image. |
 | `phone_screenshot` | `max_side?`, `overlay?`, `inline?` | With `inline:false` return only path, width and height. The last eight files per instance are temporary and removed on normal MCP exit. By default capture current screen → PNG image content; `overlay=true` draws each interactive element's frame and `phone_elements` index on it |
+| `phone_thumbnails` | `instances` | Preview cached images for 1–16 distinct names without taking control. |
 | `phone_instances` | — | List installed local instances and bounded read-only status; never reconnects or claims a phone. |
 | `phone_home_layout` | `page?` | Read all home pages, Dock, folder pages and widget stacks without UI input. `page` selects one zero-based page. Page indexes include hidden/Focus-filtered pages and differ from visible page-control numbers. Grid positions are derived from reported icon order and widget spans; `positions_complete=false` / null positions mean unknown. No pixel coordinates or layout restore. Requires a paired physical target reachable through usbmuxd; obeys private holds. |
 | `phone_elements` | `query?`, `limit?`, `selector?`, `ocr?`, `include_hidden?`, `scope?`, `since?`, `read_mode?`, `max_depth?`, `max_nodes?` | The UI as a flattened element list — prefer over screenshots for reasoning. `query` keeps rows whose label/identifier/value/placeholder contain the text; `limit` caps the rows. Kept rows keep their index and the snapshot, so taps still work. Duplicate targets include normalized `bounds=[x,y,w,h]` in text and `normalized_bounds` in full structured results, derived from returned rect and screen dimensions. `include_hidden=true` expands off-screen/not-drawn rows with original indexes and a `hidden` marker instead of the five-label summary; scroll them into view and read again before acting. The 200-row / 32 KiB text budget still applies. `ocr=auto` adds text read from pixels (Vision) when the tree has no interactive rows, `ocr=force` always; those rows are listed under the tree with `phone_tap` coordinates |
@@ -522,15 +523,34 @@ the current stage (for example an Xcode build after an update).
 ### Phones on another computer
 
 After `iphone-use hosts add` (see [the guide](../../docs/guide.md#let-agents-drive-phones-on-another-computer)),
-`phone_instances` also lists `macmini/i13` and every `phone_*` tool accepts that
+`phone_instances` also lists `macmini/i13` and each single-phone tool accepts that
 name as `instance`. A call that cannot reach it is `not_sent` with
 `host_unreachable`, `host_not_paired` or `unknown_remote_phone`; no other phone
 is used. The addresses and credentials are in `~/.iphone-use/hosts.json` (0600),
 read on every call.
 
+### Preview several phones
+
+Call `phone_thumbnails({"instances":["default","macmini/i13"]})` with names from
+`phone_instances`. Up to four lookups run concurrently. Rows keep the requested
+order, including offline, private and unsupported targets. Each row includes
+`instance`, `available`, `drivable`, `owner`, `human_handoff`, `released`,
+`source`, `captured_at_ms` and `image_index`. The index counts only image blocks,
+starting at zero. Clear the tile when the index is null, even on an error.
+A reachable daemon can have no image. Never act from a cached preview.
+
+The authenticated daemon endpoint `GET /agent/thumbnail` returns the same
+availability fields and `source`. Its `frame` is null or an object with
+`mime_type` (`image/png`), base64 `data` and `captured_at_ms` (daemon receipt
+time in Unix milliseconds). The longest side is at most 192 px. The daemon
+reuses a live frame under 500 ms old or a settled frame from an observed action
+under 30 seconds old. It skips busy runners, starts no stream or capture, and
+never claims a lease. A private hold returns HTTP 423. Older daemons may return
+404. Neither case falls back to a screenshot.
+
 ### Selecting an installed instance per call
 
-Call `phone_instances` to list local installed daemons. Every other `phone_*`
+Call `phone_instances` to list local installed daemons. Each single-phone
 tool accepts an optional `instance` name, such as `i13` or `default`:
 `phone_status({"instance":"i13"})`, then
 `phone_tap({"instance":"i13","x":0.5,"y":0.5})`.

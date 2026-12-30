@@ -158,6 +158,9 @@ MCP 调用可用 `instance:"i13"` 选择已安装的本机实例，读屏和输�
 `phone_instances` 只读列出实例，不重连。省略参数仍使用启动时配置的 daemon，
 实例缺失时直接报错，不改选其他手机。见[按调用选择实例](crates/mcp/README.md#selecting-an-installed-instance-per-call)。
 
+同时预览多台手机可用 `phone_thumbnails {"instances":["default","macmini/i13"]}`。
+它只读缓存，不唤醒手机。没有近期画面的设备留空。
+
 Mac 上的守护进程负责操作手机，对外提供三种入口：
 
 - **MCP server**：给 Claude Code、Codex、Claude Desktop、Cursor 等 MCP 客户端用；
