@@ -1,0 +1,35 @@
+[package]
+name = "direct"
+version = "0.39.1"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "Serves the device runner's HTTP protocol from the Mac, through the phone's own developer services"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "iphone-use-direct"
+path = "src/main.rs"
+
+[dependencies]
+# MIT. The tunnel, the service list, input, screenshots, clipboard, app launch.
+idevice = { version = "=0.1.68", default-features = false, features = ["ring", "usbmuxd", "core_device_proxy", "tunnel_tcp_stack", "rsd", "core_device", "display_stream", "dvt", "cryptexd", "tss", "amfi"] }
+axum = "0.8"
+base64 = "0.23"
+# Request signing, the same as for the runner on the phone.
+ipu_core = { package = "core", path = "../core" }
+plist = "1.7"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# The daemon's own client is the test of the protocol.
+anyhow = "1"
+server = { path = "../server" }
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

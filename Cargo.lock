@@ -658,6 +658,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "direct"
+version = "0.39.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "core",
+ "idevice",
+ "plist",
+ "reqwest",
+ "serde_json",
+ "server",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tower",
+ "uuid",
+]
+
+[[package]]
 name = "dispatch2"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1204,6 +1224,7 @@ dependencies = [
  "async_zip",
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "futures",
  "indexmap",
  "jktcp",
@@ -1221,6 +1242,8 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "uuid",
+ "web-time",
+ "webpki-roots",
 ]
 
 [[package]]

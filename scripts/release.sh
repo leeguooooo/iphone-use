@@ -18,7 +18,7 @@ for a in "$@"; do
 done
 [ -n "$V" ] || { echo "usage: scripts/release.sh [--dry-run] <version>" >&2; exit 2; }
 MARKETPLACE=leeguooooo/plugins PLUGIN=iphone-use
-CRATES="crates/core/Cargo.toml crates/server/Cargo.toml crates/mcp/Cargo.toml crates/legacy-launch/Cargo.toml"
+CRATES="crates/core/Cargo.toml crates/server/Cargo.toml crates/mcp/Cargo.toml crates/legacy-launch/Cargo.toml crates/direct/Cargo.toml"
 # The Codex plugin, the Claude Code marketplace entry and the MCP Registry server.json carry the
 # same version, each on its one "version" line.
 VERSIONED_JSON=".codex-plugin/plugin.json .claude-plugin/marketplace.json server.json"
@@ -37,7 +37,7 @@ trap 'git checkout -q -- $CRATES $VERSIONED_JSON Cargo.lock' EXIT  # undo the bu
 for f in $CRATES; do
   sed -i.bak "1,/^version = /s/^version = \".*\"/version = \"$V\"/" "$f" && rm "$f.bak"
 done
-for n in core server iphone-use-mcp legacy-launch; do
+for n in core server iphone-use-mcp legacy-launch direct; do
   sed -i.bak "/^name = \"$n\"\$/{n;s/^version = \".*\"/version = \"$V\"/;}" Cargo.lock && rm Cargo.lock.bak
 done
 cargo metadata --locked -q --format-version 1 >/dev/null || die "Cargo.lock out of sync"

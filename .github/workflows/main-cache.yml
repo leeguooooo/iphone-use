@@ -66,7 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --workspace --locked -- -D warnings
-          cargo test --locked --no-run -p core -p server -p iphone-use-mcp -p legacy-launch
+          cargo test --locked --no-run -p core -p server -p iphone-use-mcp -p legacy-launch -p direct
           cargo test --locked --no-run -p browser-session --features desktop
           cargo build --locked -p iphone-use-mcp
           cargo build --locked -p server --bin iphone-use
