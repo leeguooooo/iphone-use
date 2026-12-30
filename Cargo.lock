@@ -658,6 +658,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "direct-probe"
+version = "0.0.0"
+dependencies = [
+ "idevice",
+ "plist",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "dispatch2"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1204,6 +1214,7 @@ dependencies = [
  "async_zip",
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "futures",
  "indexmap",
  "jktcp",
@@ -1221,6 +1232,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "uuid",
+ "web-time",
 ]
 
 [[package]]
