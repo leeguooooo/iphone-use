@@ -1428,6 +1428,7 @@ fn run_server(cfg: Config, state: Arc<AppState>, runtime_dir: std::path::PathBuf
             upstream: format!("http://{}", loopback_authority(&cfg.host, cfg.port)),
             port: cfg.port,
             password_set: cfg.password.is_some(),
+            base_path: cfg.base_path.clone(),
         });
 
         // Keep the flow registry on this Mac fresh so `registry` hints have

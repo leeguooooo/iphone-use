@@ -135,6 +135,8 @@ final class DeviceSession: ObservableObject, Identifiable {
     /// Requests go straight to the Mac on the LAN rather than through the
     /// paired (tunnel) address.
     @Published var onLAN = false
+    /// Through tailcat, from any network.
+    @Published private(set) var onTunnel = false
     /// The last gesture's result while sync is on, shown briefly on its tile.
     @Published var delivery: DeliveryNote?
 
@@ -148,6 +150,7 @@ final class DeviceSession: ObservableObject, Identifiable {
     var routeLabel: String? {
         guard let client, phase == .connected else { return nil }
         if onLAN { return String(localized: "局域网") }
+        if onTunnel { return String(localized: "外网") }
         return client.publicBase.scheme == "https" ? String(localized: "外网") : nil
     }
 
@@ -156,7 +159,7 @@ final class DeviceSession: ObservableObject, Identifiable {
     /// that predates `saver` reads it as performance.
     private var savesData: Bool {
         guard let client, videoPreference == .auto, !onLAN else { return false }
-        return client.publicBase.scheme == "https"
+        return onTunnel || client.publicBase.scheme == "https"
     }
 
     /// The person's viewing choice for the focused screen. Tiles ignore it.
@@ -184,7 +187,7 @@ final class DeviceSession: ObservableObject, Identifiable {
     var onLocalRoute: Bool {
         guard let client else { return false }
         if onLAN { return true }
-        return client.publicBase.scheme == "http"
+        return !onTunnel && client.publicBase.scheme == "http"
     }
 
     private func refreshQuality(fresh: Bool) {
@@ -307,7 +310,10 @@ final class DeviceSession: ObservableObject, Identifiable {
     @discardableResult
     static func moveCredentials(from old: String, to new: String) -> Bool {
         guard old != new else { return true }
-        let accounts: [(String) -> String] = [{ $0 }, deviceAccount, lanKeyAccount, pairAccount]
+        let accounts: [(String) -> String] = [{ $0 }, deviceAccount, lanKeyAccount, pairAccount,
+                                              TailcatRoute.addressAccount, TailcatRoute.keyAccount]
+        TailcatRoute.drop(old)
+        TailcatRoute.drop(new)
         var saved: [(String, String, String)] = []
         for account in accounts {
             switch Keychain.read(for: account(old)) {
@@ -334,7 +340,7 @@ final class DeviceSession: ObservableObject, Identifiable {
         Keychain.save(password: password, for: address)
     }
 
-    private static func savedLANKey(_ address: String) -> Data? {
+    static func savedLANKey(_ address: String) -> Data? {
         Keychain.password(for: lanKeyAccount(address)).flatMap(Data.init(base64URL:))
     }
 
@@ -377,7 +383,7 @@ final class DeviceSession: ObservableObject, Identifiable {
                 Keychain.save(password: token, for: Self.deviceAccount(address))
                 pendingPair = nil
             } else if let password {
-                try await client.login(password: password)
+                try await client.login(password: password, saved: typed == nil)
                 guard mine == generation else { return }
                 Keychain.save(password: password, for: address)
             }
@@ -400,6 +406,10 @@ final class DeviceSession: ObservableObject, Identifiable {
         switch problem {
         case .pairingRevoked: Keychain.delete(for: Self.deviceAccount(address))
         case .pairCodeExpired: pendingPair = nil
+        case .anotherMac:
+            // The answer to a scan: a reconnect under way must not replace it.
+            generation += 1
+            cancelRetry()
         default: break
         }
         lastProblem = problem
@@ -451,7 +461,7 @@ final class DeviceSession: ObservableObject, Identifiable {
     func adopt(_ client: DaemonClient, generation expected: Int? = nil) async throws {
         // Authentication may already have selected a verified LAN route.
         // A dead public URL must not fail status before a LAN probe finishes.
-        if !client.onLAN, let lan = await client.probeLAN() { client.use(lan) }
+        if !client.onLAN, !client.onTunnel, let lan = await client.probeLAN() { client.use(lan) }
         let status = try await client.status()
         if let expected, expected != generation { return }
         generation += 1
@@ -460,10 +470,14 @@ final class DeviceSession: ObservableObject, Identifiable {
         client.onFallback = { [weak self] in
             Task { @MainActor in self?.routeChanged() }
         }
+        client.onLost = { [weak self] in
+            Task { @MainActor in self?.reprobe() }
+        }
         self.client = client
         self.status = status
         lastProbe = Date()
         onLAN = client.onLAN
+        onTunnel = client.onTunnel
         refreshQuality(fresh: false)
         retryAttempt = 0
         lastProblem = nil
@@ -482,15 +496,29 @@ final class DeviceSession: ObservableObject, Identifiable {
     /// Look for the LAN again (foreground, network change, periodically
     /// while on the tunnel) and switch routes if the answer changed.
     func reprobe() {
-        guard let client, probeTask == nil, !client.lanCandidates.isEmpty else { return }
+        guard let client, probeTask == nil, !client.lanCandidates.isEmpty || client.tailcat != nil else { return }
         probeTask = Task { [weak self] in
-            let hit = await client.probeLAN()
+            let hit = await client.findRoute()
             guard let self, !Task.isCancelled else { return }
             self.probeTask = nil
             self.lastProbe = Date()
             guard self.client === client else { return }
+            if hit == nil, client.mustProve {
+                client.doubtRoute()
+                return
+            }
             if client.use(hit) { self.routeChanged() }
         }
+    }
+
+    /// The network changed or the stream dropped: a LAN address has to prove
+    /// itself again before it gets anything, and there may be a better route.
+    private func recheckRoute() {
+        client?.doubtRoute()
+        // A look begun before the change says nothing about the new network.
+        probeTask?.cancel()
+        probeTask = nil
+        reprobe()
     }
 
     /// The route moved: requests already follow `client.base`; the stream
@@ -498,6 +526,7 @@ final class DeviceSession: ObservableObject, Identifiable {
     private func routeChanged() {
         guard let client else { return }
         onLAN = client.onLAN
+        onTunnel = client.onTunnel
         let quality = preferQuality
         refreshQuality(fresh: false)
         // A quality change restarted the stream already.
@@ -509,7 +538,7 @@ final class DeviceSession: ObservableObject, Identifiable {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
-            Task { @MainActor in self?.reprobe() }
+            Task { @MainActor in self?.recheckRoute() }
         }
         monitor.start(queue: .main)
         pathMonitor = monitor
@@ -525,6 +554,7 @@ final class DeviceSession: ObservableObject, Identifiable {
         probeTask?.cancel()
         probeTask = nil
         onLAN = false
+        onTunnel = false
         redactedTask?.cancel()
         redactedTask = nil
         redactedImage = nil
@@ -558,6 +588,7 @@ final class DeviceSession: ObservableObject, Identifiable {
         Keychain.delete(for: address)
         Keychain.delete(for: Self.deviceAccount(address))
         Keychain.delete(for: Self.lanKeyAccount(address))
+        TailcatRoute.forget(address)
         UserDefaults.standard.removeObject(forKey: Self.lanURLsKey(address))
         disconnect()
     }
@@ -702,6 +733,7 @@ final class DeviceSession: ObservableObject, Identifiable {
         if wanted, h264Unavailable, mjpegReader == nil, let client {
             let reader = MJPEGStreamReader(
                 request: client.request("agent/mjpeg"),
+                mayConnect: { !client.routeInDoubt },
                 onImage: { [weak self] image in
                     self?.mjpegImage = image
                     self?.frameArrived()
@@ -709,7 +741,7 @@ final class DeviceSession: ObservableObject, Identifiable {
                 onState: { [weak self] ok, why in
                     self?.videoMessage = why
                     if !ok { self?.videoLive = false }
-                    if !ok, self?.onLAN == true { self?.reprobe() }
+                    if !ok, self?.client?.doubtRoute() == true { self?.reprobe() }
                     if why?.contains("401") == true {
                         Task { _ = await self?.relogin() }
                     }
@@ -733,6 +765,7 @@ final class DeviceSession: ObservableObject, Identifiable {
                 request: client.request(
                     "agent/h264",
                     query: [URLQueryItem(name: "mode", value: quality ? "quality" : (savesData ? "saver" : "performance"))]),
+                mayConnect: { !client.routeInDoubt },
                 onMessage: { [weak self] message in self?.video?.enqueue(message) },
                 onState: { [weak self] ok, why in
                     if why?.contains("501") == true, let self {
@@ -745,7 +778,7 @@ final class DeviceSession: ObservableObject, Identifiable {
                     if !ok { self?.videoLive = false }
                     // A dropped stream on the LAN may mean the LAN is gone:
                     // check it, and fall back to the paired address if so.
-                    if !ok, self?.onLAN == true { self?.reprobe() }
+                    if !ok, self?.client?.doubtRoute() == true { self?.reprobe() }
                     if why?.contains("401") == true {
                         Task { _ = await self?.relogin() }
                     }
@@ -800,7 +833,7 @@ final class DeviceSession: ObservableObject, Identifiable {
     /// hand-back made while the app was in the background).
     func becameActive() {
         autoWakeTried = false
-        reprobe()
+        recheckRoute()
     }
 
     #if DEBUG
@@ -935,10 +968,10 @@ final class DeviceSession: ObservableObject, Identifiable {
                     } catch DaemonError.pairingRevoked where password != nil {
                         // The pairing died (password changed?); the saved password may still work.
                         Keychain.delete(for: Self.deviceAccount(self.address))
-                        try await client.login(password: password!)
+                        try await client.login(password: password!, saved: true)
                     }
                 } else if let password {
-                    try await client.login(password: password)
+                    try await client.login(password: password, saved: true)
                 }
                 Self.saveLANRoutes(of: client, for: self.address)
                 // The stream still carries the old cookie: restart it.

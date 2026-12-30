@@ -208,13 +208,17 @@ final class H264StreamReader: NSObject, URLSessionDataDelegate, @unchecked Senda
     private var parser = H264MessageParser()
     private var stopped = true
     private var attempt = 0
+    /// Asked before each connection, which carries the session cookie.
+    private let mayConnect: @Sendable () -> Bool
     private let onMessage: @MainActor (H264Message) -> Void
     private let onState: @MainActor (Bool, String?) -> Void
 
     init(request: URLRequest,
+         mayConnect: @escaping @Sendable () -> Bool = { true },
          onMessage: @escaping @MainActor (H264Message) -> Void,
          onState: @escaping @MainActor (Bool, String?) -> Void) {
         self.request = request
+        self.mayConnect = mayConnect
         self.onMessage = onMessage
         self.onState = onState
         let config = URLSessionConfiguration.ephemeral
@@ -240,6 +244,10 @@ final class H264StreamReader: NSObject, URLSessionDataDelegate, @unchecked Senda
 
     private func connect() {
         guard !stopped else { return }
+        guard mayConnect() else {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.connect() }
+            return
+        }
         parser = H264MessageParser()
         let task = session.dataTask(with: request)
         task.delegate = self
@@ -292,14 +300,18 @@ final class MJPEGStreamReader: NSObject, URLSessionDataDelegate, @unchecked Send
     private var buffer = Data()
     private var stopped = true
     private var attempt = 0
+    /// Asked before each connection, which carries the session cookie.
+    private let mayConnect: @Sendable () -> Bool
     private var pending = false
     private let onImage: @MainActor (UIImage) -> Void
     private let onState: @MainActor (Bool, String?) -> Void
 
     init(request: URLRequest,
+         mayConnect: @escaping @Sendable () -> Bool = { true },
          onImage: @escaping @MainActor (UIImage) -> Void,
          onState: @escaping @MainActor (Bool, String?) -> Void) {
         self.request = request
+        self.mayConnect = mayConnect
         self.onImage = onImage
         self.onState = onState
         let config = URLSessionConfiguration.ephemeral
@@ -325,6 +337,10 @@ final class MJPEGStreamReader: NSObject, URLSessionDataDelegate, @unchecked Send
 
     private func connect() {
         guard !stopped else { return }
+        guard mayConnect() else {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.connect() }
+            return
+        }
         buffer = Data()
         let task = session.dataTask(with: request)
         task.delegate = self

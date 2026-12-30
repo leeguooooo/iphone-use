@@ -37,6 +37,11 @@ pub enum RemoteAction {
         #[command(subcommand)]
         action: CloudflareAction,
     },
+    /// Let paired phones in from any network: no account, no VPN app.
+    Tailcat {
+        #[command(subcommand)]
+        action: TailcatAction,
+    },
     /// Show a one-time QR code to connect a phone or browser elsewhere.
     Pair,
 }
@@ -71,6 +76,17 @@ pub enum TailscaleAction {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum TailcatAction {
+    /// Turn it on. Phones paired before learn it the next time they sign in
+    /// on this Mac's network; new ones when they scan the QR code.
+    On,
+    /// Turn it off; paired phones are kept for the next `on`.
+    Off,
+    /// Turn it off and forget every phone and this Mac's address.
+    Reset,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum CloudflareAction {
     /// Open a tunnel. Without a token: a quick tunnel (random
     /// *.trycloudflare.com address, no account, changes on every restart,
@@ -90,7 +106,7 @@ pub enum CloudflareAction {
 }
 
 pub fn run(target: &Target, action: Option<RemoteAction>) -> Result<i32> {
-    let state_dir = target.instance.state_dir.clone();
+    let state_dir = target.daemon_state_dir();
     match action.unwrap_or(RemoteAction::Status { json: false }) {
         RemoteAction::Status { json } => {
             let st = remote::status(&state_dir, target.has_password(), target.port());
@@ -103,6 +119,7 @@ pub fn run(target: &Target, action: Option<RemoteAction>) -> Result<i32> {
         }
         RemoteAction::Tailscale { action } => tailscale(target, &state_dir, action),
         RemoteAction::Cloudflare { action } => cloudflare(target, &state_dir, action),
+        RemoteAction::Tailcat { action } => tailcat(target, &state_dir, action),
         RemoteAction::Pair => pair(target),
         RemoteAction::ConnectBack { action } => connect_back::run(target, action),
     }
@@ -229,6 +246,53 @@ fn tailscale(target: &Target, state_dir: &Path, action: TailscaleAction) -> Resu
 
 /// Wait for the tailnet helper to come up, showing the sign-in link if it
 /// needs one, then print how to connect.
+fn tailcat(target: &Target, state_dir: &Path, action: TailcatAction) -> Result<i32> {
+    match action {
+        TailcatAction::On => {
+            require_password(target)?;
+            if remote::tailnet_binary().is_none() {
+                bail!("{} is missing next to iphone-use; reinstall or upgrade iphone-use", remote::TAILNET_BIN);
+            }
+            update(state_dir, |cfg| cfg.tailcat.enabled = true)?;
+            let started = Instant::now();
+            loop {
+                let st = remote::status(state_dir, target.has_password(), target.port());
+                match st["tailcat"]["state"].as_str().unwrap_or("") {
+                    "running" => {
+                        println!("✓ Paired phones can connect from any network.");
+                        println!("  Pair a phone: iphone-use remote pair, or the QR code on the control page.");
+                        return Ok(0);
+                    }
+                    // The daemon tries again on its own; say what is wrong.
+                    _ if started.elapsed() > Duration::from_secs(60) => {
+                        println!("Not connected yet{}. The daemon keeps trying; check `iphone-use remote status`.",
+                            st["tailcat"]["error"].as_str().map(|e| format!(" ({e})")).unwrap_or_default());
+                        return Ok(1);
+                    }
+                    _ => std::thread::sleep(Duration::from_secs(1)),
+                }
+            }
+        }
+        TailcatAction::Off => {
+            update(state_dir, |cfg| cfg.tailcat.enabled = false)?;
+            println!("✓ Off. Paired phones connect only on this Mac's network again.");
+            Ok(0)
+        }
+        TailcatAction::Reset => {
+            update(state_dir, |cfg| cfg.tailcat.enabled = false)?;
+            // Let the daemon stop the helper first: it holds the old keys.
+            let pid = remote::dir(state_dir).join("tailcat.pid");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while pid.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            remote::tailcat_reset(state_dir).context("forget the phones")?;
+            println!("✓ Off, and every phone is forgotten. Turn it on and pair them again.");
+            Ok(0)
+        }
+    }
+}
+
 fn wait_tailscale(target: &Target, state_dir: &Path) -> Result<i32> {
     let started = Instant::now();
     let mut shown_login: Option<String> = None;
@@ -403,6 +467,7 @@ fn wait_cloudflare(target: &Target, state_dir: &Path) -> Result<i32> {
 }
 
 fn print_status(target: &Target, st: &Value) {
+    print_tailcat(&st["tailcat"]);
     let ts = &st["tailscale"];
     let cf = &st["cloudflare"];
     match ts["state"].as_str().unwrap_or("off") {
@@ -443,6 +508,16 @@ fn print_status(target: &Target, st: &Value) {
                 .map(|h| format!(" ({h})"))
                 .unwrap_or_default()
         ),
+    }
+}
+
+fn print_tailcat(tc: &Value) {
+    match tc["state"].as_str().unwrap_or("off") {
+        "off" => println!("Paired phones from any network: off  (turn on: iphone-use remote tailcat on)"),
+        "running" => println!("Paired phones from any network: on ({} known, relay {})",
+            tc["phones"].as_u64().unwrap_or(0), tc["relay"].as_str().unwrap_or("?")),
+        other => println!("Paired phones from any network: {other}{}",
+            tc["hint"].as_str().or(tc["error"].as_str()).map(|h| format!(" ({h})")).unwrap_or_default()),
     }
 }
 
@@ -493,10 +568,19 @@ fn print_agent_hint(target: &Target, url: &str) {
 
 fn pair(target: &Target) -> Result<i32> {
     let link = target.login_link()?;
-    let Some(url) = link["remote_url"].as_str() else {
-        bail!("no remote access is on; turn on `iphone-use remote tailscale on` or `iphone-use remote cloudflare on` first");
-    };
     let minutes = link["expires_in_secs"].as_u64().unwrap_or(300) / 60;
+    if let Some(url) = link["app_url"].as_str() {
+        println!("Scan this with the Phone Use Remote app on the phone you want to control from, in any network ({minutes} min, one use):\n  {url}\n");
+        if let Some(qr) = terminal_qr(url) {
+            println!("{qr}");
+        }
+    }
+    let Some(url) = link["remote_url"].as_str() else {
+        if link["app_url"].is_string() {
+            return Ok(0);
+        }
+        bail!("no remote access is on; turn on `iphone-use remote tailcat on`, `iphone-use remote tailscale on` or `iphone-use remote cloudflare on` first");
+    };
     println!("Open this one-time link on the phone or computer you want to control from ({minutes} min, one use):\n  {url}\n");
     if let Some(qr) = terminal_qr(url) {
         println!("{qr}");

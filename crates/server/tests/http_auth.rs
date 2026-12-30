@@ -5507,3 +5507,37 @@ fn another_computer_gets_its_own_revocable_access_and_no_other_credential() {
         assert_ne!(pair(None).await.unwrap().status(), StatusCode::FORBIDDEN);
     });
 }
+
+#[test]
+fn lan_refresh_requires_password_and_explicit_request() {
+    block(async {
+        let app = http::router(build_state(Some("synthetic")));
+        for (password, opt_in, issued) in [
+            ("wrong", true, false),
+            ("synthetic", false, false),
+            ("synthetic", true, true),
+        ] {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            if opt_in {
+                req = req.header("x-iphone-use-refresh-lan", "1");
+            }
+            let resp = app
+                .clone()
+                .oneshot(
+                    req.body(Body::from(format!("password={password}")))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.headers().contains_key("x-iphone-use-lan-key"), issued);
+            if issued {
+                assert_eq!(resp.headers()["x-iphone-use-lan-key"].len(), 43);
+                assert!(resp.headers().contains_key(header::SET_COOKIE));
+                assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+            }
+        }
+    });
+}

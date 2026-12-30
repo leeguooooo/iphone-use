@@ -126,7 +126,9 @@ requirement for continued processing; the app's deployment target remains iOS 15
 
 ```bash
 ./scripts/build-browser-session.sh device
+./scripts/build-tailcat.sh device             # needs Go
 ./scripts/build-browser-session.sh simulator  # before Simulator tests
+./scripts/build-tailcat.sh simulator
 cd apps/ios
 xcodegen generate          # writes IPhoneUseRemote.xcodeproj from project.yml
 open IPhoneUseRemote.xcodeproj

@@ -166,11 +166,21 @@ iphone-use setup-app            # 第二台手机加 --instance <名字>
 - **付费开发者团队：带本机控制的完整版。** App 里的网络扩展在手机上自己启动 runner，运行时不需要 Mac（iOS 17.4 及以上）。首次配对要插一次 USB 线，`setup-app` 会生成配对记录交给 App；之后在手机上打开 Phone Use › 设置 › 本机控制 › 启用本机控制，并允许添加 VPN 配置。本机控制运行时占用手机的自动化会话，Mac 端 runner 启动不了（会一直等待）。要回到由 Mac 控制，先在 App 里停止本机控制（本机控制 › 停止本机控制），再运行 `iphone-use setup resume`；`iphone-use setup pause` 则是停掉 Mac 端 runner，让本机控制能启动。
 - **免费 Apple ID：远程版。** iOS 不让免费团队签网络扩展，这一版只能控制 Mac 托管的手机（用上面的扫码连接）。付费团队也可以用 `--remote-only` 只装远程版。
 
-`--no-install` 只编译不安装，`--no-pair` 跳过 USB 配对。在仓库里用 `IPHONE_USE_APP_SRC=$PWD iphone-use setup-app` 编译当前检出的源码（需要 `xcodegen`、`scripts/build-browser-session.sh device` 和 `experiments/phone-self-host/launcher/build.sh` 编出的启动库；见 `apps/ios/README.md`）。
+`--no-install` 只编译不安装，`--no-pair` 跳过 USB 配对。在仓库里用 `IPHONE_USE_APP_SRC=$PWD iphone-use setup-app` 编译当前检出的源码（需要 `xcodegen`、`scripts/build-browser-session.sh device`、`scripts/build-tailcat.sh device`（要装 Go）和 `experiments/phone-self-host/launcher/build.sh` 编出的启动库；见 `apps/ios/README.md`）。
 
 ## 在任意网络远程控制（Tailscale / Cloudflare Tunnel）
 
-daemon 只在这台 Mac 上监听。要在别的网络（蜂窝、公司、酒店）控制手机，让 daemon 替你开一条隧道。两种方式重装、升级后都还在，也都照样要 daemon 密码。
+daemon 只在这台 Mac 上监听。要在别的网络（蜂窝、公司、酒店）控制手机，让 daemon 替你开一条隧道。下面三种方式重装、升级后都还在。没有 daemon 密码、也没配对过的人，用哪种都控制不了手机。
+
+**扫码直连**（用 Phone Use Remote App，不用账号，也不用装 VPN）：
+
+```bash
+iphone-use remote tailcat on
+```
+
+之后照常扫码：在网页上点「扫码」；手机在别的网络时，用 `iphone-use remote pair` 打印的二维码。Mac 在局域网里能连上时 App 走局域网，其他时候走隧道，会自动切换。以前配对过的手机不用重扫，下次在 Mac 的局域网里登录时就会拿到隧道地址。
+
+它基于 [Tailcat](https://github.com/tailscale/tailcat)，也就是不需要账号的 Tailscale 加密通道。网络允许时手机和 Mac 直接相连，否则经过 Tailscale 的公共中继。中继只看得到加密后的数据，有限速，也不保证一直可用。想用自己的中继，把它的 DERP region 存成 JSON，放在 `~/.iphone-use/remote/tailcat-region.json`。Mac 只放行配对过的手机。新手机只能打开配对页，而且只在二维码有效期内。`off` 会保留已配对的手机，下次 `on` 接着用；`reset` 清空它们，并给 Mac 换一个地址。浏览器和 agent 用不了这种方式，要用下面两种。
 
 **Tailscale**（推荐：只有自己的设备能连，端到端加密，实时画面完整）：
 
@@ -194,9 +204,9 @@ iphone-use remote cloudflare on --token-file token.txt --url https://phone.examp
 之后：
 
 - `iphone-use remote status` 显示开了哪些、地址是什么（脚本用 `--json`）；`/agent/status` 的 `remote` 字段内容相同。
-- `iphone-use remote pair` 打印这个地址的一次性二维码和链接，用你要拿来远程控制的手机或电脑扫。网页上的「扫码」也会把远程地址排在最前面。
+- `iphone-use remote pair` 打印已开启方式的一次性二维码和链接，用你要拿来远程控制的手机或电脑扫。网页上的「扫码」也会把远程地址排在最前面。
 - 别的电脑上的 agent：见下面[让 agent 操作别的电脑上的手机](#让-agent-操作别的电脑上的手机)，也可以直接设 `IPHONE_USE_URL=<地址> IPHONE_USE_TOKEN=<daemon 密码或 agent token>`。
-- daemon 没设密码时拒绝开启远程访问。两个小程序的日志在 `~/.iphone-use/remote/`（`tailnet.log`、`cloudflared.log`）；Tailscale 小程序不向 Tailscale 上传日志。
+- daemon 没设密码时拒绝开启远程访问。日志在 `~/.iphone-use/remote/`（`tailcat.log`、`tailnet.log`、`cloudflared.log`）；Tailscale 小程序不向 Tailscale 上传日志。
 
 ## 让 agent 操作别的电脑上的手机
 

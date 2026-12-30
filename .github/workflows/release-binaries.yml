@@ -499,6 +499,7 @@ jobs:
           set -euo pipefail
           command -v xcodegen >/dev/null || brew install xcodegen >/dev/null
           bash scripts/build-browser-session.sh device
+          tailcat="$(bash scripts/build-tailcat.sh device | tail -1)"
           browser=apps/ios/SessionLibraries/iphoneos/libipu_browser_session.a
           (cd experiments/phone-self-host/launcher && sh build.sh)
           host=experiments/phone-self-host/launcher/target/aarch64-apple-ios/release/libipu_phone_host.a
@@ -515,7 +516,7 @@ jobs:
             experiments/phone-self-host/launcher/target/aarch64-apple-darwin/release/ipu-phone-host \
             experiments/phone-self-host/launcher/target/x86_64-apple-darwin/release/ipu-phone-host
           codesign --force --sign - "$tool"
-          bash scripts/package-app.sh "$host" "$browser" "$tool" "$GITHUB_WORKSPACE/iphone-use-app.tar.gz"
+          bash scripts/package-app.sh "$host" "$browser" "$tailcat" "$tool" "$GITHUB_WORKSPACE/iphone-use-app.tar.gz"
           if tar -tzf iphone-use-app.tar.gz | grep -v '^app/'; then
             echo "app archive has entries outside app/" >&2; exit 1
           fi
@@ -526,7 +527,8 @@ jobs:
           for entry in app/apps/ios/IPhoneUseRemote.xcodeproj/project.pbxproj \
                        app/apps/ios/PhoneUseRemoteOnly.xcodeproj/project.pbxproj \
                        app/apps/ios/Tools/build_single_app.py app/native/libipu_phone_host.a \
-                       app/apps/ios/SessionLibraries/iphoneos/libipu_browser_session.a app/bin/ipu-phone-host; do
+                       app/apps/ios/SessionLibraries/iphoneos/libipu_browser_session.a \
+                       app/apps/ios/SessionLibraries/iphoneos/libipu_tailcat.a app/bin/ipu-phone-host; do
             grep -qx "$entry" "$RUNNER_TEMP/app-entries.txt"
           done
           if grep -q DeveloperImage "$RUNNER_TEMP/app-entries.txt"; then

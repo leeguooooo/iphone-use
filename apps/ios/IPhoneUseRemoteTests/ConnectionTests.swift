@@ -55,17 +55,37 @@ final class AddressParsingTests: XCTestCase {
         XCTAssertEqual(prefixed, .pair(PairLink(base: URL(string: "https://phone.example.com/ix")!, code: "P1")))
         let prefixedLanding = AddressInput("iphoneuse://pair?u=https%3A%2F%2Fphone.example.com%2Fix&c=P2")
         XCTAssertEqual(prefixedLanding, .pair(PairLink(base: URL(string: "https://phone.example.com/ix")!, code: "P2")))
+        let address = "tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu"
+        XCTAssertEqual(AddressInput("http://10.0.0.2:44321/pair?c=P3&t=\(address)"),
+                       .pair(PairLink(base: URL(string: "http://10.0.0.2:44321")!, code: "P3", tailcat: address)))
+        // Something else in its place does not spoil the code.
+        XCTAssertEqual(AddressInput("http://10.0.0.2:44321/pair?c=P3&t=https%3A%2F%2Fx"),
+                       .pair(PairLink(base: URL(string: "http://10.0.0.2:44321")!, code: "P3")))
         XCTAssertEqual(AddressInput("10.0.0.2"), .address(URL(string: "http://10.0.0.2:44321")!))
         XCTAssertNil(AddressInput("not a url at all ://"))
     }
 }
 
 final class ConnectProblemTests: XCTestCase {
+    /// The Mac behind a scanned code was not the saved one: that stays on
+    /// screen instead of the retry that was already waiting.
+    @MainActor
+    func testAnotherMacEndsTheRetryUnderWay() {
+        let session = DeviceSession(record: DeviceRecord(address: "http://192.0.2.1:44321"))
+        session.fail(.unreachable(.timedOut))
+        XCTAssertNotNil(session.nextRetryAt)
+        session.fail(.anotherMac)
+        XCTAssertNil(session.nextRetryAt)
+        XCTAssertEqual(session.phase, .failed(.anotherMac))
+    }
+
     func testDaemonErrorsMapToActionableProblems() {
         XCTAssertEqual(ConnectProblem(DaemonError.wrongPassword), .wrongPassword)
         XCTAssertEqual(ConnectProblem(DaemonError.lockedOut), .lockedOut)
         XCTAssertEqual(ConnectProblem(DaemonError.pairingCodeInvalid), .pairCodeExpired)
         XCTAssertEqual(ConnectProblem(DaemonError.pairingRevoked), .pairingRevoked)
+        XCTAssertEqual(ConnectProblem(DaemonError.anotherMac), .anotherMac)
+        XCTAssertFalse(ConnectProblem.anotherMac.retryable)
         XCTAssertEqual(ConnectProblem(DaemonError.http(404, "<html>")), .notIphoneUse)
         XCTAssertEqual(ConnectProblem(DaemonError.http(502, "<html>bad gateway</html>")), .server(502))
         XCTAssertEqual(ConnectProblem(DaemonError.transport(.timedOut, "")), .unreachable(.timedOut))

@@ -53,6 +53,16 @@ pub const TAILNET_BIN: &str = "iphone-use-tailnet";
 pub struct RemoteConfig {
     pub tailscale: TailscaleConfig,
     pub cloudflare: CloudflareConfig,
+    pub tailcat: TailcatConfig,
+}
+
+/// Paired phones reach this Mac from any network over tailcat: Tailscale's
+/// data plane (direct where the networks allow it, else its public relays)
+/// without an account.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TailcatConfig {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -101,6 +111,13 @@ fn tailnet_status_path(state_dir: &Path) -> PathBuf {
 }
 fn cloudflare_status_path(state_dir: &Path) -> PathBuf {
     dir(state_dir).join("cloudflare-status.json")
+}
+/// The keys and the list of phones `iphone-use-tailnet tailcat` goes by.
+fn tailcat_dir(state_dir: &Path) -> PathBuf {
+    dir(state_dir).join("tailcat")
+}
+fn tailcat_status_path(state_dir: &Path) -> PathBuf {
+    dir(state_dir).join("tailcat-status.json")
 }
 /// A one-time Tailscale auth key handed to the helper on its first start.
 pub fn tailnet_auth_key_path(state_dir: &Path) -> PathBuf {
@@ -242,7 +259,126 @@ pub fn status(state_dir: &Path, password_set: bool, port: u16) -> Value {
     json!({
         "tailscale": tailscale_status(state_dir, &cfg.tailscale, password_set, port),
         "cloudflare": cloudflare_status(state_dir, &cfg.cloudflare, password_set),
+        "tailcat": tailcat_status(state_dir, &cfg.tailcat, password_set),
     })
+}
+
+/// What `iphone-use-tailnet tailcat` writes to its status file.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct TailcatStatus {
+    state: String,
+    address: Option<String>,
+    region: Option<String>,
+    error: Option<String>,
+}
+
+/// Never the address: whoever has it can knock.
+fn tailcat_status(state_dir: &Path, cfg: &TailcatConfig, password_set: bool) -> Value {
+    if !cfg.enabled {
+        return json!({"enabled": false, "state": "off"});
+    }
+    if !password_set {
+        return json!({"enabled": true, "state": "error", "error": "password_required", "hint": requires_password()});
+    }
+    let Some((st, modified)) = read_json::<TailcatStatus>(&tailcat_status_path(state_dir)) else {
+        return json!({"enabled": true, "state": "starting"});
+    };
+    json!({
+        "enabled": true,
+        "state": if fresh(modified) || st.state == "stopped" { st.state.as_str() } else { "stale" },
+        "relay": st.region,
+        "phones": tailcat_phones(state_dir).phones.len(),
+        "error": st.error,
+    })
+}
+
+/// The address a phone keeps, while the helper serves it.
+pub fn tailcat_address(state_dir: &Path, password_set: bool) -> Option<String> {
+    if !password_set || !load(state_dir).tailcat.enabled {
+        return None;
+    }
+    let (st, modified) = read_json::<TailcatStatus>(&tailcat_status_path(state_dir))?;
+    st.address.filter(|_| st.state == "running" && fresh(modified))
+}
+
+/// A phone the helper lets in, by its public key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TailcatPhone {
+    pub key: String,
+    #[serde(default)]
+    pub seen_at: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct TailcatPhones {
+    #[serde(default)]
+    pub phones: Vec<TailcatPhone>,
+}
+
+/// Phones kept at once; the one that signed in longest ago makes room.
+const TAILCAT_PHONES_MAX: usize = 32;
+
+/// Held while the list changes: the daemon adds phones, `reset` in another
+/// process forgets them. Released when the file drops.
+fn tailcat_lock(state_dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir(state_dir))?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(dir(state_dir).join("tailcat.lock"))?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+pub fn tailcat_phones(state_dir: &Path) -> TailcatPhones {
+    read_json(&tailcat_dir(state_dir).join("phones.json")).map(|(list, _)| list).unwrap_or_default()
+}
+
+/// `nodekey:` and 32 bytes in hex.
+pub fn tailcat_key_ok(key: &str) -> bool {
+    key.strip_prefix("nodekey:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Let the phone with `key` in from now on; call only once it proved itself.
+pub fn tailcat_admit(state_dir: &Path, key: &str, now: u64) -> std::io::Result<()> {
+    if !tailcat_key_ok(key) {
+        return Err(std::io::Error::other("not a tailcat key"));
+    }
+    let _lock = tailcat_lock(state_dir)?;
+    // A sign-in that began before a `reset` must not bring its phone back.
+    if !load(state_dir).tailcat.enabled {
+        return Err(std::io::Error::other("tailcat is off"));
+    }
+    let mut list = tailcat_phones(state_dir);
+    list.phones.retain(|phone| phone.key != key);
+    list.phones.push(TailcatPhone { key: key.into(), seen_at: now });
+    let extra = list.phones.len().saturating_sub(TAILCAT_PHONES_MAX);
+    list.phones.drain(..extra);
+    let bytes = serde_json::to_vec_pretty(&list).map_err(std::io::Error::other)?;
+    write_private(&tailcat_dir(state_dir).join("phones.json"), &bytes)
+}
+
+/// Let phones that are not on the list reach the pairing routes until `until`
+/// (Unix seconds): as long as the code just shown is good.
+pub fn tailcat_open(state_dir: &Path, until: u64) -> std::io::Result<()> {
+    write_private(&tailcat_dir(state_dir).join("open-until"), until.to_string().as_bytes())
+}
+
+/// Forget every phone and this Mac's address: all of them pair again.
+pub fn tailcat_reset(state_dir: &Path) -> std::io::Result<()> {
+    let _lock = tailcat_lock(state_dir)?;
+    for path in [tailcat_dir(state_dir).join("phones.json"), tailcat_dir(state_dir).join("open-until"),
+        tailcat_dir(state_dir).join("keys.json"), tailcat_status_path(state_dir)] {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Why remote access stays off without a password; the same words wherever a
@@ -388,6 +524,8 @@ pub struct SupervisorInputs {
     pub upstream: String,
     pub port: u16,
     pub password_set: bool,
+    /// The path prefix the daemon serves under, or empty.
+    pub base_path: String,
 }
 
 /// Keep the configured helpers running for the life of the daemon.
@@ -397,6 +535,7 @@ pub fn spawn_supervisor(inputs: SupervisorInputs) {
         .spawn(move || {
             let mut tailnet = Helper::new("tailnet");
             let mut cloudflare = Helper::new("cloudflared");
+            let mut tailcat = Helper::new("tailcat");
             let cf_status = Arc::new(Mutex::new(CloudflareStatus::default()));
             reap_orphans(&inputs.state_dir);
             loop {
@@ -408,6 +547,9 @@ pub fn spawn_supervisor(inputs: SupervisorInputs) {
                 if tailnet.child.is_some() {
                     forward_login_request(&inputs.state_dir, &tailnet);
                 }
+
+                let tc_want = (cfg.tailcat.enabled && allowed).then(|| tailcat_command(&inputs));
+                tailcat.reconcile(&inputs.state_dir, tc_want, None, |_| {});
 
                 let cf_want = (cfg.cloudflare.enabled && allowed)
                     .then(|| cloudflared_command(&inputs, &cfg.cloudflare));
@@ -613,7 +755,7 @@ fn pid_path(state_dir: &Path, name: &str) -> PathBuf {
 /// A helper left behind by a daemon that crashed would hold the tailnet
 /// state directory; stop it if its command line still names our state dir.
 fn reap_orphans(state_dir: &Path) {
-    for name in ["tailnet", "cloudflared"] {
+    for name in ["tailnet", "cloudflared", "tailcat"] {
         let path = pid_path(state_dir, name);
         let Some(pid) = std::fs::read_to_string(&path)
             .ok()
@@ -686,6 +828,28 @@ pub fn cloudflared_binary() -> Option<PathBuf> {
         candidates.push(PathBuf::from(fixed));
     }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+fn tailcat_command(inputs: &SupervisorInputs) -> Result<Vec<String>, String> {
+    let bin = tailnet_binary().ok_or_else(|| {
+        format!("{TAILNET_BIN} is missing next to iphone-use; reinstall or upgrade iphone-use")
+    })?;
+    let path = |p: PathBuf| p.to_string_lossy().into_owned();
+    let mut argv = vec![
+        path(bin), "tailcat".into(),
+        "--dir".into(), path(tailcat_dir(&inputs.state_dir)),
+        "--upstream".into(), inputs.upstream.clone(),
+        "--status-file".into(), path(tailcat_status_path(&inputs.state_dir)),
+    ];
+    if !inputs.base_path.is_empty() {
+        argv.extend(["--base-path".into(), inputs.base_path.clone()]);
+    }
+    // An own relay instead of the public ones: a DERPRegion in JSON.
+    let region = dir(&inputs.state_dir).join("tailcat-region.json");
+    if region.is_file() {
+        argv.extend(["--region-file".into(), path(region)]);
+    }
+    Ok(argv)
 }
 
 fn tailnet_command(
@@ -874,6 +1038,46 @@ mod tests {
         assert!(!relay_allowed(true, None));
         assert!(!relay_allowed(true, Some("")));
         assert!(!relay_allowed(false, None));
+    }
+
+    #[test]
+    fn a_phone_is_let_in_once_and_the_oldest_makes_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = |n: usize| format!("nodekey:{n:064x}");
+        let switch = |enabled| save(tmp.path(), &RemoteConfig { tailcat: TailcatConfig { enabled }, ..Default::default() }).unwrap();
+        switch(true);
+        assert!(tailcat_admit(tmp.path(), "nodekey:zz", 1).is_err());
+        assert!(!tailcat_key_ok(&key(1).to_uppercase()));
+        for n in 0..TAILCAT_PHONES_MAX {
+            tailcat_admit(tmp.path(), &key(n), n as u64).unwrap();
+        }
+        // Signing in again moves a phone to the end, once.
+        tailcat_admit(tmp.path(), &key(0), 99).unwrap();
+        tailcat_admit(tmp.path(), &key(1000), 100).unwrap();
+        let list = tailcat_phones(tmp.path()).phones;
+        assert_eq!(list.len(), TAILCAT_PHONES_MAX);
+        assert!(!list.iter().any(|p| p.key == key(1)), "the oldest went");
+        assert_eq!(list.iter().filter(|p| p.key == key(0)).count(), 1);
+        // After a reset, a sign-in still under way adds nobody.
+        switch(false);
+        tailcat_reset(tmp.path()).unwrap();
+        assert!(tailcat_admit(tmp.path(), &key(2), 101).is_err());
+        assert!(tailcat_phones(tmp.path()).phones.is_empty());
+    }
+
+    #[test]
+    fn the_tailcat_address_is_given_out_only_while_it_is_served() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = |s: &str| write_private(&tailcat_status_path(tmp.path()),
+            json!({"state": s, "address": "tcX"}).to_string().as_bytes()).unwrap();
+        state("running");
+        assert_eq!(tailcat_address(tmp.path(), true), None, "off");
+        save(tmp.path(), &RemoteConfig { tailcat: TailcatConfig { enabled: true }, ..Default::default() }).unwrap();
+        assert_eq!(tailcat_address(tmp.path(), true).as_deref(), Some("tcX"));
+        assert_eq!(tailcat_address(tmp.path(), false), None, "no password");
+        assert!(!status(tmp.path(), true, 1)["tailcat"].to_string().contains("tcX"));
+        state("error");
+        assert_eq!(tailcat_address(tmp.path(), true), None);
     }
 
     #[test]

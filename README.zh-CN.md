@@ -145,7 +145,7 @@ codex plugin marketplace add leeguooooo/iphone-use && codex plugin add iphone-us
 - **用浏览器。** 实时画面是手机自己编码的 H.264：局域网里原生分辨率约 50 fps，网络慢时有省流模式。单击是点击，拖动是滑动，按住是长按，滚轮和触控板能滚动。点一下画面就能用你的输入法直接往手机里打字，⌘V 能粘贴。「控件」面板列出屏幕上的元素，可以按名字点；「流程」面板能把你的操作录成可重放的 flow。页面语言跟随浏览器（中文或英文），侧栏可以切换。
 - **用另一台 iPhone。** 从 [App Store 下载 Phone Use Remote](https://apps.apple.com/app/id6818495822)，扫描 Mac 上 iphone-use 页面里的二维码，就能看到所连 iPhone 的实时画面，用手指点按、滑动，也能输入文字。配对前可以先试用内置演示。
 - **禁止截屏的页面也能操作。** 银行、支付类 App 会把截屏画面涂黑，这时你看到的是屏幕元素的实时线框图，而不是一片空白，照样可以点着操作。
-- **任意网络都能连。** `iphone-use remote tailscale on` 让手机以独立设备的身份加入你的 tailnet（Mac 上不用装 Tailscale App），`iphone-use remote cloudflare on` 开一条 Cloudflare Tunnel。之后在蜂窝或任何 Wi-Fi 下，浏览器打开它给的地址、App 扫 `iphone-use remote pair` 的二维码，或者让 agent 连这个地址都行（[详细说明](docs/guide.zh-CN.md#在任意网络远程控制tailscale--cloudflare-tunnel)）。
+- **任意网络都能连。** `iphone-use remote tailcat on` 之后，扫码配对过的手机在哪里都能连，不用账号，也不用装 VPN。浏览器和 agent 用另外两种：`iphone-use remote tailscale on` 让手机以独立设备的身份加入你的 tailnet（Mac 上不用装 Tailscale App），`iphone-use remote cloudflare on` 开一条 Cloudflare Tunnel。之后在蜂窝或任何 Wi-Fi 下，浏览器打开它给的地址、App 扫 `iphone-use remote pair` 的二维码，或者让 agent 连这个地址都行（[详细说明](docs/guide.zh-CN.md#在任意网络远程控制tailscale--cloudflare-tunnel)）。
 - **不会撞车。** 一台手机同一时间只有一个使用者。你在操作时，agent 会等着，或被告知手机在谁手里；反过来也一样。
 
 整个过程不动 Mac：不抢窗口焦点，鼠标也不会被移走。

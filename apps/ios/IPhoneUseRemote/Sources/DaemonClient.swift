@@ -173,8 +173,12 @@ enum DaemonError: LocalizedError {
     case notIphoneUse
     /// The daemon has no `/pair` (it predates scan-to-connect).
     case daemonTooOld
+    /// The code leads to another Mac than the one saved at its address.
+    case anotherMac
     /// The Mac is not signed in to this account (or refused the token).
     case accountRejected
+    /// Nothing at the LAN address showed it is the Mac, so nothing was sent.
+    case unproven
     /// iOS blocked the request: Local Network access is off for this app.
     case localNetworkDenied
     /// An HTTP error; the body is kept for logs and never shown.
@@ -198,7 +202,8 @@ enum DaemonError: LocalizedError {
 /// https tunnel) and the Mac's LAN addresses that `/pair` reports. The
 /// session cookie is the daemon's own, so it is valid on both; requests go
 /// to whichever route is active, and a LAN route that stops answering falls
-/// back to the paired address.
+/// back to the paired address. A Mac that offers tailcat has a third one,
+/// taken when no LAN address answers (see `TailcatRoute`).
 final class DaemonClient: @unchecked Sendable {
     /// The owner lease this app takes on every daemon it drives. Each daemon
     /// keeps its own lease, so driving several phones holds one per phone.
@@ -219,6 +224,12 @@ final class DaemonClient: @unchecked Sendable {
         var active: URL
         var lan: [URL]
         var lanKey: Data?
+        /// There is a tunnel to this Mac (as of the last look for a route).
+        /// The network changed or a request failed since `active`, a LAN
+        /// address, last proved itself. Another computer may hold it now.
+        var inDoubt = false
+        /// Counts the doubts, so a proof begun before the latest one does not settle it.
+        var doubts = 0
     }
     private let routes: LockedState<Routes>
     /// Short-fused session for route probes: a LAN address that does not
@@ -228,7 +239,18 @@ final class DaemonClient: @unchecked Sendable {
     /// Where requests go now.
     var base: URL { routes.withLock { $0.active } }
     /// True while requests go straight to the Mac on the LAN.
-    var onLAN: Bool { base != publicBase }
+    var onLAN: Bool { base != publicBase && !onTunnel }
+    /// True while they go through tailcat, from any network.
+    /// Only a tunnel is on this phone's loopback: a Mac's LAN address never is.
+    var onTunnel: Bool {
+        let active = base
+        return tailcat != nil && active != publicBase && active.host == "127.0.0.1"
+    }
+    /// The Mac's tailcat route; nil for this iPhone's own daemon.
+    let tailcat: TailcatRoute?
+    /// Called (off the main actor) when a request found the route dead and
+    /// there may be another one.
+    var onLost: (@Sendable () -> Void)?
     /// A Cloudflare quick tunnel holds a streamed response until it ends, so
     /// `/agent/h264` and `/agent/mjpeg` never show a frame there; the session
     /// polls stills instead.
@@ -245,6 +267,7 @@ final class DaemonClient: @unchecked Sendable {
          configuration: URLSessionConfiguration? = nil,
          probeConfiguration: URLSessionConfiguration? = nil) {
         self.publicBase = base
+        tailcat = TailcatRoute.of(base)
         routes = LockedState(initialState: Routes(active: base, lan: lanCandidates, lanKey: lanKey))
         let probe = probeConfiguration ?? URLSessionConfiguration.ephemeral
         probe.httpShouldSetCookies = false
@@ -300,13 +323,16 @@ final class DaemonClient: @unchecked Sendable {
         return components.url
     }
 
-    func login(password: String) async throws {
-        try await prepareAuthenticationRoute()
+    /// `saved`: nobody typed it just now, so it goes only to a proven Mac.
+    func login(password: String, saved: Bool = false) async throws {
+        try await prepareAuthenticationRoute(saved: saved)
         var request = URLRequest(url: base.appendingPathComponent( "login"))
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue(base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
                          forHTTPHeaderField: "Origin")
+        let refreshLAN = !saved && lanKey != nil
+        if refreshLAN { request.setValue("1", forHTTPHeaderField: "X-IPhone-Use-Refresh-LAN") }
         var form = URLComponents()
         form.queryItems = [URLQueryItem(name: "password", value: password)]
         request.httpBody = form.percentEncodedQuery?.data(using: .utf8)
@@ -314,6 +340,16 @@ final class DaemonClient: @unchecked Sendable {
         switch response.statusCode {
         case 303, 302, 200:
             try takeSessionCookie(from: response)
+            if refreshLAN {
+                if let encoded = response.value(forHTTPHeaderField: "X-IPhone-Use-LAN-Key"),
+                   let key = Data(base64URL: encoded), key.count == 32 {
+                    routes.withLock { $0.lanKey = key }
+                } else if let key = lanKey, !(await Self.proves(base, key: key, session: probeSession)) {
+                    // Older daemon after password rotation: require fresh pairing
+                    // instead of saving credentials for an unverifiable address.
+                    throw DaemonError.sessionExpired
+                }
+            }
         case 401:
             throw DaemonError.wrongPassword
         case 429:
@@ -328,7 +364,13 @@ final class DaemonClient: @unchecked Sendable {
     /// Trade a scanned one-time code for a session. Returns the long-lived
     /// device token that renews the session later without the password.
     func pair(code: String) async throws -> String {
-        let (data, response) = try await postPair(["code": code])
+        let (data, response): (Data, HTTPURLResponse)
+        do {
+            (data, response) = try await postPair(["code": code])
+        } catch {
+            if await tailcat?.foundAnotherMac == true { throw DaemonError.anotherMac }
+            throw error
+        }
         try takeSessionCookie(from: response)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let token = json["device_token"] as? String else {
@@ -359,9 +401,14 @@ final class DaemonClient: @unchecked Sendable {
         return (json?["device_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    private func postPair(_ body: [String: String]) async throws -> (Data, HTTPURLResponse) {
+    private func postPair(_ fields: [String: String]) async throws -> (Data, HTTPURLResponse) {
+        var body = fields
+        if let key = await tailcat?.publicKey { body["tailcat_key"] = key }
         let byAccount = body["account_token"] != nil
-        if !byAccount { try await prepareAuthenticationRoute() }
+        if !byAccount { try await prepareAuthenticationRoute(saved: body["device_token"] != nil) }
+        // The code's tunnel led to another Mac, which may well answer at the
+        // same LAN address too: it must not take the saved one's place.
+        if body["code"] != nil, await tailcat?.foundAnotherMac == true { throw DaemonError.anotherMac }
         let endpoint = byAccount ? publicBase : base
         if byAccount {
             guard endpoint.scheme?.lowercased() == "https", endpoint.host != nil,
@@ -382,6 +429,10 @@ final class DaemonClient: @unchecked Sendable {
                     $0.lan = lan
                     $0.lanKey = key
                 }
+            }
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let address = json["tailcat"] as? String {
+                await tailcat?.learn(address)
             }
             return (data, response)
         case 401:
@@ -456,7 +507,7 @@ final class DaemonClient: @unchecked Sendable {
             return DeliveryOutcome.classify(status: response.statusCode, body: data)
         } catch DaemonError.transport(let code, _) {
             return DeliveryOutcome.classify(transport: code)
-        } catch DaemonError.localNetworkDenied {
+        } catch DaemonError.localNetworkDenied, DaemonError.unproven {
             return .notSent(reason: "unreachable")
         } catch {
             return .outcomeUnknown
@@ -535,10 +586,50 @@ final class DaemonClient: @unchecked Sendable {
     /// Saved public tunnel URLs can disappear while the same Mac is still
     /// reachable locally. Authenticate on a LAN route only after its nonce
     /// proof succeeds, before sending any saved password or device token.
-    private func prepareAuthenticationRoute() async throws {
-        let direct = await probeLAN()
+    /// `saved`: what is about to be sent comes from the Keychain.
+    private func prepareAuthenticationRoute(saved: Bool) async throws {
+        let found = await findRoute()
         try Task.checkCancellation()
-        use(direct)
+        if found == nil, saved, mustProve {
+            // A daemon that answers there with another key: the password
+            // changed, or it is another Mac. Either way the person decides.
+            if await Self.proves(publicBase, key: nil, session: probeSession) { throw DaemonError.sessionExpired }
+            throw DaemonError.transport(.timedOut, "the Mac did not prove itself")
+        }
+        use(found)
+    }
+
+    /// A saved HTTP address can point to a different Mac after a network change.
+    var mustProve: Bool {
+        publicBase.scheme == "http" && lanKey != nil
+    }
+
+    /// The best route now: a LAN address that proves itself, else tailcat,
+    /// else nil for the paired address as it is.
+    func findRoute() async -> URL? {
+        if let lan = await probeLAN() { return lan }
+        guard let tailcat, await tailcat.known, !Task.isCancelled else { return nil }
+        // Before the first pairing there is no key to check with. A code goes
+        // to the address it names, if that one answers.
+        if lanKey == nil, publicBase.scheme == "http",
+           await Self.proves(publicBase, key: nil, session: probeSession) { return publicBase }
+        return await tailcat.open(proof: lanKey)
+    }
+
+    /// Whether the daemon at `url` holds `key` (or, without one, answers like
+    /// a daemon). Carries no credential.
+    static func proves(_ url: URL, key: Data?, session: URLSession) async -> Bool {
+        let nonce = Data((0..<24).map { _ in UInt8.random(in: 0...255) }).base64URL
+        var components = URLComponents(url: url.appendingPathComponent("pair/probe"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "n", value: nonce)]
+        guard let probeURL = components?.url,
+              let answer = try? await session.data(from: probeURL),
+              (answer.1 as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: answer.0) as? [String: Any],
+              let proof = json["proof"] as? String else { return false }
+        guard let key else { return true }
+        let expected = HMAC<SHA256>.authenticationCode(for: Data(nonce.utf8), using: SymmetricKey(data: key))
+        return Data(expected).base64URL == proof
     }
 
     /// The first LAN address that proves, within the probe timeout, that it
@@ -546,25 +637,13 @@ final class DaemonClient: @unchecked Sendable {
     /// credential: whoever else holds that IP on another network learns
     /// nothing, and is never sent the session.
     func probeLAN() async -> URL? {
-        let candidates = lanCandidates.filter { $0 != publicBase }
+        var candidates = lanCandidates.filter { $0 != publicBase }
+        if publicBase.scheme == "http" { candidates.insert(publicBase, at: 0) }
         guard !candidates.isEmpty, let lanKey else { return nil }
         let session = probeSession
         return await withTaskGroup(of: URL?.self) { group in
             for url in candidates {
-                group.addTask {
-                    let nonce = Data((0..<24).map { _ in UInt8.random(in: 0...255) }).base64URL
-                    var components = URLComponents(url: url.appendingPathComponent( "pair/probe"),
-                                                   resolvingAgainstBaseURL: false)
-                    components?.queryItems = [URLQueryItem(name: "n", value: nonce)]
-                    guard let probeURL = components?.url,
-                          let answer = try? await session.data(from: probeURL),
-                          (answer.1 as? HTTPURLResponse)?.statusCode == 200,
-                          let json = try? JSONSerialization.jsonObject(with: answer.0) as? [String: Any],
-                          let proof = json["proof"] as? String else { return nil }
-                    let expected = HMAC<SHA256>.authenticationCode(
-                        for: Data(nonce.utf8), using: SymmetricKey(data: lanKey))
-                    return Data(expected).base64URL == proof ? url : nil
-                }
+                group.addTask { await Self.proves(url, key: lanKey, session: session) ? url : nil }
             }
             for await hit in group {
                 if let hit {
@@ -582,8 +661,39 @@ final class DaemonClient: @unchecked Sendable {
     func use(_ url: URL?) -> Bool {
         let target = url ?? publicBase
         return routes.withLock { routes in
+            routes.inDoubt = false
             guard routes.active != target else { return false }
             routes.active = target
+            return true
+        }
+    }
+
+    /// The Mac may no longer be at the LAN address in use: until it proves
+    /// itself again, nothing with the session cookie goes there. Returns
+    /// whether that applies; HTTPS and tunnel routes stay as they are.
+    @discardableResult
+    func doubtRoute() -> Bool {
+        guard !onTunnel else { return false }
+        return routes.withLock { routes in
+            guard routes.lanKey != nil, routes.active.scheme == "http" else { return false }
+            routes.inDoubt = true
+            routes.doubts += 1
+            return true
+        }
+    }
+
+    var routeInDoubt: Bool { routes.withLock { $0.inDoubt } }
+
+    /// Whether `request` may go out: a route in doubt has to prove itself first.
+    private func settles(_ request: URLRequest) async -> Bool {
+        let (aimed, key, doubts, inDoubt) = routes.withLock { ($0.active, $0.lanKey, $0.doubts, $0.inDoubt) }
+        guard inDoubt else { return true }
+        guard let key, request.url?.absoluteString.hasPrefix(aimed.absoluteString + "/") == true,
+              await Self.proves(aimed, key: key, session: probeSession) else { return false }
+        // Another network change while it answered makes this proof worthless.
+        return routes.withLock { routes in
+            guard routes.active == aimed, routes.doubts == doubts else { return false }
+            routes.inDoubt = false
             return true
         }
     }
@@ -627,18 +737,25 @@ final class DaemonClient: @unchecked Sendable {
         if let cookie, request.value(forHTTPHeaderField: "Cookie") == nil {
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
+        guard await settles(request) else {
+            onLost?()
+            throw DaemonError.unproven
+        }
         do {
             return try await transmit(request, followRedirects: followRedirects)
         } catch let error as URLError where error.code != .cancelled {
             let lan = ([base] + lanCandidates).first {
                 $0 != publicBase && request.url?.absoluteString.hasPrefix($0.absoluteString + "/") == true
             }
-            guard let lan, lan != publicBase else {
+            guard let lan, lan != publicBase, !onTunnel, !mustProve else {
+                doubtRoute()
+                onLost?()
                 throw Self.wrap(error)
             }
             if routes.withLock({ routes -> Bool in
                 guard routes.active == lan else { return false }
                 routes.active = publicBase
+                routes.inDoubt = false
                 return true
             }) {
                 onFallback?()

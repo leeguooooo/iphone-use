@@ -17,6 +17,9 @@ on:
       - 'apps/ios/**'
       - 'crates/browser-session/**'
       - 'scripts/build-browser-session.sh'
+      - 'scripts/build-tailcat.sh'
+      - 'tailnet/phone/**'
+      - 'tailnet/go.mod'
       # remote-connection job below (moved here from pr-checks.yml)
       - 'scripts/test-remote-connection.sh'
       - 'scripts/remote-connection-check.swift'
@@ -82,6 +85,17 @@ jobs:
 
       - name: Build the browser session library for the simulator
         run: bash scripts/build-browser-session.sh simulator
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tailnet/go.mod
+          # Match tailnet.yml. Restoring a multi-GB shared Go cache can hang
+          # setup-go after the download expires on the build Mac.
+          cache: ${{ github.ref == 'refs/heads/main' }}
+          cache-dependency-path: tailnet/go.sum
+
+      - name: Build the tailcat library for the simulator
+        run: bash scripts/build-tailcat.sh simulator
 
       - name: Generate the Xcode project
         working-directory: apps/ios

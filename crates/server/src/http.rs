@@ -1306,6 +1306,17 @@ impl AppState {
         )
     }
 
+    /// The tailcat address for a QR code with a code just issued, with the
+    /// door open for a new phone as long as that code is good.
+    fn tailcat_invite(&self) -> Option<String> {
+        let state_dir = &crate::instance::current().state_dir;
+        let address = crate::remote::tailcat_address(state_dir, self.password.is_some())?;
+        crate::remote::tailcat_open(state_dir, now_secs() + crate::pairing::CODE_TTL.as_secs())
+            .map_err(|e| tracing::warn!("tailcat: {e}"))
+            .ok()?;
+        Some(address)
+    }
+
     fn reap_abandoned_mcp_owner(&self) {
         if screen_private_now(&self.private_until) { return; }
         let mut traces = recover(self.action_traces.lock());
@@ -2025,7 +2036,22 @@ async fn login_submit(
     }
     if core::auth::verify_password(&form.password, &expected) {
         state.auth_limiter.lock().unwrap().record_success();
-        redirect_with_cookie(&state, destination, &headers)
+        let mut response = redirect_with_cookie(&state, destination, &headers);
+        // The paired app may be signing in manually after a password rotation.
+        // Do not attach proof material to ordinary browser redirects.
+        if headers.get("x-iphone-use-refresh-lan").and_then(|v| v.to_str().ok()) == Some("1")
+            && response.headers().contains_key(header::SET_COOKIE)
+        {
+            let key = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                crate::pairing::lan_key(&device_key(&state)),
+            );
+            if let Ok(value) = HeaderValue::from_str(&key) {
+                response.headers_mut().insert("x-iphone-use-lan-key", value);
+                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            }
+        }
+        response
     } else {
         record_auth_failure(&state, &headers, "login_form");
         let body = render_login(&state.base_path, Some(LOGIN_WRONG), Some(destination), chinese);
@@ -2099,6 +2125,14 @@ struct PairNewQuery {
     host: Option<String>,
 }
 
+/// A link that pairs the app over tailcat from any network, with a fresh code.
+fn tailcat_app_url(state: &AppState, request_port: Option<u16>) -> Option<String> {
+    let address = state.tailcat_invite()?;
+    let base = state.pairing.app_base(request_port)?;
+    Some(format!("iphoneuse://pair?u={}&c={}&t={address}",
+        percent_encode(&format!("{base}{}", state.base_path)), state.pairing.issue()))
+}
+
 /// `POST /pair/new` — mint a one-time code for the signed-in viewer to show
 /// as a QR code. `?host=` picks one of the returned `hosts` instead of the
 /// first (e.g. the Tailscale address rather than Wi-Fi).
@@ -2121,6 +2155,19 @@ async fn pair_new(
     // A daemon on 127.0.0.1 is still reachable through a tunnel: the request
     // itself came in over one (forwarded https), or a helper is running.
     if !state.pairing.lan_reachable && remote_urls.is_empty() && !https {
+        // The app gets in over tailcat; nothing else could use a page here.
+        let port = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+            .and_then(|host| crate::pairing::split_host(host).1);
+        if let Some(url) = tailcat_app_url(&state, port) {
+            return pair_json(StatusCode::OK, serde_json::json!({
+                "ok": true,
+                "url": url,
+                "host": "tailcat",
+                "hosts": ["tailcat"],
+                "expires_in_secs": crate::pairing::CODE_TTL.as_secs(),
+                "svg": crate::pairing::qr_svg(&url),
+            }));
+        }
         return pair_json(
             StatusCode::CONFLICT,
             serde_json::json!({
@@ -2185,7 +2232,12 @@ async fn pair_new(
         }
     };
     let code = state.pairing.issue();
-    let url = format!("{origin}{}/pair?c={code}", state.base_path);
+    let mut url = format!("{origin}{}/pair?c={code}", state.base_path);
+    // The app can use the code from any network with this; a browser and an
+    // older app take no notice of it.
+    if let Some(address) = state.tailcat_invite() {
+        url = format!("{url}&t={address}");
+    }
     pair_json(
         StatusCode::OK,
         serde_json::json!({
@@ -2410,6 +2462,9 @@ async fn agent_login_link(State(state): State<Arc<AppState>>, headers: HeaderMap
             state.pairing.issue()
         )
     });
+    // For the app on a phone in any network. `u` is what the app saves the
+    // Mac under, and its direct way in once both are on one network.
+    let app_url = tailcat_app_url(&state, request_port);
     pair_json(
         StatusCode::OK,
         serde_json::json!({
@@ -2417,6 +2472,7 @@ async fn agent_login_link(State(state): State<Arc<AppState>>, headers: HeaderMap
             "url": url,
             "lan_url": lan_url,
             "remote_url": remote_url,
+            "app_url": app_url,
             "expires_in_secs": crate::pairing::CODE_TTL.as_secs(),
         }),
     )
@@ -2521,7 +2577,10 @@ async fn pair_page(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let base = format!("{scheme}://{host}{}", state.base_path);
-    let app_link = format!("iphoneuse://pair?u={}&amp;c={code}", percent_encode(&base));
+    let mut app_link = format!("iphoneuse://pair?u={}&amp;c={code}", percent_encode(&base));
+    if let Some(address) = crate::remote::tailcat_address(&crate::instance::current().state_dir, state.password.is_some()) {
+        app_link.push_str(&format!("&amp;t={address}"));
+    }
     let body = format!(
         r#"<h1>连接这台 Mac 上的 iPhone</h1>
 <p>装了 Phone Use Remote App 就用 App 打开，画面更流畅；没装也可以直接在浏览器里控制。</p>
@@ -2542,6 +2601,9 @@ struct PairJson {
     /// in to (docs/design/accounts.md, "App ↔ Mac without pairing").
     #[serde(default)]
     account_token: Option<String>,
+    /// The phone's public key for tailcat.
+    #[serde(default)]
+    tailcat_key: Option<String>,
 }
 
 /// `POST /pair` — a form post from the landing page (code → cookie → /phone),
@@ -2679,6 +2741,17 @@ async fn pair_submit(
         crate::pairing::lan_key(&device_key(&state)),
     )
     .into();
+    // From here on the phone may come from any network: its key goes on the
+    // list, and it learns where to knock.
+    if let Some(key) = req.tailcat_key.as_deref() {
+        let state_dir = &crate::instance::current().state_dir;
+        if let Some(address) = crate::remote::tailcat_address(state_dir, state.password.is_some()) {
+            match crate::remote::tailcat_admit(state_dir, key, now_secs()) {
+                Ok(()) => body["tailcat"] = address.into(),
+                Err(e) => tracing::warn!("tailcat: phone not added: {e}"),
+            }
+        }
+    }
     if let Some(token) = device_token {
         body["device_token"] = serde_json::Value::String(token);
         body["device_token_ttl_secs"] = crate::pairing::DEVICE_TOKEN_TTL_SECS.into();

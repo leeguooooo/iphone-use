@@ -43,6 +43,8 @@ enum ConnectProblem: Equatable, Sendable {
     case notIphoneUse
     /// The daemon predates scan-to-connect.
     case daemonTooOld
+    /// The code leads to another Mac than the one saved at its address.
+    case anotherMac
     /// The Mac is not signed in to the same account.
     case accountRejected
     /// The daemon answered with an error status.
@@ -61,9 +63,11 @@ enum ConnectProblem: Equatable, Sendable {
             case .lockedOut: self = .lockedOut
             case .notIphoneUse: self = .notIphoneUse
             case .daemonTooOld: self = .daemonTooOld
+            case .anotherMac: self = .anotherMac
             case .accountRejected: self = .accountRejected
             case let .http(code, _):
                 self = code == 404 || (200..<400).contains(code) ? .notIphoneUse : .server(code)
+            case .unproven: self = .unreachable(.timedOut)
             case .localNetworkDenied: self = .unreachable(.localNetworkDenied)
             case let .transport(code, _): self = .unreachable(Self.reach(code))
             case .unreachable: self = .unreachable(.other)
@@ -128,6 +132,7 @@ enum ConnectProblem: Equatable, Sendable {
         case .pairingRevoked, .sessionExpired: return String(localized: "需要重新登录")
         case .notIphoneUse: return String(localized: "这个地址不是 iphone-use")
         case .daemonTooOld: return String(localized: "Mac 端版本太旧")
+        case .anotherMac: return String(localized: "和已保存的 Mac 对不上")
         case .accountRejected: return String(localized: "这台 Mac 不认这个账号")
         case .server: return String(localized: "Mac 上的服务出错了")
         case .unreachable(.localNetworkDenied): return String(localized: "没有本地网络权限")
@@ -156,6 +161,8 @@ enum ConnectProblem: Equatable, Sendable {
             return String(localized: "这个地址有服务在应答，但不是 iphone-use。检查一下端口（默认 44321）。")
         case .daemonTooOld:
             return String(localized: "Mac 上的 iphone-use 不支持扫码连接，请先升级；也可以用控制密码连接。")
+        case .anotherMac:
+            return String(localized: "二维码的地址和已保存的一台 Mac 相同，但应答的不是那一台。Mac 重装过的话，先在 App 里删除它再扫码；二维码来路不明就别扫。")
         case .accountRejected:
             return String(localized: "Mac 上的 iphone-use 没有登录同一个账号，或者登录已失效。在 Mac 上运行 iphone-use login --account 后再试，也可以扫码连接。")
         case let .server(code):

@@ -48,7 +48,7 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: IPhoneUseRemote/Sources/SessionBridge.h
         LIBRARY_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/SessionLibraries/$(PLATFORM_NAME)"
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
-        OTHER_LDFLAGS: "$(inherited) -lipu_browser_session -framework Security -framework SystemConfiguration"
+        OTHER_LDFLAGS: "$(inherited) -lipu_browser_session -lipu_tailcat -lresolv -framework Network -framework Security -framework SystemConfiguration"
   AgentActivityWidget:
     type: app-extension
     platform: iOS
