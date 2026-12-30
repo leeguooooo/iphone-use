@@ -225,7 +225,6 @@ final class DaemonClient: @unchecked Sendable {
         var lan: [URL]
         var lanKey: Data?
         /// There is a tunnel to this Mac (as of the last look for a route).
-        var hasTunnel = false
         /// The network changed or a request failed since `active`, a LAN
         /// address, last proved itself. Another computer may hold it now.
         var inDoubt = false
@@ -588,10 +587,9 @@ final class DaemonClient: @unchecked Sendable {
         use(found)
     }
 
-    /// Away from home anything may hold the Mac's LAN address. With a tunnel as
-    /// the other way in, nothing saved goes there before it proved itself.
+    /// A saved HTTP address can point to a different Mac after a network change.
     var mustProve: Bool {
-        publicBase.scheme == "http" && routes.withLock { $0.hasTunnel && $0.lanKey != nil }
+        publicBase.scheme == "http" && lanKey != nil
     }
 
     /// The best route now: a LAN address that proves itself, else tailcat,
@@ -627,11 +625,8 @@ final class DaemonClient: @unchecked Sendable {
     /// credential: whoever else holds that IP on another network learns
     /// nothing, and is never sent the session.
     func probeLAN() async -> URL? {
-        // With another way in, a paired LAN address has to answer to be used.
         var candidates = lanCandidates.filter { $0 != publicBase }
-        let hasTunnel = await tailcat?.known == true
-        routes.withLock { $0.hasTunnel = hasTunnel }
-        if publicBase.scheme == "http", hasTunnel { candidates.insert(publicBase, at: 0) }
+        if publicBase.scheme == "http" { candidates.insert(publicBase, at: 0) }
         guard !candidates.isEmpty, let lanKey else { return nil }
         let session = probeSession
         return await withTaskGroup(of: URL?.self) { group in
@@ -663,14 +658,12 @@ final class DaemonClient: @unchecked Sendable {
 
     /// The Mac may no longer be at the LAN address in use: until it proves
     /// itself again, nothing with the session cookie goes there. Returns
-    /// whether that applies; the paired address without another way in, and a
-    /// tunnel, stay as they are.
+    /// whether that applies; HTTPS and tunnel routes stay as they are.
     @discardableResult
     func doubtRoute() -> Bool {
         guard !onTunnel else { return false }
         return routes.withLock { routes in
-            guard routes.lanKey != nil, routes.active.scheme == "http",
-                  routes.active != publicBase || routes.hasTunnel else { return false }
+            guard routes.lanKey != nil, routes.active.scheme == "http" else { return false }
             routes.inDoubt = true
             routes.doubts += 1
             return true
