@@ -189,6 +189,27 @@ private struct Checks {
         }
         print("PASS: with or without a tunnel, a LAN address that proves nothing never receives a saved credential")
 
+        do {
+            keys.withLock { $0 = KeyState() }
+            let normal = URLSessionConfiguration.ephemeral, probe = URLSessionConfiguration.ephemeral
+            normal.protocolClasses = [FixtureProtocol.self]
+            probe.protocolClasses = [FixtureProtocol.self]
+            let rotated = DaemonClient(base: lanURL, lanKey: Data(repeating: 7, count: 32), configuration: normal, probeConfiguration: probe)
+            FixtureProtocol.handler.withLock { handler in handler = { request in
+                if request.url!.path == "/pair/probe" { return proof(request) }
+                precondition(request.url!.path == "/login")
+                precondition(request.value(forHTTPHeaderField: "X-IPhone-Use-Refresh-LAN") == "1")
+                var headers = cookie
+                headers["X-IPhone-Use-LAN-Key"] = proofKey.base64URL
+                return .http(200, "ok", headers)
+            } }
+            try await rotated.login(password: "new-password")
+            precondition(rotated.lanKey == proofKey)
+            let rediscovered = await rotated.findRoute()
+            precondition(rediscovered == lanURL)
+            print("PASS: manual login refreshes the proof key after password rotation")
+        }
+
         // Connected at the LAN address, then the phone changes networks.
         do {
             keys.withLock { $0 = KeyState() }

@@ -331,6 +331,8 @@ final class DaemonClient: @unchecked Sendable {
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue(base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
                          forHTTPHeaderField: "Origin")
+        let refreshLAN = !saved && lanKey != nil
+        if refreshLAN { request.setValue("1", forHTTPHeaderField: "X-IPhone-Use-Refresh-LAN") }
         var form = URLComponents()
         form.queryItems = [URLQueryItem(name: "password", value: password)]
         request.httpBody = form.percentEncodedQuery?.data(using: .utf8)
@@ -338,6 +340,16 @@ final class DaemonClient: @unchecked Sendable {
         switch response.statusCode {
         case 303, 302, 200:
             try takeSessionCookie(from: response)
+            if refreshLAN {
+                if let encoded = response.value(forHTTPHeaderField: "X-IPhone-Use-LAN-Key"),
+                   let key = Data(base64URL: encoded), key.count == 32 {
+                    routes.withLock { $0.lanKey = key }
+                } else if let key = lanKey, !(await Self.proves(base, key: key, session: probeSession)) {
+                    // Older daemon after password rotation: require fresh pairing
+                    // instead of saving credentials for an unverifiable address.
+                    throw DaemonError.sessionExpired
+                }
+            }
         case 401:
             throw DaemonError.wrongPassword
         case 429:

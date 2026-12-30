@@ -2036,7 +2036,22 @@ async fn login_submit(
     }
     if core::auth::verify_password(&form.password, &expected) {
         state.auth_limiter.lock().unwrap().record_success();
-        redirect_with_cookie(&state, destination, &headers)
+        let mut response = redirect_with_cookie(&state, destination, &headers);
+        // The paired app may be signing in manually after a password rotation.
+        // Do not attach proof material to ordinary browser redirects.
+        if headers.get("x-iphone-use-refresh-lan").and_then(|v| v.to_str().ok()) == Some("1")
+            && response.headers().contains_key(header::SET_COOKIE)
+        {
+            let key = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                crate::pairing::lan_key(&device_key(&state)),
+            );
+            if let Ok(value) = HeaderValue::from_str(&key) {
+                response.headers_mut().insert("x-iphone-use-lan-key", value);
+                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            }
+        }
+        response
     } else {
         record_auth_failure(&state, &headers, "login_form");
         let body = render_login(&state.base_path, Some(LOGIN_WRONG), Some(destination), chinese);
