@@ -25,7 +25,7 @@ sha2 = "0.11"
 hex = "0.4"
 zeroize = "1"
 clap = { version = "4", features = ["derive"], optional = true }
-rpassword = { version = "7", optional = true }
+rpassword = { version = "8", optional = true }
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 url = { version = "2", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
